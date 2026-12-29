@@ -2,6 +2,7 @@ package com.anmusic.player.ui.screens
 
 import android.app.Activity
 import android.content.Context
+import android.content.res.Configuration
 import android.provider.Settings
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityManager
@@ -109,6 +110,7 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -365,6 +367,7 @@ fun VideoScreen(
     var isScrubbing by remember(uri) { mutableStateOf(false) }
     var overlayControlPressed by remember(uri) { mutableStateOf(false) }
     var retryError by remember(uri, videoState.errorMessage) { mutableStateOf<String?>(null) }
+    var errorDialogDismissed by remember(uri, videoState.errorMessage) { mutableStateOf(false) }
     var pendingGesture by remember(uri) { mutableStateOf<Pair<Long, String>?>(null) }
     var brightness by remember(uri) { mutableStateOf<Float?>(null) }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
@@ -374,6 +377,7 @@ fun VideoScreen(
     var interaction by remember { mutableLongStateOf(0L) }
     val accessibilityEnabled = accessibilityKeepsControlsVisible()
     val canvasFocusRequester = remember { FocusRequester() }
+    val overlayFocusRequester = remember { FocusRequester() }
     var hadControlsVisible by remember(uri) { mutableStateOf(false) }
     val systemBrightness = remember(context, uri) {
         runCatching { Settings.System.getInt(context.contentResolver, Settings.System.SCREEN_BRIGHTNESS) / 255f }.getOrNull()
@@ -437,6 +441,8 @@ fun VideoScreen(
             if (hadControlsVisible && uri != null && !isInPip && !isTouchLocked && !showInVideoMixer) {
                 runCatching { canvasFocusRequester.requestFocus() }
             }
+        } else if (!hadControlsVisible && uri != null && !isInPip && !isTouchLocked && !showInVideoMixer) {
+            runCatching { overlayFocusRequester.requestFocus() }
         }
         hadControlsVisible = controlsVisible
     }
@@ -499,11 +505,13 @@ fun VideoScreen(
             val existingOverlayUris = remember(mixerState.overlayTracks) {
                 mixerState.overlayTracks.mapTo(hashSetOf()) { it.media.uri }
             }
+            val existingOverlayCount = mixerState.overlayTracks.size
             LocalVideoGridScreen(
                 allMedia = allMedia,
                 playlists = playlists,
                 mediaStats = mediaStats,
                 existingOverlayUris = existingOverlayUris,
+                existingOverlayCount = existingOverlayCount,
                 orientationFilter = gridOrientationFilter,
                 onOrientationFilterChange = { gridOrientationFilter = it },
                 durationFilter = gridDurationFilter,
@@ -628,7 +636,8 @@ fun VideoScreen(
                     while (true) {
                         val event = awaitPointerEvent()
                         val pressedCount = event.changes.count { it.pressed }
-                        if (pressedCount > 1) {
+                        val hasOtherPointer = event.changes.any { it.id != down.id && it.pressed }
+                        if (pressedCount > 1 || hasOtherPointer) {
                             multiTouchDetected = true
                             longPressJob.cancel()
                             if (activeGesture == CanvasGestureKind.NONE && isDoubleCandidate) {
@@ -646,11 +655,12 @@ fun VideoScreen(
                         }
 
                         if (!change.pressed) {
+                            val totalMovedFromDown = (change.position - downPos).getDistance()
                             change.consume()
                             when (activeGesture) {
                                 CanvasGestureKind.HORIZONTAL_SEEK -> seekTarget?.let(seek)
                                 CanvasGestureKind.NONE -> {
-                                    if (!multiTouchDetected) {
+                                    if (!multiTouchDetected && totalMovedFromDown <= touchSlop) {
                                         if (isDoubleCandidate) {
                                             pendingTap = null
                                             pendingSingleTapJob?.cancel()
@@ -913,7 +923,7 @@ fun VideoScreen(
                             icon = Icons.AutoMirrored.Rounded.ArrowBack,
                             contentDescription = "关闭视频并返回列表",
                             tint = Color.White,
-                            modifier = interactiveOverlayModifier,
+                            modifier = interactiveOverlayModifier.focusRequester(overlayFocusRequester),
                             onClick = onCloseVideo
                         )
                         Column(
@@ -1143,12 +1153,13 @@ fun VideoScreen(
                                 modifier = interactiveOverlayModifier,
                                 onClick = { onTouchLockChanged(true) }
                             )
+                            val actualLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
                             MinimalIconButton(
                                 icon = Icons.Rounded.ScreenRotation,
-                                contentDescription = if (isFullscreen && isFullscreenLandscape) {
-                                    "切换全屏为竖屏显示"
+                                contentDescription = if (actualLandscape) {
+                                    "切换为竖屏显示"
                                 } else {
-                                    "手动旋转横竖屏"
+                                    "切换为横屏显示"
                                 },
                                 tint = Color.White,
                                 modifier = interactiveOverlayModifier,
@@ -1173,9 +1184,9 @@ fun VideoScreen(
         // Error dialog & buffering badge
         if (!isInPip && !isTouchLocked && !showInVideoMixer) {
             val error = videoState.errorMessage
-            if (error != null && !videoState.isBuffering) {
+            if (error != null && !videoState.isBuffering && !errorDialogDismissed) {
                 AlertDialog(
-                    onDismissRequest = onCloseVideo,
+                    onDismissRequest = { errorDialogDismissed = true },
                     containerColor = colors.background,
                     title = { Text("无法播放视频", color = colors.textPrimary) },
                     text = {
@@ -1279,6 +1290,7 @@ private fun LocalVideoGridScreen(
     playlists: List<Playlist>,
     mediaStats: Map<String, MediaStat>,
     existingOverlayUris: Set<String>,
+    existingOverlayCount: Int,
     orientationFilter: VideoOrientationFilter,
     onOrientationFilterChange: (VideoOrientationFilter) -> Unit,
     durationFilter: VideoDurationFilter,
@@ -1740,7 +1752,7 @@ private fun LocalVideoGridScreen(
                     selectedUris = emptySet()
                     return
                 }
-                val decision = planOverlayBatch(candidates, existingOverlayUris.size, MAX_OVERLAY_TRACKS)
+                val decision = planOverlayBatch(candidates, existingOverlayCount, MAX_OVERLAY_TRACKS)
                 if (decision.requiresWarning) {
                     overlayCapacityWarning = decision
                 } else {

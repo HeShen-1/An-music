@@ -1343,11 +1343,13 @@ fun LibraryScreen(
                     selectedFolderPaths = emptySet()
                     return
                 }
-                val decision = planOverlayBatch(candidates, overlayUris.size, MAX_OVERLAY_TRACKS)
+                val currentOverlayCount = (playback.audioTrackCount - if (playback.primaryUri != null) 1 else 0)
+                    .coerceAtLeast(overlayUris.size)
+                val decision = planOverlayBatch(candidates, currentOverlayCount, MAX_OVERLAY_TRACKS)
                 if (decision.requiresWarning) {
                     overlayCapacityWarning = decision to true
                 } else {
-                    onAddFoldersAsOverlay(targetFolderPaths)
+                    onAddOverlaysBatch(decision.accepted)
                     selectedFolderPaths = emptySet()
                 }
             }
@@ -1441,7 +1443,9 @@ fun LibraryScreen(
                     selectedUris = emptySet()
                     return
                 }
-                val decision = planOverlayBatch(candidates, overlayUris.size, MAX_OVERLAY_TRACKS)
+                val currentOverlayCount = (playback.audioTrackCount - if (playback.primaryUri != null) 1 else 0)
+                    .coerceAtLeast(overlayUris.size)
+                val decision = planOverlayBatch(candidates, currentOverlayCount, MAX_OVERLAY_TRACKS)
                 if (decision.requiresWarning) {
                     overlayCapacityWarning = decision to false
                 } else {

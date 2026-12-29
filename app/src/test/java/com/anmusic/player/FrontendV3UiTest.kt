@@ -441,7 +441,7 @@ class FrontendV3UiTest {
 
         assertTrue(isLegacyUnscaledVideoSafeToDecode(1920, 1080))
         assertFalse(isLegacyUnscaledVideoSafeToDecode(3840, 2160))
-        assertTrue(isLegacyUnscaledVideoSafeToDecode(0, 0))
+        assertFalse(isLegacyUnscaledVideoSafeToDecode(0, 0))
     }
 
     @Test

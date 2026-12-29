@@ -861,5 +861,5 @@ internal fun speakerGuardDescription(mode: SpeakerGuardMode): String = when (mod
     SpeakerGuardMode.HEADPHONES_ONLY ->
         "仅允许连接有线或蓝牙耳机时播放，未连耳机将阻止起播；播放中途拔出耳机将立即暂停（需手动恢复）。"
     SpeakerGuardMode.OFF ->
-        "允许直接使用扬声器外放；来电或播放中途拔出耳机时仍按系统媒体习惯自动暂停。"
+        "关闭外放保护，允许直接使用扬声器外放；拔出耳机时不再自动暂停。"
 }

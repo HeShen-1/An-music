@@ -34,13 +34,15 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import kotlin.coroutines.resume
 import kotlin.math.max
 import kotlin.math.roundToInt
 
@@ -59,7 +61,7 @@ internal fun shouldFallbackToRetriever(primaryStatus: ThumbnailDecodeStatus): Bo
     primaryStatus == ThumbnailDecodeStatus.FALLBACK_ELIGIBLE
 
 internal fun isLegacyUnscaledVideoSafeToDecode(width: Int, height: Int): Boolean {
-    if (width <= 0 || height <= 0) return true
+    if (width <= 0 || height <= 0) return false
     return max(width, height) <= LEGACY_MAX_UNSCALED_EDGE_PX
 }
 
@@ -189,30 +191,39 @@ private object VideoThumbnailLoader {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
             return PrimaryDecodeOutcome(ThumbnailDecodeStatus.FALLBACK_ELIGIBLE)
         }
-        val signal = CancellationSignal()
-        val job = currentCoroutineContext()[Job]
-        val cancelHandle = job?.invokeOnCompletion { cause ->
-            if (cause != null) signal.cancel()
-        }
-        return try {
-            currentCoroutineContext().ensureActive()
-            val bmp = context.contentResolver.loadThumbnail(
-                uri,
-                Size(THUMB_TARGET_SIZE_PX, THUMB_TARGET_SIZE_PX),
-                signal
-            )
-            PrimaryDecodeOutcome(ThumbnailDecodeStatus.SUCCESS, bmp)
-        } catch (e: CancellationException) {
-            signal.cancel()
-            throw e
-        } catch (_: OperationCanceledException) {
-            PrimaryDecodeOutcome(ThumbnailDecodeStatus.CANCELLED)
-        } catch (_: OutOfMemoryError) {
-            PrimaryDecodeOutcome(ThumbnailDecodeStatus.OUT_OF_MEMORY)
-        } catch (_: Exception) {
-            PrimaryDecodeOutcome(ThumbnailDecodeStatus.FALLBACK_ELIGIBLE)
-        } finally {
-            cancelHandle?.dispose()
+        return suspendCancellableCoroutine { cont ->
+            val signal = CancellationSignal()
+            cont.invokeOnCancellation { signal.cancel() }
+            loaderScope.launch(Dispatchers.IO) {
+                val outcome = try {
+                    if (signal.isCanceled) {
+                        PrimaryDecodeOutcome(ThumbnailDecodeStatus.CANCELLED)
+                    } else {
+                        val bmp = context.contentResolver.loadThumbnail(
+                            uri,
+                            Size(THUMB_TARGET_SIZE_PX, THUMB_TARGET_SIZE_PX),
+                            signal
+                        )
+                        if (signal.isCanceled) {
+                            if (!bmp.isRecycled) bmp.recycle()
+                            PrimaryDecodeOutcome(ThumbnailDecodeStatus.CANCELLED)
+                        } else {
+                            PrimaryDecodeOutcome(ThumbnailDecodeStatus.SUCCESS, bmp)
+                        }
+                    }
+                } catch (_: OperationCanceledException) {
+                    PrimaryDecodeOutcome(ThumbnailDecodeStatus.CANCELLED)
+                } catch (_: OutOfMemoryError) {
+                    PrimaryDecodeOutcome(ThumbnailDecodeStatus.OUT_OF_MEMORY)
+                } catch (_: Exception) {
+                    PrimaryDecodeOutcome(ThumbnailDecodeStatus.FALLBACK_ELIGIBLE)
+                }
+                if (cont.isActive) {
+                    cont.resume(outcome)
+                } else {
+                    outcome.bitmap?.let { if (!it.isRecycled) it.recycle() }
+                }
+            }
         }
     }
 
