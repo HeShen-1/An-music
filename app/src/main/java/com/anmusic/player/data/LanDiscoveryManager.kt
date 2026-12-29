@@ -1,0 +1,211 @@
+package com.anmusic.player.data
+
+import android.content.Context
+import android.net.nsd.NsdManager
+import android.net.nsd.NsdServiceInfo
+import android.net.wifi.WifiManager
+import android.os.Build
+import androidx.annotation.RequiresApi
+import com.anmusic.player.model.LanDiscoveredPeer
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.Inet4Address
+import java.net.InetAddress
+import java.net.NetworkInterface
+import java.net.SocketTimeoutException
+import kotlin.coroutines.resume
+
+/** Main-thread lifecycle. Each scan owns its callbacks so late results cannot repopulate a stopped scan. */
+internal class LanDiscoveryManager(private val context: Context, private val scope: CoroutineScope) {
+    private val found = MutableStateFlow<List<LanDiscoveredPeer>>(emptyList())
+    val peers = found.asStateFlow()
+    private val scanning = MutableStateFlow(false)
+    val isDiscovering = scanning.asStateFlow()
+    private var scan: Job? = null
+    private val resolver = Mutex()
+
+    fun start() {
+        if (scan?.isActive == true) return
+        scan = scope.launch {
+            val lock = runCatching {
+                context.getSystemService(WifiManager::class.java)?.createMulticastLock("AnMusic:discovery")?.apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
+            }.getOrNull()
+            try {
+                val results = mutableMapOf<String, LanDiscoveredPeer>()
+                fun update(id: String, peer: LanDiscoveredPeer?) {
+                    if (!isActive) return
+                    if (peer == null) results.remove(id) else results[id] = peer
+                    found.value = results.values.distinctBy { it.addressKey }
+                        .sortedWith(compareBy({ it.name }, { it.addressKey }))
+                }
+                scanning.value = true
+                launch { discoverServices(::update) }
+                launch {
+                    try {
+                        probe { peer -> launch { update("udp:" + peer.addressKey, peer) } }
+                    } catch (_: Exception) {
+                        ensureActive() // UDP may be unavailable while DNS-SD still works.
+                    }
+                    if (isActive) scanning.value = false
+                }
+                awaitCancellation() // Keep watching for DNS-SD changes while the list is visible.
+            } finally {
+                runCatching { lock?.release() }
+            }
+        }
+    }
+
+    fun stop() {
+        scan?.cancel()
+        scan = null
+        scanning.value = false
+        found.value = emptyList()
+    }
+
+    fun refresh() {
+        stop()
+        start()
+    }
+
+    private suspend fun discoverServices(update: (String, LanDiscoveredPeer?) -> Unit) = coroutineScope {
+        val manager = runCatching { context.getSystemService(NsdManager::class.java) }.getOrNull()
+            ?: return@coroutineScope
+        val services = mutableMapOf<String, Job>()
+        val listener = object : NsdManager.DiscoveryListener {
+            override fun onDiscoveryStarted(type: String) = Unit
+            override fun onDiscoveryStopped(type: String) = Unit
+            override fun onStartDiscoveryFailed(type: String, error: Int) = Unit
+            override fun onStopDiscoveryFailed(type: String, error: Int) = Unit
+
+            override fun onServiceFound(info: NsdServiceInfo) {
+                launch {
+                    val name = info.serviceName ?: return@launch
+                    if (services[name]?.isActive == true) return@launch
+                    services[name] = launch {
+                        try {
+                            if (Build.VERSION.SDK_INT >= 34) {
+                                observe(manager, info) { update(name, it) }
+                            } else {
+                                val resolved = resolver.withLock { resolve(manager, info) }
+                                update(name, resolved?.let(::peer))
+                            }
+                        } catch (_: Exception) {
+                            ensureActive()
+                        }
+                    }
+                }
+            }
+
+            override fun onServiceLost(info: NsdServiceInfo) {
+                launch {
+                    val name = info.serviceName ?: return@launch
+                    services.remove(name)?.cancel()
+                    update(name, null)
+                }
+            }
+        }
+        try {
+            manager.discoverServices(LanPairing.MDNS_SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, listener)
+            awaitCancellation()
+        } catch (_: Exception) {
+            ensureActive()
+        } finally {
+            runCatching { manager.stopServiceDiscovery(listener) }
+        }
+    }
+
+    @RequiresApi(34)
+    private suspend fun observe(manager: NsdManager, info: NsdServiceInfo, update: (LanDiscoveredPeer?) -> Unit) {
+        val job = currentCoroutineContext().job
+        val callback = object : NsdManager.ServiceInfoCallback {
+            override fun onServiceInfoCallbackRegistrationFailed(errorCode: Int) = job.cancel()
+            override fun onServiceInfoCallbackUnregistered() = job.cancel()
+            override fun onServiceLost() { if (job.isActive) update(null) }
+            override fun onServiceUpdated(serviceInfo: NsdServiceInfo) {
+                if (job.isActive) update(peer(serviceInfo))
+            }
+        }
+        manager.registerServiceInfoCallback(info, context.mainExecutor, callback)
+        try {
+            awaitCancellation()
+        } finally {
+            runCatching { manager.unregisterServiceInfoCallback(callback) }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private suspend fun resolve(manager: NsdManager, info: NsdServiceInfo): NsdServiceInfo? {
+        // Older systems may still be finishing the previous scan's non-cancellable resolution.
+        repeat(4) {
+            val result = withTimeoutOrNull(5000) {
+                suspendCancellableCoroutine<Pair<NsdServiceInfo?, Int>> { cont ->
+                    val listener = object : NsdManager.ResolveListener {
+                        override fun onResolveFailed(serviceInfo: NsdServiceInfo, errorCode: Int) =
+                            cont.resume(null to errorCode)
+                        override fun onServiceResolved(serviceInfo: NsdServiceInfo) = cont.resume(serviceInfo to 0)
+                    }
+                    manager.resolveService(info, listener)
+                    if (Build.VERSION.SDK_INT >= 33) cont.invokeOnCancellation {
+                        runCatching { manager.stopServiceResolution(listener) }
+                    }
+                }
+            } ?: return null
+            if (result.second != NsdManager.FAILURE_ALREADY_ACTIVE) return result.first
+            delay(250)
+        }
+        return null
+    }
+
+    @Suppress("DEPRECATION")
+    private fun peer(info: NsdServiceInfo): LanDiscoveredPeer? = runCatching {
+        val address = if (Build.VERSION.SDK_INT >= 34) {
+            info.hostAddresses.firstOrNull { it is Inet4Address } ?: info.hostAddresses.firstOrNull()
+        } else info.host
+        val ip = requireNotNull(address?.hostAddress)
+        val host = if (':' in ip) "[$ip]" else ip
+        require(info.port in 1..65535 && '%' !in host)
+        LanDiscoveredPeer(LanPairing.cleanName(info.serviceName, host), host, info.port)
+    }.getOrNull()
+
+    private suspend fun probe(onPeer: (LanDiscoveredPeer) -> Unit) = withContext(Dispatchers.IO) {
+        val targets = mutableSetOf(InetAddress.getByName("255.255.255.255"))
+        runCatching {
+            for (network in NetworkInterface.getNetworkInterfaces()) {
+                if (network.isUp && !network.isLoopback) {
+                    network.interfaceAddresses.mapNotNullTo(targets) { it.broadcast as? Inet4Address }
+                }
+            }
+        }
+        DatagramSocket().use { socket ->
+            socket.broadcast = true
+            socket.soTimeout = 200
+            val payload = LanPairing.DISCOVERY_PROBE_PAYLOAD.toByteArray()
+            for (address in targets) {
+                ensureActive()
+                runCatching {
+                    socket.send(DatagramPacket(payload, payload.size, address, LanPairing.DISCOVERY_UDP_PORT))
+                }
+            }
+            val start = System.nanoTime()
+            val buffer = ByteArray(4096)
+            while (isActive && System.nanoTime() - start < 2_500_000_000L) {
+                val packet = DatagramPacket(buffer, buffer.size)
+                try {
+                    socket.receive(packet)
+                } catch (_: SocketTimeoutException) {
+                    continue
+                }
+                val json = String(buffer, packet.offset, packet.length, Charsets.UTF_8)
+                LanPairing.parseDiscoveryReply(json, packet.address.hostAddress ?: continue)?.let(onPeer)
+            }
+        }
+    }
+}

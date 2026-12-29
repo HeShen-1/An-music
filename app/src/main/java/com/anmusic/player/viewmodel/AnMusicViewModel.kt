@@ -18,6 +18,9 @@ import com.anmusic.player.audio.MixerMath
 import com.anmusic.player.audio.MultiTrackPlaybackEngine
 import com.anmusic.player.data.AppPersistenceRepository.PersistedState
 import com.anmusic.player.data.DirectoryListing
+import com.anmusic.player.data.LanDiscoveryManager
+import com.anmusic.player.data.LanPairing
+import com.anmusic.player.data.RemoteImageLoader
 import com.anmusic.player.data.LocalMediaScanner
 import com.anmusic.player.data.MediaAutoClassifier
 import com.anmusic.player.data.hiddenEntries
@@ -48,6 +51,7 @@ import com.anmusic.player.model.WebDavEntry
 import com.anmusic.player.model.WebDavSource
 import com.anmusic.player.security.AuthResult
 import java.util.Locale
+import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -253,6 +257,25 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), LibraryPlayback()) }
     private val _uiState = MutableStateFlow(AppUiState())
     val uiState: StateFlow<AppUiState> = _uiState.asStateFlow()
+
+    private val remoteImageLoader by lazy {
+        RemoteImageLoader(viewModelScope, { persistence.load().webDavSources }, persistence::sourceForAccess)
+    }
+    private val discovery = lazy {
+        LanDiscoveryManager(app, viewModelScope).also { manager ->
+            viewModelScope.launch {
+                manager.peers.collect { peers -> _uiState.update { it.copy(discoveredLanPeers = peers) } }
+            }
+            viewModelScope.launch {
+                manager.isDiscovering.collect { active -> _uiState.update { it.copy(isDiscoveringLanPeers = active) } }
+            }
+        }
+    }
+
+    override fun onCleared() {
+        stopLanDiscovery()
+        super.onCleared()
+    }
 
     private val _feedback = MutableStateFlow<List<UserFeedbackEvent>>(emptyList())
     val feedback = _feedback.asStateFlow()
@@ -891,7 +914,7 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
             val access = if (source.password.isEmpty()) persistence.sourceForAccess(source) else source
             WebDavClient.testConnection(access).fold(
                 onSuccess = { "连接成功，目录包含 $it 项" },
-                onFailure = { "无法连接，请检查服务器地址、子目录和凭据" }
+                onFailure = { connectionError(it) }
             )
         } catch (e: CancellationException) {
             throw e
@@ -900,23 +923,26 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    suspend fun saveWebDavSource(source: WebDavSource): String? {
+    suspend fun saveWebDavSource(source: WebDavSource): String? =
+        saveWebDavSource(source, _uiState.value.webDavSources.find { it.id == source.id }, openRoot = true)
+
+    private suspend fun saveWebDavSource(source: WebDavSource, old: WebDavSource?, openRoot: Boolean): String? {
         try {
             WebDavClient.validateSource(source)
-            val old = _uiState.value.webDavSources.firstOrNull { it.id == source.id }
             if (source.password.isEmpty() && source.credentialRef != null &&
                 (old == null || old.username != source.username || old.baseUrl != source.baseUrl ||
                     old.rootPath != source.rootPath || webDavCredentialNeedsEntry(old))
             ) return "请重新输入 WebDAV 密码"
             val saved = persistence.update { state ->
-                val existing = state.webDavSources.any { it.id == source.id }
-                if (old != null && !existing) throw IllegalStateException("服务器已删除")
-                val sources = if (existing) state.webDavSources.map { if (it.id == source.id) source else it }
+                check(state.webDavSources.find { it.id == source.id } == old) { "服务器已删除或更改" }
+                val sources = if (old != null) state.webDavSources.map { if (it.id == source.id) source else it }
                     else state.webDavSources + source
                 state.copy(webDavSources = sources)
             }
+            if (old != null && old != source) remoteImageLoader.evictSource(source.id)
             publishPersisted(saved)
-            openWebDavSource(source.id)
+            if (openRoot) openWebDavSource(source.id)
+            else if (_uiState.value.activeWebDavSourceId == source.id) refreshWebDavCurrent()
             return null
         } catch (e: CancellationException) {
             throw e
@@ -929,6 +955,7 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
         val saved = persistence.update { state ->
             state.copy(webDavSources = state.webDavSources.filterNot { it.id == sourceId })
         }
+        remoteImageLoader.evictSource(sourceId)
         if (_uiState.value.activeWebDavSourceId == sourceId) openWebDavSource(null)
         publishPersisted(saved)
         emitFeedback("已移除 WebDAV 配置")
@@ -974,32 +1001,61 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
 
     // ==================== LAN PC DISCOVERY, PAIRING & REMOTE IMAGES (v4 CONTRACT) ====================
 
-    fun startLanDiscovery() {
-        _uiState.update { it.copy(isDiscoveringLanPeers = true) }
-    }
+    fun startLanDiscovery() = discovery.value.start()
 
     fun stopLanDiscovery() {
-        _uiState.update { it.copy(isDiscoveringLanPeers = false) }
+        if (discovery.isInitialized()) discovery.value.stop()
     }
 
-    fun refreshLanDiscovery() {
-        startLanDiscovery()
+    fun refreshLanDiscovery() = discovery.value.refresh()
+
+    private fun connectionError(error: Throwable): String =
+        error.message?.takeIf { it.contains("HTTP 401") || it.contains("HTTP 429") }
+            ?: "无法连接，请检查服务器地址、网络和共享目录"
+
+    private suspend fun testAndSave(source: WebDavSource, old: WebDavSource?, openRoot: Boolean): String? {
+        try {
+            WebDavClient.validateSource(source)
+        } catch (_: IllegalArgumentException) {
+            return "服务器地址或共享目录无效"
+        }
+        WebDavClient.testConnection(source).exceptionOrNull()?.let { return connectionError(it) }
+        return saveWebDavSource(source, old, openRoot)
     }
 
-    @Suppress("UNUSED_PARAMETER")
     suspend fun connectLanPc(
         name: String,
         baseUrl: String,
         accessKey: String,
         rootPath: String = "/",
         existingSourceId: String? = null
-    ): String? = "局域网连接尚未初始化"
+    ): String? {
+        if (accessKey.isBlank()) return "请输入访问密钥"
+        val address = LanPairing.parse(baseUrl).getOrNull() ?: return "电脑地址或端口无效"
+        val root = runCatching { LanPairing.checkedRoot(rootPath) }.getOrNull() ?: return "共享目录路径无效"
+        val sources = _uiState.value.webDavSources
+        val old = if (existingSourceId != null) {
+            sources.find { it.id == existingSourceId } ?: return "服务器已删除"
+        } else {
+            sources.find { it.isLanPc && it.baseUrl.trimEnd('/').equals(address.baseUrl, ignoreCase = true) }
+        }
+        val source = WebDavSource(
+            id = existingSourceId ?: old?.id ?: UUID.randomUUID().toString(),
+            name = name.trim().ifBlank { address.name }, baseUrl = address.baseUrl,
+            username = LanPairing.DEFAULT_USERNAME, password = accessKey, rootPath = root,
+            allowInsecureHttp = true, isLanPc = true
+        )
+        return testAndSave(source, old, openRoot = true)
+    }
 
-    @Suppress("UNUSED_PARAMETER")
-    suspend fun updateWebDavPassword(sourceId: String, newPassword: String): String? = "凭据更新尚未初始化"
+    suspend fun updateWebDavPassword(sourceId: String, newPassword: String): String? {
+        val old = _uiState.value.webDavSources.find { it.id == sourceId } ?: return "服务器已删除"
+        if (newPassword.isBlank()) return "请输入新的密钥或密码"
+        return testAndSave(old.copy(password = newPassword), old, openRoot = false)
+    }
 
-    @Suppress("UNUSED_PARAMETER")
-    suspend fun loadRemoteImage(sourceId: String, fullUrl: String, maxDimensionPx: Int): Bitmap? = null
+    suspend fun loadRemoteImage(sourceId: String, fullUrl: String, maxDimensionPx: Int): Bitmap? =
+        remoteImageLoader.load(sourceId, fullUrl, maxDimensionPx)
 
     private fun navigateWebDav(source: WebDavSource, stack: List<String>) {
         persistence.browser.navigate(viewModelScope, source, stack.last())

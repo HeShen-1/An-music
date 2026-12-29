@@ -542,6 +542,7 @@ class AppPersistenceRepository(private val storageDir: File, privateDir: File = 
                         .put("username", src.username)
                         .put("credentialRef", src.credentialRef)
                         .put("allowInsecureHttp", src.allowInsecureHttp)
+                        .put("isLanPc", src.isLanPc)
                         .put("rootPath", src.rootPath)
                 )
             }
@@ -754,6 +755,7 @@ class AppPersistenceRepository(private val storageDir: File, privateDir: File = 
                                 password = o.optString("password", ""),
                                 credentialRef = o.optString("credentialRef").takeIf(String::isNotEmpty),
                                 allowInsecureHttp = o.optBoolean("allowInsecureHttp"),
+                                isLanPc = o.optBoolean("isLanPc", false),
                                 rootPath = o.optString("rootPath", "/")
                             )
                         )

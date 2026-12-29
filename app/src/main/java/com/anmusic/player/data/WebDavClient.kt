@@ -43,7 +43,13 @@ object WebDavClient {
                 override fun onResponse(call: Call, response: Response) {
                     val result = try {
                         response.use {
-                            check(it.code == 207) { "WebDAV HTTP ${it.code}" }
+                            check(it.code == 207) {
+                                when (it.code) {
+                                    401 -> "密钥或账号密码错误 (HTTP 401)"
+                                    429 -> "尝试次数过多，请稍后重试 (HTTP 429)"
+                                    else -> "WebDAV HTTP ${it.code}"
+                                }
+                            }
                             val data = requireNotNull(it.body)
                             val entries = parse(source, it.request.url, data.byteStream(), data.contentType()?.charset()?.name()) {
                                 check(cont.isActive && System.nanoTime() - startedAt < 25_000_000_000L) { "目录请求已取消或超时" }
@@ -129,17 +135,20 @@ object WebDavClient {
                                     val encoded = "/" + url.encodedPathSegments.drop(baseSegments).dropLastWhile(String::isEmpty).joinToString("/")
                                     val name = p.name.ifBlank { segments.last() }
                                     val ext = segments.last().substringAfterLast('.', "").lowercase(Locale.ROOT)
-                                    val kind = LocalMediaScanner.classifyKind(ext, p.mime)
+                                    val mime = p.mime.substringBefore(';').trim().lowercase(Locale.ROOT)
+                                    val svg = ext == "svg" || ext == "svgz" || mime == "image/svg+xml"
+                                    val image = !p.directory && !svg && (ext in imageExtensions || mime.startsWith("image/"))
+                                    val kind = if (p.directory || image || svg) null else LocalMediaScanner.classifyKind(ext, mime)
                                     val uri = DavTransport.mediaUri(source.id, encoded)
-                                    val item = kind?.takeUnless { p.directory }?.let {
+                                    val item = kind?.let {
                                         LocalMediaItem(id = uri, uri = uri, title = name.substringBeforeLast('.'),
                                             folderName = parentSegments.lastOrNull() ?: source.name,
                                             folderPath = uri.substringBeforeLast('/'), mimeType = p.mime,
                                             formatLabel = ext.uppercase(Locale.ROOT), sizeBytes = p.size, kind = it,
                                             isWebDav = true, webDavSourceId = source.id, webDavRemotePath = encoded)
                                     }
-                                    if (p.directory || item != null) entries.putIfAbsent(segments,
-                                        WebDavEntry(name, encoded, url.toString(), p.directory, p.size, p.mime, item))
+                                    if (p.directory || image || item != null) entries.putIfAbsent(segments,
+                                        WebDavEntry(name, encoded, url.toString(), p.directory, p.size, p.mime, item, isImage = image))
                                 }
                             }
                         }
@@ -152,6 +161,7 @@ object WebDavClient {
         return entries.values.sortedWith(compareByDescending<WebDavEntry> { it.isDirectory }.thenBy { it.name.lowercase(Locale.ROOT) })
     }
 
+    private val imageExtensions = setOf("jpg", "jpeg", "png", "webp", "gif", "bmp", "heic", "heif")
     private val responsePath = listOf("multistatus", "response")
     private val propstatPath = responsePath + "propstat"
     private val propPath = propstatPath + "prop"
