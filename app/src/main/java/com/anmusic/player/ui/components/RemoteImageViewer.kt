@@ -81,27 +81,63 @@ const val REMOTE_IMAGE_MIN_SCALE = 1f
 const val REMOTE_IMAGE_MAX_SCALE = 5f
 const val REMOTE_IMAGE_DOUBLE_TAP_SCALE = 2.5f
 private const val REMOTE_IMAGE_FULL_MAX_DIM_PX = 2048
+private const val REMOTE_IMAGE_SNAP_THRESHOLD = 1.02f
 private val AUTH_CODE_401_REGEX = Regex("\\b401\\b")
 private val RATE_LIMIT_429_REGEX = Regex("\\b429\\b")
 
 /**
- * Clamps pan translation inside the zoomed image bounds so the image cannot be dragged off-screen.
+ * Clamps pan translation inside the ContentScale.Fit-rendered bitmap bounds so letterboxed
+ * images of any aspect ratio cannot be dragged off-screen.
  */
 fun clampImagePan(
-    pan: Offset,
+    bitmapWidth: Int,
+    bitmapHeight: Int,
+    viewportWidth: Float,
+    viewportHeight: Float,
     scale: Float,
-    containerSize: IntSize
+    pan: Offset
 ): Offset {
-    if (!scale.isFinite() || !pan.x.isFinite() || !pan.y.isFinite()) return Offset.Zero
-    if (containerSize.width <= 0 || containerSize.height <= 0) return Offset.Zero
+    if (!scale.isFinite() || !pan.x.isFinite() || !pan.y.isFinite() ||
+        !viewportWidth.isFinite() || !viewportHeight.isFinite()
+    ) {
+        return Offset.Zero
+    }
+    if (bitmapWidth <= 0 || bitmapHeight <= 0 || viewportWidth <= 0f || viewportHeight <= 0f) {
+        return Offset.Zero
+    }
     val effectiveScale = scale.coerceIn(REMOTE_IMAGE_MIN_SCALE, REMOTE_IMAGE_MAX_SCALE)
     if (effectiveScale <= 1.001f) return Offset.Zero
-    val maxX = (containerSize.width * (effectiveScale - 1f)) / 2f
-    val maxY = (containerSize.height * (effectiveScale - 1f)) / 2f
+
+    val fitFactor = minOf(viewportWidth / bitmapWidth.toFloat(), viewportHeight / bitmapHeight.toFloat())
+    val fittedWidth = bitmapWidth * fitFactor
+    val fittedHeight = bitmapHeight * fitFactor
+    val maxX = ((fittedWidth * effectiveScale - viewportWidth) / 2f).coerceAtLeast(0f)
+    val maxY = ((fittedHeight * effectiveScale - viewportHeight) / 2f).coerceAtLeast(0f)
     return Offset(
-        x = pan.x.coerceIn(-maxX, maxX),
-        y = pan.y.coerceIn(-maxY, maxY)
+        x = if (maxX == 0f) 0f else pan.x.coerceIn(-maxX, maxX),
+        y = if (maxY == 0f) 0f else pan.y.coerceIn(-maxY, maxY)
     )
+}
+
+/**
+ * Accumulates incremental pinch zoom without premature snapping to unity.
+ */
+internal fun accumulatePinchScale(currentScale: Float, zoomDelta: Float): Float {
+    val safeCurrent = if (currentScale.isFinite()) {
+        currentScale.coerceIn(REMOTE_IMAGE_MIN_SCALE, REMOTE_IMAGE_MAX_SCALE)
+    } else {
+        REMOTE_IMAGE_MIN_SCALE
+    }
+    if (!zoomDelta.isFinite() || zoomDelta <= 0f) return safeCurrent
+    return (safeCurrent * zoomDelta).coerceIn(REMOTE_IMAGE_MIN_SCALE, REMOTE_IMAGE_MAX_SCALE)
+}
+
+/**
+ * Snaps near-unity zoom cleanly back to 1x only after a pinch gesture completes.
+ */
+internal fun finalizePinchScale(scale: Float): Float {
+    if (!scale.isFinite() || scale < REMOTE_IMAGE_SNAP_THRESHOLD) return REMOTE_IMAGE_MIN_SCALE
+    return scale.coerceIn(REMOTE_IMAGE_MIN_SCALE, REMOTE_IMAGE_MAX_SCALE)
 }
 
 /**
@@ -121,7 +157,7 @@ fun nextDoubleTapScale(
 
 /**
  * Returns true when a remote directory error indicates an authentication/key failure (e.g. HTTP 401)
- * that can be resolved by updating the access key or password.
+ * or missing stored credentials that can be resolved by updating the access key or password.
  * Rate-limit lockouts (HTTP 429) and transient network errors return false.
  */
 fun isAuthErrorMessage(errorMessage: String?): Boolean {
@@ -144,6 +180,8 @@ fun isAuthErrorMessage(errorMessage: String?): Boolean {
         normalized.contains("密钥无效") ||
         normalized.contains("密钥已失效") ||
         normalized.contains("密码错误") ||
+        normalized.contains("请重新输入 webdav 密码") ||
+        normalized.contains("请重新输入密码") ||
         normalized.contains("认证失败") ||
         normalized.contains("鉴权失败") ||
         normalized.contains("凭据")
@@ -229,9 +267,11 @@ fun RemoteImageViewer(
     val scope = rememberCoroutineScope()
     var showOverlay by remember { mutableStateOf(true) }
     var isCurrentPageZoomed by remember { mutableStateOf(false) }
+    var isCurrentPageTransforming by remember { mutableStateOf(false) }
 
     LaunchedEffect(pagerState.currentPage) {
         isCurrentPageZoomed = false
+        isCurrentPageTransforming = false
     }
 
     Dialog(
@@ -251,7 +291,7 @@ fun RemoteImageViewer(
             HorizontalPager(
                 state = pagerState,
                 beyondViewportPageCount = 1,
-                userScrollEnabled = !isCurrentPageZoomed,
+                userScrollEnabled = !isCurrentPageZoomed && !isCurrentPageTransforming,
                 modifier = Modifier.fillMaxSize()
             ) { page ->
                 val entry = images.getOrNull(page) ?: return@HorizontalPager
@@ -264,6 +304,11 @@ fun RemoteImageViewer(
                     onZoomStateChanged = { zoomed ->
                         if (pagerState.currentPage == page) {
                             isCurrentPageZoomed = zoomed
+                        }
+                    },
+                    onTransformingChanged = { transforming ->
+                        if (pagerState.currentPage == page) {
+                            isCurrentPageTransforming = transforming
                         }
                     }
                 )
@@ -376,11 +421,13 @@ private fun ZoomableRemoteImagePage(
     isCurrentPage: Boolean,
     loadImage: suspend (String, String, Int) -> Bitmap?,
     onSingleTap: () -> Unit,
-    onZoomStateChanged: (Boolean) -> Unit
+    onZoomStateChanged: (Boolean) -> Unit,
+    onTransformingChanged: (Boolean) -> Unit
 ) {
     val latestLoadImage by rememberUpdatedState(loadImage)
     val latestSingleTap by rememberUpdatedState(onSingleTap)
     val latestZoomStateChanged by rememberUpdatedState(onZoomStateChanged)
+    val latestTransformingChanged by rememberUpdatedState(onTransformingChanged)
 
     var loadAttempt by remember(sourceId, entry.fullUrl) { mutableIntStateOf(0) }
     var loadState by remember(sourceId, entry.fullUrl) {
@@ -389,6 +436,19 @@ private fun ZoomableRemoteImagePage(
     var scale by remember(sourceId, entry.fullUrl) { mutableFloatStateOf(REMOTE_IMAGE_MIN_SCALE) }
     var pan by remember(sourceId, entry.fullUrl) { mutableStateOf(Offset.Zero) }
     var containerSize by remember { mutableStateOf(IntSize.Zero) }
+
+    fun clampForCurrentBitmap(targetScale: Float, targetPan: Offset): Offset {
+        val bmp = (loadState as? RemoteImageLoadState.Ready)?.bitmap?.takeUnless { it.isRecycled }
+            ?: return Offset.Zero
+        return clampImagePan(
+            bitmapWidth = bmp.width,
+            bitmapHeight = bmp.height,
+            viewportWidth = containerSize.width.toFloat(),
+            viewportHeight = containerSize.height.toFloat(),
+            scale = targetScale,
+            pan = targetPan
+        )
+    }
 
     LaunchedEffect(sourceId, entry.fullUrl, loadAttempt) {
         loadState = RemoteImageLoadState.Loading
@@ -407,15 +467,26 @@ private fun ZoomableRemoteImagePage(
     }
 
     LaunchedEffect(isCurrentPage) {
-        if (!isCurrentPage && (scale != REMOTE_IMAGE_MIN_SCALE || pan != Offset.Zero)) {
-            scale = REMOTE_IMAGE_MIN_SCALE
-            pan = Offset.Zero
+        if (!isCurrentPage) {
+            if (scale != REMOTE_IMAGE_MIN_SCALE || pan != Offset.Zero) {
+                scale = REMOTE_IMAGE_MIN_SCALE
+                pan = Offset.Zero
+            }
+            latestTransformingChanged(false)
         }
     }
 
     LaunchedEffect(isCurrentPage, scale) {
         if (isCurrentPage) {
-            latestZoomStateChanged(scale > 1.02f)
+            latestZoomStateChanged(scale > REMOTE_IMAGE_SNAP_THRESHOLD)
+        }
+    }
+
+    LaunchedEffect(containerSize, loadState) {
+        pan = if (scale <= 1.001f) {
+            Offset.Zero
+        } else {
+            clampForCurrentBitmap(scale, pan)
         }
     }
 
@@ -423,6 +494,8 @@ private fun ZoomableRemoteImagePage(
         modifier = Modifier
             .fillMaxSize()
             .onSizeChanged { containerSize = it }
+            // Outer tap detector runs AFTER inner transform detector on PointerEventPass.Main,
+            // so any multipointer sequence consumed by the inner detector cancels tap recognition.
             .pointerInput(entry.fullUrl) {
                 detectTapGestures(
                     onTap = { latestSingleTap() },
@@ -430,7 +503,7 @@ private fun ZoomableRemoteImagePage(
                         if (loadState !is RemoteImageLoadState.Ready) return@detectTapGestures
                         val nextScale = nextDoubleTapScale(scale)
                         scale = nextScale
-                        pan = if (nextScale <= 1.01f) {
+                        pan = if (nextScale <= 1.001f) {
                             Offset.Zero
                         } else {
                             val centerX = containerSize.width / 2f
@@ -439,7 +512,7 @@ private fun ZoomableRemoteImagePage(
                                 x = (centerX - tapOffset.x) * (nextScale - 1f),
                                 y = (centerY - tapOffset.y) * (nextScale - 1f)
                             )
-                            clampImagePan(desired, nextScale, containerSize)
+                            clampForCurrentBitmap(nextScale, desired)
                         }
                     }
                 )
@@ -450,52 +523,89 @@ private fun ZoomableRemoteImagePage(
                     var zoom = 1f
                     var panAccumulator = Offset.Zero
                     var pastTouchSlop = false
+                    var sawMultiTouch = currentEvent.changes.count { it.pressed } > 1
+                    var transformingActive = false
                     val touchSlop = viewConfiguration.touchSlop
 
-                    do {
-                        val event = awaitPointerEvent()
-                        val canceled = event.changes.any { it.isConsumed }
-                        if (!canceled) {
-                            val pointerCount = event.changes.count { it.pressed }
-                            val zoomChange = event.calculateZoom()
-                            val panChange = event.calculatePan()
+                    if (sawMultiTouch) {
+                        transformingActive = true
+                        latestTransformingChanged(true)
+                        currentEvent.changes.forEach { it.consume() }
+                    }
 
-                            if (!pastTouchSlop) {
-                                zoom *= zoomChange
-                                panAccumulator += panChange
-                                val centroidSize = event.calculateCentroidSize(useCurrent = false)
-                                val zoomMotion = abs(1f - zoom) * centroidSize
-                                val panMotion = panAccumulator.getDistance()
-                                if (zoomMotion > touchSlop ||
-                                    (scale > 1.02f && panMotion > touchSlop) ||
-                                    pointerCount > 1
-                                ) {
+                    try {
+                        do {
+                            val event = awaitPointerEvent()
+                            val canceled = event.changes.any { it.isConsumed }
+                            if (!canceled) {
+                                val pointerCount = event.changes.count { it.pressed }
+                                if (pointerCount > 1 && !sawMultiTouch) {
+                                    sawMultiTouch = true
                                     pastTouchSlop = true
+                                    if (!transformingActive) {
+                                        transformingActive = true
+                                        latestTransformingChanged(true)
+                                    }
+                                }
+
+                                // Once multipointer ownership begins, consume all changes through release
+                                // in every load state so two-finger touches never toggle the overlay or fight the pager.
+                                if (sawMultiTouch) {
+                                    if (loadState is RemoteImageLoadState.Ready) {
+                                        val zoomChange = event.calculateZoom()
+                                        val panChange = event.calculatePan()
+                                        val newScale = accumulatePinchScale(scale, zoomChange)
+                                        val newPan = if (newScale <= 1.001f) {
+                                            Offset.Zero
+                                        } else {
+                                            clampForCurrentBitmap(newScale, pan + panChange)
+                                        }
+                                        scale = newScale
+                                        pan = newPan
+                                    }
+                                    event.changes.forEach { it.consume() }
+                                } else {
+                                    val zoomChange = event.calculateZoom()
+                                    val panChange = event.calculatePan()
+
+                                    if (!pastTouchSlop) {
+                                        zoom *= zoomChange
+                                        panAccumulator += panChange
+                                        val centroidSize = event.calculateCentroidSize(useCurrent = false)
+                                        val zoomMotion = abs(1f - zoom) * centroidSize
+                                        val panMotion = panAccumulator.getDistance()
+                                        if (zoomMotion > touchSlop || (scale > REMOTE_IMAGE_SNAP_THRESHOLD && panMotion > touchSlop)) {
+                                            pastTouchSlop = true
+                                        }
+                                    }
+
+                                    if (pastTouchSlop && loadState is RemoteImageLoadState.Ready && scale > REMOTE_IMAGE_SNAP_THRESHOLD) {
+                                        if (!transformingActive) {
+                                            transformingActive = true
+                                            latestTransformingChanged(true)
+                                        }
+                                        pan = clampForCurrentBitmap(scale, pan + panChange)
+                                        event.changes.forEach { change ->
+                                            if (change.positionChanged()) change.consume()
+                                        }
+                                    }
                                 }
                             }
-
-                            if (pastTouchSlop && loadState is RemoteImageLoadState.Ready) {
-                                val isPinching = pointerCount > 1 || abs(zoomChange - 1f) > 0.001f
-                                if (isPinching || scale > 1.02f) {
-                                    val rawScale = (scale * zoomChange).coerceIn(
-                                        REMOTE_IMAGE_MIN_SCALE,
-                                        REMOTE_IMAGE_MAX_SCALE
-                                    )
-                                    val newScale = if (rawScale <= 1.01f) REMOTE_IMAGE_MIN_SCALE else rawScale
-                                    val newPan = if (newScale <= 1.01f) {
-                                        Offset.Zero
-                                    } else {
-                                        clampImagePan(pan + panChange, newScale, containerSize)
-                                    }
-                                    scale = newScale
-                                    pan = newPan
-                                    event.changes.forEach { change ->
-                                        if (change.positionChanged()) change.consume()
-                                    }
-                                }
+                        } while (!canceled && event.changes.any { it.pressed })
+                    } finally {
+                        if (sawMultiTouch) {
+                            val finalized = finalizePinchScale(scale)
+                            scale = finalized
+                            pan = if (finalized <= REMOTE_IMAGE_MIN_SCALE) {
+                                Offset.Zero
+                            } else {
+                                clampForCurrentBitmap(finalized, pan)
                             }
                         }
-                    } while (!canceled && event.changes.any { it.pressed })
+                        if (transformingActive) {
+                            latestTransformingChanged(false)
+                        }
+                    }
                 }
             },
         contentAlignment = Alignment.Center

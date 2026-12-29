@@ -107,6 +107,9 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.anmusic.player.data.LanPairing
 import com.anmusic.player.data.LocalMediaScanner.SourceStatus
 import com.anmusic.player.audio.PlaybackGate
@@ -115,6 +118,7 @@ import com.anmusic.player.data.WebDavClient
 import com.anmusic.player.model.AutoCategoryGroup
 import com.anmusic.player.model.AutoCategoryKind
 import com.anmusic.player.model.LanDiscoveredPeer
+import com.anmusic.player.model.LanPairingInput
 import com.anmusic.player.model.LibrarySortMode
 import com.anmusic.player.model.LocalMediaItem
 import com.anmusic.player.model.MediaKind
@@ -239,6 +243,173 @@ private data class LanKeyConnectTarget(
     val rootPath: String = "/",
     val existingSourceId: String? = null
 )
+
+internal data class LanPairFormState(
+    val pairingCode: String = "",
+    val parsedFromCode: LanPairingInput? = null,
+    val parseError: String? = null,
+    val address: String = "",
+    val pcName: String = "",
+    val rootPath: String = "/",
+    val accessKey: String = "",
+    val derivedFromCode: Boolean = false,
+    val submitError: String? = null
+) {
+    val canSubmit: Boolean
+        get() = parseError == null && address.isNotBlank() && accessKey.isNotBlank()
+}
+
+internal data class LanPairSubmission(
+    val name: String,
+    val baseUrl: String,
+    val accessKey: String,
+    val rootPath: String
+)
+
+private fun canonicalLanEndpointKey(
+    raw: String,
+    parser: (String) -> Result<LanPairingInput>
+): String {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) return ""
+    val parsed = parser(trimmed).getOrNull()
+    if (parsed != null) return parsed.baseUrl.trimEnd('/').lowercase(Locale.ROOT)
+    return trimmed.trimEnd('/').lowercase(Locale.ROOT)
+}
+
+internal fun onLanPairingCodeChanged(
+    state: LanPairFormState,
+    raw: String,
+    parser: (String) -> Result<LanPairingInput> = LanPairing::parse
+): LanPairFormState {
+    if (raw.isBlank()) {
+        return if (state.derivedFromCode) {
+            state.copy(
+                pairingCode = raw,
+                parsedFromCode = null,
+                parseError = null,
+                address = "",
+                pcName = "",
+                rootPath = "/",
+                accessKey = "",
+                derivedFromCode = false,
+                submitError = null
+            )
+        } else {
+            state.copy(
+                pairingCode = raw,
+                parsedFromCode = null,
+                parseError = null,
+                submitError = null
+            )
+        }
+    }
+    return parser(raw).fold(
+        onSuccess = { parsed ->
+            state.copy(
+                pairingCode = raw,
+                parsedFromCode = parsed,
+                parseError = null,
+                address = parsed.baseUrl,
+                pcName = parsed.name,
+                rootPath = parsed.rootPath.ifBlank { "/" },
+                accessKey = parsed.key,
+                derivedFromCode = true,
+                submitError = null
+            )
+        },
+        onFailure = { ex ->
+            val msg = ex.message?.takeIf { it.isNotBlank() } ?: "配对码格式无效，请检查后重试"
+            if (state.derivedFromCode) {
+                state.copy(
+                    pairingCode = raw,
+                    parsedFromCode = null,
+                    parseError = msg,
+                    address = "",
+                    pcName = "",
+                    rootPath = "/",
+                    accessKey = "",
+                    derivedFromCode = false,
+                    submitError = null
+                )
+            } else {
+                state.copy(
+                    pairingCode = raw,
+                    parsedFromCode = null,
+                    parseError = msg,
+                    submitError = null
+                )
+            }
+        }
+    )
+}
+
+internal fun onLanManualAddressChanged(
+    state: LanPairFormState,
+    newAddress: String,
+    parser: (String) -> Result<LanPairingInput> = LanPairing::parse
+): LanPairFormState {
+    val prevEndpoint = canonicalLanEndpointKey(state.address, parser)
+    val nextEndpoint = canonicalLanEndpointKey(newAddress, parser)
+    val endpointChanged = prevEndpoint != nextEndpoint
+    val switchingFromCode = state.parsedFromCode != null || state.derivedFromCode
+    return state.copy(
+        pairingCode = if (switchingFromCode) "" else state.pairingCode,
+        parsedFromCode = null,
+        parseError = if (switchingFromCode) null else state.parseError,
+        address = newAddress,
+        pcName = if (switchingFromCode) "" else state.pcName,
+        rootPath = "/",
+        accessKey = if (endpointChanged) "" else state.accessKey,
+        derivedFromCode = false,
+        submitError = null
+    )
+}
+
+internal fun resolveLanPairSubmission(
+    state: LanPairFormState,
+    parser: (String) -> Result<LanPairingInput> = LanPairing::parse
+): Result<LanPairSubmission> {
+    state.parseError?.let { return Result.failure(IllegalArgumentException(it)) }
+    val rawAddr = state.address.trim()
+    if (rawAddr.isEmpty()) {
+        return Result.failure(IllegalArgumentException("请粘贴配对码或输入电脑地址（如 192.168.1.10:9836）"))
+    }
+    if (state.accessKey.isBlank()) {
+        return Result.failure(IllegalArgumentException("请输入访问密钥"))
+    }
+    val parsedFromCode = state.parsedFromCode
+    if (parsedFromCode != null && rawAddr == parsedFromCode.baseUrl) {
+        val resolvedName = state.pcName.trim().ifBlank { parsedFromCode.name }.ifBlank { "局域网电脑" }
+        val resolvedRoot = parsedFromCode.rootPath.ifBlank { "/" }
+        return Result.success(
+            LanPairSubmission(
+                name = resolvedName,
+                baseUrl = parsedFromCode.baseUrl,
+                accessKey = state.accessKey,
+                rootPath = resolvedRoot
+            )
+        )
+    }
+    return parser(rawAddr).fold(
+        onSuccess = { manual ->
+            val resolvedName = state.pcName.trim().ifBlank { manual.name }.ifBlank { "局域网电脑" }
+            val resolvedRoot = manual.rootPath.ifBlank { "/" }
+            Result.success(
+                LanPairSubmission(
+                    name = resolvedName,
+                    baseUrl = manual.baseUrl,
+                    accessKey = state.accessKey,
+                    rootPath = resolvedRoot
+                )
+            )
+        },
+        onFailure = { ex ->
+            val msg = ex.message?.takeIf { it.isNotBlank() } ?: "电脑地址格式无效，请输入如 192.168.1.10:9836"
+            Result.failure(IllegalArgumentException(msg))
+        }
+    )
+}
 
 @OptIn(ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
 @Composable
@@ -1756,13 +1927,7 @@ fun LibraryScreen(
     updateKeySource?.let { source ->
         UpdateKeyDialog(
             source = source,
-            onUpdatePassword = { sourceId, newPassword ->
-                val err = onUpdateWebDavPassword(sourceId, newPassword)
-                if (err == null && appState.activeWebDavSourceId == sourceId) {
-                    onRefreshWebDav()
-                }
-                err
-            },
+            onUpdatePassword = onUpdateWebDavPassword,
             onDismiss = { updateKeySource = null }
         )
     }
@@ -2221,11 +2386,22 @@ private fun RemoteSourceListContent(
     onDeleteSource: (WebDavSource) -> Unit
 ) {
     val colors = AnMusicColors.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val latestStartDiscovery by rememberUpdatedState(onStartLanDiscovery)
     val latestStopDiscovery by rememberUpdatedState(onStopLanDiscovery)
-    DisposableEffect(Unit) {
-        latestStartDiscovery()
-        onDispose { latestStopDiscovery() }
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_START -> latestStartDiscovery()
+                Lifecycle.Event.ON_STOP -> latestStopDiscovery()
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            latestStopDiscovery()
+        }
     }
 
     val partitionedSources = remember(sources) { partitionRemoteSources(sources) }
@@ -2666,9 +2842,11 @@ private fun RemoteDirectoryBrowserContent(
                 val isAuthErr = isAuthErrorMessage(errorText)
                 Column(
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 28.dp, vertical = 48.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally
+                        .fillMaxSize()
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 24.dp, vertical = 20.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center
                 ) {
                     Text(
                         text = when {
@@ -3173,7 +3351,7 @@ private fun LanKeyConnectDialog(
                     error = null
                     scope.launch {
                         try {
-                            val err = onConnect(peerName, baseUrl, accessKey.trim(), rootPath, existingSourceId)
+                            val err = onConnect(peerName, baseUrl, accessKey, rootPath, existingSourceId)
                             if (err == null) {
                                 accessKey = ""
                                 onDismiss()
@@ -3204,74 +3382,24 @@ private fun LanPairDialog(
 ) {
     val colors = AnMusicColors.current
     val scope = rememberCoroutineScope()
-    var pairingCode by remember { mutableStateOf("") }
-    var parseError by remember { mutableStateOf<String?>(null) }
-    var address by remember { mutableStateOf("") }
-    var pcName by remember { mutableStateOf("") }
-    var rootPath by remember { mutableStateOf("/") }
-    var accessKey by remember { mutableStateOf("") }
+    var form by remember { mutableStateOf(LanPairFormState()) }
     var busy by remember { mutableStateOf(false) }
-    var error by remember { mutableStateOf<String?>(null) }
-
-    fun onPairingCodeChanged(raw: String) {
-        pairingCode = raw
-        error = null
-        if (raw.isBlank()) {
-            parseError = null
-            return
-        }
-        LanPairing.parse(raw).fold(
-            onSuccess = { parsed ->
-                address = parsed.baseUrl
-                pcName = parsed.name
-                rootPath = parsed.rootPath
-                if (parsed.key.isNotBlank()) {
-                    accessKey = parsed.key
-                }
-                parseError = null
-            },
-            onFailure = { ex ->
-                parseError = ex.message?.takeIf { it.isNotBlank() } ?: "配对码格式无效，请检查后重试"
-            }
-        )
-    }
 
     fun submit() {
-        val rawAddr = address.trim()
-        if (rawAddr.isEmpty()) {
-            error = "请粘贴配对码或输入电脑地址（如 192.168.1.10:9836）"
+        val resolved = resolveLanPairSubmission(form).getOrElse { ex ->
+            form = form.copy(submitError = ex.message ?: "输入无效，请检查后重试")
             return
         }
-        val cleanKey = accessKey.trim()
-        if (cleanKey.isEmpty()) {
-            error = "请输入访问密钥"
-            return
-        }
-        val parsedManual = LanPairing.parse(rawAddr).getOrNull()
-        val resolvedBaseUrl = parsedManual?.baseUrl ?: if (
-            rawAddr.startsWith("http://", ignoreCase = true) ||
-            rawAddr.startsWith("https://", ignoreCase = true)
-        ) {
-            rawAddr.trimEnd('/')
-        } else {
-            "http://${rawAddr.trimEnd('/')}"
-        }
-        val resolvedRoot = parsedManual?.rootPath ?: rootPath.ifBlank { "/" }
-        val resolvedName = pcName.trim()
-            .ifBlank { parsedManual?.name.orEmpty() }
-            .ifBlank { rawAddr.removePrefix("http://").removePrefix("https://").substringBefore('/').substringBefore(':') }
-            .ifBlank { "局域网电脑" }
-
         busy = true
-        error = null
+        form = form.copy(submitError = null)
         scope.launch {
             try {
-                val err = onConnect(resolvedName, resolvedBaseUrl, cleanKey, resolvedRoot, null)
+                val err = onConnect(resolved.name, resolved.baseUrl, resolved.accessKey, resolved.rootPath, null)
                 if (err == null) {
-                    accessKey = ""
+                    form = LanPairFormState()
                     onDismiss()
                 } else {
-                    error = err
+                    form = form.copy(submitError = err)
                 }
             } finally {
                 busy = false
@@ -3281,7 +3409,7 @@ private fun LanPairDialog(
 
     AlertDialog(
         modifier = Modifier.imePadding(),
-        onDismissRequest = { if (!busy) { accessKey = ""; onDismiss() } },
+        onDismissRequest = { if (!busy) { form = LanPairFormState(); onDismiss() } },
         containerColor = colors.background,
         title = { Text("配对连接局域网电脑", color = colors.textPrimary) },
         text = {
@@ -3290,19 +3418,19 @@ private fun LanPairDialog(
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 OutlinedTextField(
-                    value = pairingCode,
-                    onValueChange = ::onPairingCodeChanged,
+                    value = form.pairingCode,
+                    onValueChange = { form = onLanPairingCodeChanged(form, it) },
                     label = { Text("配对码（粘贴自动填充）") },
                     placeholder = { Text("anmusic-lan://192.168.1.10:9836?...") },
-                    isError = parseError != null,
-                    supportingText = parseError?.let { msg -> { Text(msg) } },
+                    isError = form.parseError != null,
+                    supportingText = form.parseError?.let { msg -> { Text(msg) } },
                     singleLine = true,
                     enabled = !busy,
                     modifier = Modifier.fillMaxWidth()
                 )
                 OutlinedTextField(
-                    value = address,
-                    onValueChange = { address = it; error = null },
+                    value = form.address,
+                    onValueChange = { form = onLanManualAddressChanged(form, it) },
                     label = { Text("电脑地址（IP:端口）") },
                     placeholder = { Text("192.168.1.10:9836") },
                     singleLine = true,
@@ -3310,8 +3438,8 @@ private fun LanPairDialog(
                     modifier = Modifier.fillMaxWidth()
                 )
                 OutlinedTextField(
-                    value = pcName,
-                    onValueChange = { pcName = it; error = null },
+                    value = form.pcName,
+                    onValueChange = { form = form.copy(pcName = it, submitError = null) },
                     label = { Text("电脑名称（可选）") },
                     placeholder = { Text("如：书房电脑") },
                     singleLine = true,
@@ -3319,8 +3447,8 @@ private fun LanPairDialog(
                     modifier = Modifier.fillMaxWidth()
                 )
                 AccessKeyField(
-                    value = accessKey,
-                    onValueChange = { accessKey = it; error = null },
+                    value = form.accessKey,
+                    onValueChange = { form = form.copy(accessKey = it, submitError = null) },
                     label = "访问密钥",
                     placeholder = "输入或由配对码自动填入",
                     enabled = !busy
@@ -3328,7 +3456,7 @@ private fun LanPairDialog(
                 if (busy) {
                     Text("正在连接…", style = MaterialTheme.typography.bodySmall, color = colors.textSecondary)
                 }
-                error?.let { msg ->
+                form.submitError?.let { msg ->
                     Text(
                         text = msg,
                         style = MaterialTheme.typography.bodySmall,
@@ -3339,12 +3467,12 @@ private fun LanPairDialog(
             }
         },
         confirmButton = {
-            TextButton(enabled = !busy, onClick = ::submit) {
+            TextButton(enabled = !busy && form.canSubmit, onClick = ::submit) {
                 Text("连接", color = colors.textPrimary, fontWeight = FontWeight.SemiBold)
             }
         },
         dismissButton = {
-            TextButton(enabled = !busy, onClick = { accessKey = ""; onDismiss() }) {
+            TextButton(enabled = !busy, onClick = { form = LanPairFormState(); onDismiss() }) {
                 Text("取消", color = colors.textSecondary)
             }
         }
@@ -3415,7 +3543,7 @@ private fun UpdateKeyDialog(
                     error = null
                     scope.launch {
                         try {
-                            val err = onUpdatePassword(source.id, newKey.trim())
+                            val err = onUpdatePassword(source.id, newKey)
                             if (err == null) {
                                 newKey = ""
                                 onDismiss()
