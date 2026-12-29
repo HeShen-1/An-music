@@ -2,6 +2,7 @@ package com.anmusic.player.viewmodel
 
 import android.app.Application
 import android.content.Intent
+import android.graphics.Bitmap
 import android.net.Uri
 import android.os.SystemClock
 import androidx.annotation.OptIn
@@ -31,6 +32,7 @@ import com.anmusic.player.model.AutoCategoryGroup
 import com.anmusic.player.model.ExternalAudioFocusPolicy
 import com.anmusic.player.model.HiddenItemEntry
 import com.anmusic.player.model.ImportedFolder
+import com.anmusic.player.model.LanDiscoveredPeer
 import com.anmusic.player.model.LibrarySortMode
 import com.anmusic.player.model.LocalMediaItem
 import com.anmusic.player.model.MediaFolder
@@ -68,7 +70,7 @@ enum class LibraryTab(val label: String) {
     CATEGORIES("分类"),
     FOLDERS("文件夹"),
     PLAYLISTS("歌单"),
-    WEBDAV("网盘")
+    WEBDAV("远程")
 }
 
 enum class MainDestination(val label: String) {
@@ -156,12 +158,14 @@ data class AppUiState(
     val excludedRecommendFolders: Set<String> = emptySet(),
     val activeRecommendation: RecommendationState? = null,
     val recommendationStatus: String? = null,
-    // WebDAV Cloud Browser
+    // WebDAV Cloud Browser & LAN PC Share
     val webDavSources: List<WebDavSource> = emptyList(),
     val activeWebDavSourceId: String? = null,
     val webDavPathStack: List<String> = emptyList(),
     val directoryListing: DirectoryListing = DirectoryListing(),
-    val remoteMedia: Map<String, LocalMediaItem> = emptyMap()
+    val remoteMedia: Map<String, LocalMediaItem> = emptyMap(),
+    val discoveredLanPeers: List<LanDiscoveredPeer> = emptyList(),
+    val isDiscoveringLanPeers: Boolean = false
 ) {
     private val listingMatchesPath: Boolean
         get() = activeWebDavSourceId != null && directoryListing.sourceId == activeWebDavSourceId &&
@@ -967,6 +971,35 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun refreshWebDavCurrent() = navigateWebDavAncestor(_uiState.value.webDavPathStack.lastIndex)
+
+    // ==================== LAN PC DISCOVERY, PAIRING & REMOTE IMAGES (v4 CONTRACT) ====================
+
+    fun startLanDiscovery() {
+        _uiState.update { it.copy(isDiscoveringLanPeers = true) }
+    }
+
+    fun stopLanDiscovery() {
+        _uiState.update { it.copy(isDiscoveringLanPeers = false) }
+    }
+
+    fun refreshLanDiscovery() {
+        startLanDiscovery()
+    }
+
+    @Suppress("UNUSED_PARAMETER")
+    suspend fun connectLanPc(
+        name: String,
+        baseUrl: String,
+        accessKey: String,
+        rootPath: String = "/",
+        existingSourceId: String? = null
+    ): String? = "局域网连接尚未初始化"
+
+    @Suppress("UNUSED_PARAMETER")
+    suspend fun updateWebDavPassword(sourceId: String, newPassword: String): String? = "凭据更新尚未初始化"
+
+    @Suppress("UNUSED_PARAMETER")
+    suspend fun loadRemoteImage(sourceId: String, fullUrl: String, maxDimensionPx: Int): Bitmap? = null
 
     private fun navigateWebDav(source: WebDavSource, stack: List<String>) {
         persistence.browser.navigate(viewModelScope, source, stack.last())
