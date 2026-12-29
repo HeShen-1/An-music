@@ -314,7 +314,13 @@ fun AnMusicRoot(
                     onOpenWebDavSource = viewModel::openWebDavSource,
                     onOpenWebDavDirectory = viewModel::openWebDavDirectory,
                     onNavigateWebDavUp = viewModel::navigateWebDavUp,
-                    onRefreshWebDav = viewModel::refreshWebDavCurrent
+                    onRefreshWebDav = viewModel::refreshWebDavCurrent,
+                    onStartLanDiscovery = viewModel::startLanDiscovery,
+                    onStopLanDiscovery = viewModel::stopLanDiscovery,
+                    onRefreshLanDiscovery = viewModel::refreshLanDiscovery,
+                    onConnectLanPc = viewModel::connectLanPc,
+                    onUpdateWebDavPassword = viewModel::updateWebDavPassword,
+                    onLoadRemoteImage = viewModel::loadRemoteImage
                 )
 
                 !pip && appState.destination == MainDestination.MIXER -> MixerScreen(
