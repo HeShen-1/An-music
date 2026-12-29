@@ -35,7 +35,9 @@ class LocalMediaScanner(private val context: Context) {
         val sourceStatus: Map<String, SourceStatus>,
         val revokedSafFolders: Set<String>,
         val aliases: Map<String, String>,
-        val folderMembers: Map<String, Set<String>>
+        val folderMembers: Map<String, Set<String>>,
+        val safParents: Map<String, String> = emptyMap(),
+        val audioFileNames: Map<String, String> = emptyMap()
     )
 
     suspend fun scanAll(
@@ -46,6 +48,7 @@ class LocalMediaScanner(private val context: Context) {
         val statuses = linkedMapOf<String, SourceStatus>()
         val aliases = mutableMapOf<String, String>()
         val safMembers = mutableMapOf<String, MutableSet<String>>()
+        val safParents = mutableMapOf<String, String>()
         val safNames = mutableMapOf<String, String>()
         val minAudioMs = minAudioDurationSec * 1000L
         fun scan(source: String, read: () -> List<LocalMediaItem>) {
@@ -60,7 +63,8 @@ class LocalMediaScanner(private val context: Context) {
             }
         }
         val mediaIndex = mutableMapOf<Pair<String, Long>, String>()
-        scan("MediaStore.Audio") { scanMediaStoreAudio(minAudioMs, mediaIndex) }
+        val audioFileNames = mutableMapOf<String, String>()
+        scan("MediaStore.Audio") { scanMediaStoreAudio(minAudioMs, mediaIndex, audioFileNames) }
         scan("MediaStore.Video") { scanMediaStoreVideo(mediaIndex) }
         if (Build.VERSION.SDK_INT >= 29) {
             for ((id, matches) in mediaIndex.entries.groupBy { it.key.second }) {
@@ -83,7 +87,7 @@ class LocalMediaScanner(private val context: Context) {
             }
         }
         for (folder in importedFolders) {
-            statuses[folder.treeUri] = scanSafFolder(folder, minAudioMs) { item, uri ->
+            statuses[folder.treeUri] = scanSafFolder(folder, minAudioMs, safParents) { item, uri ->
                 val mapped = if (Build.VERSION.SDK_INT >= 29) {
                     runCatching { MediaStore.getMediaUri(context, uri) }.getOrNull()
                 } else null
@@ -108,7 +112,7 @@ class LocalMediaScanner(private val context: Context) {
                 members.size, isSaf = path in safNames)
         }.sortedBy { it.name.lowercase(Locale.getDefault()) }
         val revoked = importedFolders.map { it.treeUri }.filter { statuses[it] == SourceStatus.PERMISSION_DENIED }.toSet()
-        ScanResult(sorted, folders, statuses, revoked, aliases, folderMembers)
+        ScanResult(sorted, folders, statuses, revoked, aliases, folderMembers, safParents, audioFileNames)
     }
 
     fun hasSelectedVideoAccess(): Boolean = Build.VERSION.SDK_INT >= 34 &&
@@ -121,7 +125,11 @@ class LocalMediaScanner(private val context: Context) {
             context.contentResolver.releasePersistableUriPermission(uri, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
     }
 
-    private fun scanMediaStoreAudio(minAudioMs: Long, index: MutableMap<Pair<String, Long>, String>): List<LocalMediaItem> {
+    private fun scanMediaStoreAudio(
+        minAudioMs: Long,
+        index: MutableMap<Pair<String, Long>, String>,
+        audioFileNames: MutableMap<String, String>
+    ): List<LocalMediaItem> {
         val results = mutableListOf<LocalMediaItem>()
         val collection = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
         val relativeCol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -135,12 +143,14 @@ class LocalMediaScanner(private val context: Context) {
             MediaStore.Audio.Media.DISPLAY_NAME,
             MediaStore.Audio.Media.TITLE,
             MediaStore.Audio.Media.ARTIST,
+            MediaStore.Audio.Media.ALBUM,
             MediaStore.Audio.Media.DURATION,
             MediaStore.Audio.Media.SIZE,
             MediaStore.Audio.Media.MIME_TYPE,
             MediaStore.Audio.Media.DATE_MODIFIED,
             relativeCol
-        ) + if (Build.VERSION.SDK_INT >= 29) arrayOf(MediaStore.MediaColumns.VOLUME_NAME) else emptyArray()
+        ) + (if (Build.VERSION.SDK_INT >= 29) arrayOf(MediaStore.MediaColumns.VOLUME_NAME) else emptyArray()) +
+            (if (Build.VERSION.SDK_INT >= 30) arrayOf(MediaStore.Audio.Media.GENRE) else emptyArray())
 
         context.contentResolver.query(
             collection,
@@ -152,6 +162,8 @@ class LocalMediaScanner(private val context: Context) {
             val idIdx = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media._ID)
             val nameIdx = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DISPLAY_NAME)
             val titleIdx = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.TITLE)
+            val albumIdx = cursor.getColumnIndex(MediaStore.Audio.Media.ALBUM)
+            val genreIdx = if (Build.VERSION.SDK_INT >= 30) cursor.getColumnIndex(MediaStore.Audio.Media.GENRE) else -1
             val artistIdx = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.ARTIST)
             val durIdx = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DURATION)
             val sizeIdx = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.SIZE)
@@ -178,6 +190,8 @@ class LocalMediaScanner(private val context: Context) {
                 val folderPath = volumeFolderPath(volume, normalizeFolderPath(rawPath, Build.VERSION.SDK_INT >= 29))
                 val folderName = folderPath.substringAfterLast('/').ifBlank { "音频" }
                 val cleanTitle = cleanDisplayTitle(titleRaw, displayName)
+                // A tagged title can omit the work number present in the actual file name.
+                if (cleanTitle != displayName.substringBeforeLast('.')) audioFileNames[uri] = displayName
                 val cleanArtist = if (artistRaw.isNullOrBlank() || artistRaw == "<unknown>") "" else artistRaw
 
                 results.add(
@@ -186,6 +200,8 @@ class LocalMediaScanner(private val context: Context) {
                         uri = uri,
                         title = cleanTitle,
                         artist = cleanArtist,
+                        album = if (albumIdx >= 0) cursor.getString(albumIdx).orEmpty() else "",
+                        genre = if (genreIdx >= 0) cursor.getString(genreIdx).orEmpty() else "",
                         folderName = folderName,
                         folderPath = folderPath,
                         mimeType = mime,
@@ -214,12 +230,15 @@ class LocalMediaScanner(private val context: Context) {
             MediaStore.Video.Media._ID,
             MediaStore.Video.Media.DISPLAY_NAME,
             MediaStore.Video.Media.TITLE,
+            MediaStore.Video.Media.WIDTH,
+            MediaStore.Video.Media.HEIGHT,
             MediaStore.Video.Media.DURATION,
             MediaStore.Video.Media.SIZE,
             MediaStore.Video.Media.MIME_TYPE,
             MediaStore.Video.Media.DATE_MODIFIED,
             relativeCol
-        ) + if (Build.VERSION.SDK_INT >= 29) arrayOf(MediaStore.MediaColumns.VOLUME_NAME) else emptyArray()
+        ) + if (Build.VERSION.SDK_INT >= 29) arrayOf(MediaStore.MediaColumns.VOLUME_NAME, MediaStore.MediaColumns.ORIENTATION)
+            else emptyArray()
 
         context.contentResolver.query(
             collection,
@@ -231,6 +250,9 @@ class LocalMediaScanner(private val context: Context) {
             val idIdx = cursor.getColumnIndexOrThrow(MediaStore.Video.Media._ID)
             val nameIdx = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DISPLAY_NAME)
             val titleIdx = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.TITLE)
+            val widthIdx = cursor.getColumnIndex(MediaStore.Video.Media.WIDTH)
+            val heightIdx = cursor.getColumnIndex(MediaStore.Video.Media.HEIGHT)
+            val rotationIdx = if (Build.VERSION.SDK_INT >= 29) cursor.getColumnIndex(MediaStore.MediaColumns.ORIENTATION) else -1
             val durIdx = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DURATION)
             val sizeIdx = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.SIZE)
             val mimeIdx = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.MIME_TYPE)
@@ -268,6 +290,9 @@ class LocalMediaScanner(private val context: Context) {
                         durationMs = duration,
                         sizeBytes = size,
                         dateModifiedSec = modified,
+                        videoWidth = if (widthIdx >= 0) cursor.getInt(widthIdx) else 0,
+                        videoHeight = if (heightIdx >= 0) cursor.getInt(heightIdx) else 0,
+                        videoRotation = if (rotationIdx >= 0) cursor.getInt(rotationIdx) else 0,
                         kind = MediaKind.VIDEO
                     )
                 )
@@ -279,6 +304,7 @@ class LocalMediaScanner(private val context: Context) {
     private suspend fun scanSafFolder(
         folder: ImportedFolder,
         minAudioMs: Long,
+        safParents: MutableMap<String, String>,
         accept: (LocalMediaItem, Uri) -> Unit
     ): SourceStatus {
         val tree = Uri.parse(folder.treeUri)
@@ -301,6 +327,7 @@ class LocalMediaScanner(private val context: Context) {
             val (parent, name) = pending.removeFirst()
             if (!visited.add(parent)) continue
             try {
+                val parentPath = DocumentsContract.buildDocumentUriUsingTree(tree, parent).toString()
                 val children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, parent)
                 context.contentResolver.query(children, columns, null, null, null)?.use { cursor ->
                     while (cursor.moveToNext()) {
@@ -309,21 +336,22 @@ class LocalMediaScanner(private val context: Context) {
                         val title = cursor.getString(1) ?: continue
                         val mime = cursor.getString(2).orEmpty()
                         if (mime == Document.MIME_TYPE_DIR) {
+                            safParents[DocumentsContract.buildDocumentUriUsingTree(tree, id).toString()] = parentPath
                             pending.add(id to title)
                             continue
                         }
                         val ext = title.substringAfterLast('.', "").lowercase(Locale.ROOT)
                         val kind = classifyKind(ext, mime) ?: continue
                         val uri = DocumentsContract.buildDocumentUriUsingTree(tree, id)
-                        val duration = probeDurationFast(uri)
-                        if (kind == MediaKind.AUDIO && !includeDuration(duration, minAudioMs)) continue
-                        accept(LocalMediaItem(
+                        val item = probeMetadata(uri, LocalMediaItem(
                             id = uri.toString(), uri = uri.toString(), title = title.substringBeforeLast('.'),
-                            folderName = name, folderPath = DocumentsContract.buildDocumentUriUsingTree(tree, parent).toString(),
+                            folderName = name, folderPath = parentPath,
                             mimeType = mime, formatLabel = extractFormatLabel(title, mime),
-                            durationMs = duration, sizeBytes = cursor.getLong(3),
-                            dateModifiedSec = cursor.getLong(4) / 1000, kind = kind, isFromSaf = true
-                        ), uri)
+                            sizeBytes = cursor.getLong(3), dateModifiedSec = cursor.getLong(4) / 1000,
+                            kind = kind, isFromSaf = true
+                        ))
+                        if (kind == MediaKind.AUDIO && !includeDuration(item.durationMs, minAudioMs)) continue
+                        accept(item, uri)
                     }
                 } ?: throw IOException("Document provider unavailable")
             } catch (e: SecurityException) {
@@ -338,13 +366,25 @@ class LocalMediaScanner(private val context: Context) {
         return status
     }
 
-    private fun probeDurationFast(uri: Uri): Long {
+    private fun probeMetadata(uri: Uri, item: LocalMediaItem): LocalMediaItem {
         val retriever = MediaMetadataRetriever()
+        fun read(key: Int) = retriever.extractMetadata(key).orEmpty()
         return try {
             retriever.setDataSource(context, uri)
-            retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+            val duration = read(MediaMetadataRetriever.METADATA_KEY_DURATION).toLongOrNull() ?: 0L
+            if (item.kind == MediaKind.VIDEO) item.copy(
+                durationMs = duration,
+                videoWidth = read(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH).toIntOrNull() ?: 0,
+                videoHeight = read(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT).toIntOrNull() ?: 0,
+                videoRotation = read(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION).toIntOrNull() ?: 0
+            ) else item.copy(
+                durationMs = duration,
+                artist = read(MediaMetadataRetriever.METADATA_KEY_ARTIST),
+                album = read(MediaMetadataRetriever.METADATA_KEY_ALBUM),
+                genre = read(MediaMetadataRetriever.METADATA_KEY_GENRE)
+            )
         } catch (_: Exception) {
-            0L
+            item
         } finally {
             runCatching { retriever.release() }
         }

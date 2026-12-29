@@ -10,6 +10,8 @@ import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
+import androidx.media3.common.VideoSize
+import kotlin.math.roundToInt
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSource
 import androidx.media3.exoplayer.DefaultRenderersFactory
@@ -46,7 +48,8 @@ class TrackChannel(
     private val onRouteChanged: () -> Unit,
     initialPositionMs: Long = 0L,
     private val onCompleted: (String) -> Unit = {},
-    private val resumePosition: (String) -> Long = { 0L }
+    private val resumePosition: (String) -> Long = { 0L },
+    private val onAutoAdvance: (TrackChannel) -> Unit = {}
 ) {
     private val gainProcessor = GainAudioProcessor()
 
@@ -64,6 +67,10 @@ class TrackChannel(
     var currentMedia: LocalMediaItem = queue[queueIndex]
         private set
 
+    var videoWidth: Int = 0
+        private set
+    var videoHeight: Int = 0
+        private set
     var volumePercent: Int = 100
         private set
     var speed: Float = 1.0f
@@ -137,6 +144,12 @@ class TrackChannel(
         }
 
         player.addListener(object : Player.Listener {
+            override fun onVideoSizeChanged(videoSize: VideoSize) {
+                videoWidth = (videoSize.width * videoSize.pixelWidthHeightRatio).roundToInt()
+                videoHeight = videoSize.height
+                onStateChanged()
+            }
+
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 onStateChanged()
             }
@@ -174,7 +187,8 @@ class TrackChannel(
                     queueIndex = idx
                     currentMedia = queue[idx]
                     clearLoop()
-                    if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO || reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT) {
+                    if (natural) {
+                        if (currentMedia.uri != leaving.uri && player.playWhenReady) onAutoAdvance(this@TrackChannel)
                         onCompleted(leaving.uri)
                         val start = resumePosition(currentMedia.uri)
                         if (start > 0L) player.seekTo(idx, start)
@@ -200,6 +214,8 @@ class TrackChannel(
     ) {
         if (newQueue.isEmpty()) return
         occurrence = serials.incrementAndGet()
+        videoWidth = 0
+        videoHeight = 0
         queue = newQueue
         queueIndex = startIndex.coerceIn(0, queue.lastIndex)
         currentMedia = queue[queueIndex]

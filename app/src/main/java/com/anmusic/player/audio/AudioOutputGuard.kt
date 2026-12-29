@@ -7,6 +7,7 @@ import android.media.AudioManager
 import android.media.MediaRouter
 import android.os.Build
 import com.anmusic.player.model.SpeakerGuardMode
+import com.anmusic.player.model.TrackState
 
 enum class OutputRoute { PRIVATE_HEADSET, SPEAKER, AMBIGUOUS_EXTERNAL }
 internal data class RouteSelection(val route: OutputRoute, val deviceIds: Set<Int>)
@@ -61,4 +62,60 @@ object AudioOutputGuard {
         confirmed -> PlaybackGate.Allowed
         else -> PlaybackGate.AllowedAutoMuted(request.trackIds)
     }
+}
+
+internal val PlaybackGate.isAllowed: Boolean
+    get() = this == PlaybackGate.Allowed || this is PlaybackGate.AllowedAutoMuted
+
+/** Guard mute is a layer over user mute. Only the latter belongs in presets and undo snapshots. */
+internal class PlaybackGuardState {
+    private val autoMutedByGuardIds = mutableSetOf<String>()
+    private var previousRoute: OutputRoute? = null
+    private var previousMode: SpeakerGuardMode? = null
+
+    enum class Change { NONE, REFRESH_GAIN, PAUSE }
+
+    fun observe(route: OutputRoute, mode: SpeakerGuardMode, unmutedPlaying: Set<String>): Change {
+        val unplugged = previousRoute == OutputRoute.PRIVATE_HEADSET && route != OutputRoute.PRIVATE_HEADSET
+        val enabled = previousMode == SpeakerGuardMode.OFF && mode == SpeakerGuardMode.AUTO_MUTE
+        previousRoute = route
+        previousMode = mode
+        if (route == OutputRoute.PRIVATE_HEADSET) {
+            if (autoMutedByGuardIds.isEmpty()) return Change.NONE
+            autoMutedByGuardIds.clear()
+            return Change.REFRESH_GAIN
+        }
+        if (mode == SpeakerGuardMode.OFF) return Change.NONE
+        if (mode == SpeakerGuardMode.HEADPHONES_ONLY || unplugged) {
+            if (unmutedPlaying.any { it !in autoMutedByGuardIds }) return Change.PAUSE
+        } else if (enabled && autoMutedByGuardIds.addAll(unmutedPlaying)) return Change.REFRESH_GAIN
+        return Change.NONE
+    }
+
+    fun start(gate: PlaybackGate, manuallyMuted: Set<String>, alreadyChecked: Set<String> = emptySet()): PlaybackGate {
+        if (gate !is PlaybackGate.AllowedAutoMuted) return gate
+        val added = gate.trackIds - manuallyMuted - autoMutedByGuardIds - alreadyChecked
+        autoMutedByGuardIds.addAll(added)
+        return PlaybackGate.AllowedAutoMuted(added)
+    }
+
+    fun toggleMute(id: String, manuallyMuted: Boolean): Boolean {
+        val automatic = autoMutedByGuardIds.remove(id)
+        return !manuallyMuted && !automatic
+    }
+
+    fun volumeChanged(id: String, old: Int, new: Int, manuallyMuted: Boolean): Boolean {
+        if (new <= old || new <= 0) return manuallyMuted
+        forget(id)
+        return false
+    }
+
+    fun snapshot(track: TrackState, waiting: Boolean): TrackState {
+        val automatic = isAutoMuted(track.trackId)
+        return track.copy(playWhenReady = track.playWhenReady || waiting,
+            isMuted = track.isMuted || automatic, isAutoMutedByGuard = automatic)
+    }
+
+    fun isAutoMuted(id: String) = id in autoMutedByGuardIds
+    fun forget(id: String) { autoMutedByGuardIds.remove(id) }
 }

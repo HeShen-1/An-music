@@ -243,7 +243,7 @@ class PlaybackForegroundService : MediaSessionService() {
         }
 
         private fun gateFuture(result: PlaybackGate): ListenableFuture<*> =
-            if (result == PlaybackGate.Allowed) Futures.immediateVoidFuture()
+            if (result.isAllowed) Futures.immediateVoidFuture()
             else Futures.immediateFailedFuture<Void>(IllegalStateException("Playback needs a safe route or foreground authorization"))
 
         override fun handleStop(): ListenableFuture<*> {

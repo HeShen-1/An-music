@@ -12,12 +12,18 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import com.anmusic.player.AnMusicApp
 import com.anmusic.player.audio.PlaybackGate
+import com.anmusic.player.audio.isAllowed
 import com.anmusic.player.audio.MixerMath
 import com.anmusic.player.audio.MultiTrackPlaybackEngine
 import com.anmusic.player.data.AppPersistenceRepository.PersistedState
 import com.anmusic.player.data.DirectoryListing
 import com.anmusic.player.data.LocalMediaScanner
+import com.anmusic.player.data.MediaAutoClassifier
+import com.anmusic.player.data.hiddenEntries
+import com.anmusic.player.data.hideItems
 import com.anmusic.player.data.reconcileScan
+import com.anmusic.player.data.restoreHidden
+import com.anmusic.player.data.visibleTo
 import com.anmusic.player.data.StatsRecommender
 import com.anmusic.player.data.WebDavClient
 import com.anmusic.player.model.AppSettings
@@ -39,6 +45,7 @@ import com.anmusic.player.model.TimestampBookmark
 import com.anmusic.player.model.WebDavEntry
 import com.anmusic.player.model.WebDavSource
 import com.anmusic.player.security.AuthResult
+import java.util.Locale
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -164,6 +171,37 @@ data class AppUiState(
     val webDavError: String? get() = directoryListing.error.takeIf { listingMatchesPath }
 }
 
+internal fun libraryPlaybackOf(mixer: MixerUiState): LibraryPlayback {
+    val audio = mixer.allAudioTracks
+    return LibraryPlayback(
+        primaryUri = mixer.primaryTrack?.media?.uri,
+        overlayUris = mixer.overlayTracks.mapTo(hashSetOf()) { it.media.uri },
+        playingUris = audio.filter { it.isPlaying }.mapTo(hashSetOf()) { it.media.uri }.apply {
+            if (mixer.videoTrack.isPlaying) mixer.videoTrack.media?.let { add(it.uri) }
+        },
+        activeTrackCount = mixer.activeTrackCount,
+        audioTrackCount = audio.size
+    )
+}
+
+internal fun AppUiState.folderItems(paths: List<String>): List<LocalMediaItem> {
+    val selected = paths.toSet()
+    val byUri = allMedia.associateBy { aliases[it.uri] ?: it.uri }
+    fun stat(item: LocalMediaItem) = mediaStats[aliases[item.uri] ?: item.uri]
+    return folders.filter { it.path in selected }.flatMap { folder ->
+        val items = folderMembers[folder.path].orEmpty().mapNotNull { byUri[aliases[it] ?: it] }
+        when (sortMode) {
+            LibrarySortMode.RECENT_ADDED -> items.sortedByDescending { it.dateModifiedSec }
+            LibrarySortMode.LEAST_PLAYED -> items.sortedWith(compareBy(
+                { stat(it)?.playCount ?: 0 }, { stat(it)?.totalListenMs ?: 0L }, { it.title.lowercase(Locale.getDefault()) }
+            ))
+            LibrarySortMode.MOST_PLAYED -> items.sortedWith(compareByDescending<LocalMediaItem> { stat(it)?.playCount ?: 0 }
+                .thenByDescending { stat(it)?.totalListenMs ?: 0L })
+            LibrarySortMode.RECENT_PLAYED -> items.sortedByDescending { stat(it)?.lastPlayedAtMs ?: 0L }
+        }
+    }.distinctBy { aliases[it.uri] ?: it.uri }
+}
+
 @OptIn(UnstableApi::class)
 class AnMusicViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -177,16 +215,7 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
     val lockStatus = persistence.security.status
     val playbackGate get() = engine.playbackGate
     val libraryPlayback by lazy { mixerState.map { mixer ->
-        val audio = mixer.allAudioTracks
-        LibraryPlayback(
-            primaryUri = mixer.primaryTrack?.media?.uri,
-            overlayUris = mixer.overlayTracks.mapTo(hashSetOf()) { it.media.uri },
-            playingUris = audio.filter { it.isPlaying }.mapTo(hashSetOf()) { it.media.uri }.apply {
-                if (mixer.videoTrack.isPlaying) mixer.videoTrack.media?.let { add(it.uri) }
-            },
-            activeTrackCount = mixer.activeTrackCount,
-            audioTrackCount = mixer.audioTrackCount
-        )
+        libraryPlaybackOf(mixer)
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), LibraryPlayback()) }
     private val _uiState = MutableStateFlow(AppUiState())
     val uiState: StateFlow<AppUiState> = _uiState.asStateFlow()
@@ -195,6 +224,9 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
     val feedback = _feedback.asStateFlow()
 
     private var scanJob: Job? = null
+    // Keep all three unfiltered collections together so a restore never mixes two scans.
+    private var rawScan: LocalMediaScanner.ScanResult? = null
+    private var libraryGeneration = 0L
     private var mediaAccessInitialized = false
     private var backgroundedAtElapsedMs: Long? = null
     private var relockJob: Job? = null
@@ -212,12 +244,6 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
         private set
     val hasExternalTransition get() = safPickerInFlight || _systemAuth.value != null
 
-    private data class PendingPresentation(
-        val requestId: Long,
-        val showVideo: Boolean,
-        val recommendation: RecommendationState?
-    )
-    private var pendingPresentation: PendingPresentation? = null
     private data class RecommendationStart(val card: RecommendationState, val trackId: String?)
     private var startingRecommendation: RecommendationStart? = null
 
@@ -245,7 +271,9 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
 
     suspend fun prepare() {
         if (_uiState.value.loaded) return
-        publishPersisted(persistence.awaitLoaded())
+        val saved = persistence.awaitLoaded()
+        publishPersisted(saved)
+        refreshLibrary()
         _uiState.update { it.copy(loaded = true) }
         viewModelScope.launch {
             mixerState.collect { mixer ->
@@ -270,7 +298,6 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             playbackGate.collect { gate ->
                 if (gate.failureMessage() != null) startingRecommendation = null
-                if (gate is PlaybackGate.RequiresSpeakerConfirmation && _uiState.value.isAppLocked) dismissPendingSpeakerPlayback()
             }
         }
     }
@@ -413,44 +440,30 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
         relockedDuringDeparture = true
         lockEntry++
         if (_uiState.value.isInPictureInPicture) engine.onAppEnteredBackground(false)
-        dismissPendingSpeakerPlayback()
         _systemAuth.value = null
         _systemAuthOutcome.value = null
         startingRecommendation = null
         _uiState.update { it.copy(isAppLocked = true, lockEntryId = lockEntry, showSettingsSheet = false, recommendationStatus = null) }
     }
 
-    fun confirmPendingSpeakerPlayback(id: Long) {
-        if ((playbackGate.value as? PlaybackGate.RequiresSpeakerConfirmation)?.request?.id != id) return
-        val pending = pendingPresentation?.takeIf { it.requestId == id }
-        pendingPresentation = null
-        val result = engine.confirmSpeakerRequest(id)
-        presentPlayback(result, pending?.showVideo == true, pending?.recommendation)
-    }
+    @Suppress("UNUSED_PARAMETER")
+    fun confirmPendingSpeakerPlayback(id: Long) {}
 
     fun clearPlaybackFailure(gate: PlaybackGate) {
         if (playbackGate.value == gate && gate.failureMessage() != null) engine.dismissSpeakerRequest()
     }
 
-    fun dismissPendingSpeakerPlayback() {
-        if (pendingPresentation?.recommendation != null) {
-            startingRecommendation = null
-            _uiState.update { it.copy(recommendationStatus = null) }
-        }
-        pendingPresentation = null
-        engine.dismissSpeakerRequest()
-    }
+    fun dismissPendingSpeakerPlayback() {}
 
     private fun presentPlayback(
         gate: PlaybackGate,
         showVideo: Boolean = false,
         recommendation: RecommendationState? = null
     ): PlaybackGate {
-        pendingPresentation = when (gate) {
-            is PlaybackGate.RequiresSpeakerConfirmation -> PendingPresentation(gate.request.id, showVideo, recommendation)
-            else -> null
+        if (gate is PlaybackGate.AllowedAutoMuted && gate.trackIds.isNotEmpty()) {
+            emitFeedback("未检测到耳机，已默认静音播放")
         }
-        if (gate == PlaybackGate.Allowed && showVideo && recommendation == null) setDestination(MainDestination.VIDEO)
+        if (gate.isAllowed && showVideo && recommendation == null) setDestination(MainDestination.VIDEO)
         if (gate.failureMessage() != null) startingRecommendation = null
         return gate
     }
@@ -477,17 +490,12 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
             try {
                 val result = scanner.scanAll(current.importedFolders, current.settings.minAudioDurationSec)
                 ensureActive()
-                publishPersisted(persistence.reconcileScan(result))
-                _uiState.update {
-                    it.copy(
-                        isScanning = false,
-                        allMedia = result.allMedia,
-                        folders = result.folders,
-                        sourceStatus = result.sourceStatus,
-                        revokedSafFolders = result.revokedSafFolders,
-                        folderMembers = result.folderMembers
-                    )
-                }
+                persistence.reconcileScan(result)
+                ensureActive()
+                rawScan = result
+                publishPersisted(persistence.load())
+                refreshLibrary()
+                _uiState.update { it.copy(isScanning = false) }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -495,6 +503,32 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
                 _uiState.update { it.copy(isScanning = false) }
                 emitFeedback("无法扫描本地媒体：${e.localizedMessage}")
             }
+        }
+    }
+
+    private suspend fun refreshLibrary() {
+        val generation = ++libraryGeneration
+        val raw = rawScan
+        val saved = persistence.load()
+        val (visible, categories) = withContext(Dispatchers.Default) {
+            val filtered = raw?.visibleTo(saved)
+            filtered to MediaAutoClassifier.classify(filtered?.allMedia.orEmpty(), raw?.audioFileNames.orEmpty())
+        }
+        if (generation != libraryGeneration) return
+        _uiState.update { state ->
+            state.copy(
+                allMedia = visible?.allMedia.orEmpty(),
+                folders = visible?.folders.orEmpty(),
+                folderMembers = visible?.folderMembers.orEmpty(),
+                sourceStatus = visible?.sourceStatus.orEmpty(),
+                revokedSafFolders = visible?.revokedSafFolders.orEmpty(),
+                autoCategories = categories,
+                selectedCategoryId = state.selectedCategoryId?.takeIf { id -> categories.any { it.id == id } },
+                selectedFolderPath = state.selectedFolderPath?.takeIf { it in visible?.folderMembers.orEmpty() },
+                hiddenMediaUris = saved.hiddenMediaUris,
+                hiddenFolderPaths = saved.hiddenFolderPaths,
+                hiddenEntries = saved.hiddenEntries()
+            )
         }
     }
 
@@ -513,6 +547,7 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
         _uiState.update {
             it.copy(
                 libraryTab = tab,
+                selectedCategoryId = if (tab == LibraryTab.CATEGORIES) it.selectedCategoryId else null,
                 selectedFolderPath = if (tab != LibraryTab.FOLDERS) null else it.selectedFolderPath,
                 selectedPlaylistId = if (tab != LibraryTab.PLAYLISTS) null else it.selectedPlaylistId
             )
@@ -552,7 +587,6 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun setInPictureInPicture(inPip: Boolean) {
-        if (inPip && _uiState.value.loaded) dismissPendingSpeakerPlayback()
         _uiState.update { it.copy(isInPictureInPicture = inPip) }
     }
 
@@ -618,16 +652,12 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
             if (previousError == null) return playbackGate.value
         }
         val overlayStart = if (overlay) engine.addOverlayTrack(item, queue, queue.indexOf(item)) else null
-        val gate = overlayStart?.gate ?: if (video) engine.openVideo(item)
+        val gate = overlayStart?.gate ?: if (video) engine.openVideo(item, queue)
             else playPrimary(item, queue.filter { it.kind == MediaKind.AUDIO })
         val trackId = overlayStart?.trackId ?: if (video) null else mixerState.value.primaryTrack?.trackId
         startingRecommendation = RecommendationStart(recommendation, trackId)
         _uiState.update {
-            it.copy(recommendationStatus = when (gate) {
-                PlaybackGate.Allowed -> "正在准备播放…"
-                is PlaybackGate.RequiresSpeakerConfirmation -> "请先确认输出方式"
-                else -> null
-            })
+            it.copy(recommendationStatus = if (gate.isAllowed) "正在准备播放…" else null)
         }
         return presentPlayback(gate, video, recommendation)
     }
@@ -640,7 +670,6 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
 
     fun dismissRecommendation() {
         startingRecommendation = null
-        if (pendingPresentation?.recommendation != null) dismissPendingSpeakerPlayback()
         clearPlaybackFailure(playbackGate.value)
         _uiState.update { it.copy(activeRecommendation = null, recommendationStatus = null) }
     }
@@ -910,7 +939,6 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
 
     private fun navigateWebDav(source: WebDavSource, stack: List<String>) {
         persistence.browser.navigate(viewModelScope, source, stack.last())
-        if (_uiState.value.activeRecommendation?.browserGeneration != null) dismissPendingSpeakerPlayback()
         _uiState.update {
             it.copy(activeWebDavSourceId = source.id, webDavPathStack = stack,
                 directoryListing = persistence.browser.listing.value,
@@ -976,7 +1004,7 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
     // ==================== MEDIA OPENING SEMANTICS (WITH SPEAKER GUARD) ====================
 
     fun onMediaItemClicked(item: LocalMediaItem, contextQueue: List<LocalMediaItem>) {
-        if (item.kind == MediaKind.VIDEO) presentPlayback(engine.openVideo(item), showVideo = true)
+        if (item.kind == MediaKind.VIDEO) openVideo(item, contextQueue)
         else presentPlayback(playPrimary(item, contextQueue.filter { it.kind == MediaKind.AUDIO }))
     }
 
@@ -998,15 +1026,17 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
     fun addMultipleOverlayTracks(items: List<LocalMediaItem>) {
         if (items.isEmpty()) return
         var added = 0
+        val muted = mutableSetOf<String>()
         for (item in items) {
             val gate = engine.addOverlayTrack(item, listOf(item), 0).gate
-            if (gate != PlaybackGate.Allowed) {
+            if (!gate.isAllowed) {
                 presentPlayback(gate)
-                if (added > 0) emitFeedback("已叠加 $added 条音轨")
-                return
+                break
             }
+            if (gate is PlaybackGate.AllowedAutoMuted) muted.addAll(gate.trackIds)
             added++
         }
+        if (muted.isNotEmpty()) presentPlayback(PlaybackGate.AllowedAutoMuted(muted))
         if (added > 0) emitFeedback("已叠加 $added 条音轨")
     }
 
@@ -1064,46 +1094,94 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
     fun reportSafPickerFailure() = emitFeedback("设备上没有可用的文件夹选择器")
     fun closeVideo() = engine.closeVideo()
 
-    // ==================== V3 CONTRACT STUBS (IMPLEMENTED BY BACKEND WORKER) ====================
-
     fun openVideo(item: LocalMediaItem, contextQueue: List<LocalMediaItem> = listOf(item)) {
-        onMediaItemClicked(item, contextQueue)
+        presentPlayback(engine.openVideo(item, contextQueue), showVideo = true)
     }
 
-    fun videoNext() {}
+    fun videoNext() { presentPlayback(engine.videoNext()) }
 
-    fun videoPrevious() {}
+    fun videoPrevious() { presentPlayback(engine.videoPrevious()) }
 
-    fun cycleVideoLoopMode() {}
+    fun cycleVideoLoopMode() { engine.cycleVideoLoopMode() }
 
-    fun setVideoTemporarySpeed(speed: Float?) {
-        if (speed != null) engine.setVideoSpeed(speed)
-    }
+    fun setVideoTemporarySpeed(speed: Float?) { engine.setVideoTemporarySpeed(speed) }
 
     fun openCategory(categoryId: String?) {
         _uiState.update { it.copy(selectedCategoryId = categoryId) }
     }
 
-    fun hideMediaItems(uris: List<String>) {}
+    fun hideMediaItems(uris: List<String>) {
+        val state = _uiState.value
+        val media = state.allMedia.associateBy { it.uri } + state.remoteMedia
+        hide(uris.associateWith { uri -> media[state.aliases[uri] ?: uri]?.title.orEmpty() }, folders = false)
+    }
 
-    fun hideFolders(folderPaths: List<String>) {}
+    fun hideFolders(folderPaths: List<String>) {
+        val names = _uiState.value.folders.associate { it.path to it.name }
+        hide(folderPaths.associateWith { names[it].orEmpty() }, folders = true)
+    }
 
-    fun unhideMediaItem(uri: String) {}
+    private fun hide(names: Map<String, String>, folders: Boolean) = persist {
+        if (names.isEmpty()) return@persist
+        var added = emptySet<String>()
+        persistence.update { state ->
+            val next = state.hideItems(names, folders)
+            added = if (folders) next.hiddenFolderPaths - state.hiddenFolderPaths
+                else next.hiddenMediaUris - state.hiddenMediaUris
+            next
+        }
+        if (added.isEmpty()) return@persist
+        refreshLibrary()
+        val type = if (folders) "文件夹" else "文件"
+        enqueueFeedback(UserFeedbackEvent("已隐藏 ${added.size} 个$type", "撤销") {
+            if (folders) restore(paths = added) else restore(uris = added)
+        })
+    }
 
-    fun unhideFolder(folderPath: String) {}
+    private fun restore(uris: Set<String> = emptySet(), paths: Set<String> = emptySet(), all: Boolean = false) = persist {
+        persistence.update { if (all) it.restoreHidden() else it.restoreHidden(uris, paths) }
+        refreshLibrary()
+        if (rawScan == null) rescanLibrary()
+    }
 
-    fun restoreAllHidden() {}
+    fun unhideMediaItem(uri: String) { restore(uris = setOf(uri)) }
 
-    fun playFoldersAsQueue(folderPaths: List<String>) {}
+    fun unhideFolder(folderPath: String) { restore(paths = setOf(folderPath)) }
 
-    fun addFoldersAsOverlayTracks(folderPaths: List<String>) {}
+    fun restoreAllHidden() { restore(all = true) }
 
-    fun addFoldersToPlaylist(playlistId: String, folderPaths: List<String>) {}
+    private fun folderAudio(paths: List<String>): List<LocalMediaItem> {
+        val audio = _uiState.value.folderItems(paths).filter { it.kind == MediaKind.AUDIO }
+        if (audio.isEmpty()) emitFeedback("所选文件夹中没有可播放的音频")
+        return audio
+    }
+
+    fun playFoldersAsQueue(folderPaths: List<String>) {
+        val queue = folderAudio(folderPaths)
+        queue.firstOrNull()?.let { presentPlayback(playPrimary(it, queue)) }
+    }
+
+    fun addFoldersAsOverlayTracks(folderPaths: List<String>) {
+        addMultipleOverlayTracks(folderAudio(folderPaths))
+    }
+
+    fun addFoldersToPlaylist(playlistId: String, folderPaths: List<String>) {
+        addMediaBatchToPlaylist(playlistId, _uiState.value.folderItems(folderPaths).map { it.uri })
+    }
 
     suspend fun createPlaylistWithFolders(name: String, folderPaths: List<String>): String? =
-        createPlaylistWithMedia(name, emptyList())
+        createPlaylistWithMedia(name, _uiState.value.folderItems(folderPaths).map { it.uri })
 
-    fun setExcludeFoldersBatch(folderPaths: List<String>, excluded: Boolean) {}
+    fun setExcludeFoldersBatch(folderPaths: List<String>, excluded: Boolean) = persist {
+        val paths = folderPaths.toSet()
+        if (paths.isEmpty()) return@persist
+        val saved = persistence.update { state ->
+            val old = state.excludedRecommendFolders
+            state.copy(excludedRecommendFolders = if (excluded) old + paths else old - paths)
+        }
+        _uiState.update { it.copy(excludedRecommendFolders = saved.excludedRecommendFolders) }
+        emitFeedback(if (excluded) "已将 ${paths.size} 个文件夹排除在推荐外" else "已将 ${paths.size} 个文件夹恢复参与推荐")
+    }
 
     // ==================== PLAYLISTS ====================
 
@@ -1308,6 +1386,7 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
         if (previous.keepVideoAudioInBackground != persisted.settings.keepVideoAudioInBackground) {
             engine.updateDefaultVideoBackgroundAudio(persisted.settings.keepVideoAudioInBackground)
         }
+        if (previous.speakerGuardMode != persisted.settings.speakerGuardMode) engine.checkActiveRoute()
         if (previous.audioFocusPolicy != persisted.settings.audioFocusPolicy) {
             engine.updateExternalFocusPolicy(persisted.settings.audioFocusPolicy)
         }

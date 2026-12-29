@@ -37,6 +37,10 @@ internal fun reconcileIdentity(state: AppPersistenceRepository.PersistedState, p
         MediaStat(uri, values.sumOf { it.playCount }, values.sumOf { it.totalListenMs }, values.maxOf { it.lastPlayedAtMs })
     }
     return state.copy(aliases = aliases, mediaStats = stats,
+        hiddenMediaUris = state.hiddenMediaUris.map(::id).toSet(),
+        hiddenDisplayNames = state.hiddenDisplayNames.mapKeys { (key, _) ->
+            if (key in state.hiddenMediaUris) id(key) else key
+        },
         favoriteUris = state.favoriteUris.map(::id).toSet(), excludedRecommendUris = state.excludedRecommendUris.map(::id).toSet(),
         tagsByUri = state.tagsByUri.entries.groupBy { id(it.key) }.mapValues { (_, v) -> v.flatMap { it.value }.distinct() },
         bookmarksByUri = state.bookmarksByUri.entries.groupBy { id(it.key) }.mapValues { (_, v) ->

@@ -74,7 +74,10 @@ class AppPersistenceRepository(private val storageDir: File, privateDir: File = 
         val excludedRecommendFolders: Set<String> = emptySet(),
         val webDavSources: List<WebDavSource> = emptyList(),
         val remoteMedia: Map<String, LocalMediaItem> = emptyMap(),
-        val aliases: Map<String, String> = emptyMap()
+        val aliases: Map<String, String> = emptyMap(),
+        val hiddenMediaUris: Set<String> = emptySet(),
+        val hiddenFolderPaths: Set<String> = emptySet(),
+        val hiddenDisplayNames: Map<String, String> = emptyMap()
     ) {
         fun canonicalUri(uri: String) = aliases[uri] ?: uri
         fun mediaLookup(local: List<LocalMediaItem>): Map<String, LocalMediaItem> {
@@ -225,6 +228,10 @@ class AppPersistenceRepository(private val storageDir: File, privateDir: File = 
                     (json.optJSONArray("playlists") != null && json.optJSONArray("mixPresets") != null))
                 legacyFiles.add(file)
             }
+            for (key in listOf("hiddenMediaUris", "hiddenFolderPaths")) {
+                if (json.has(key)) require(json.optJSONArray(key) != null)
+            }
+            if (json.has("hiddenDisplayNames")) require(json.optJSONObject("hiddenDisplayNames") != null)
             if (json.has("revision")) revisions[file] = json.getString("revision")
             if (json.optBoolean("requiresSecurityStore")) requiresSecurityStore = true
             fromJson(json)
@@ -540,6 +547,9 @@ class AppPersistenceRepository(private val storageDir: File, privateDir: File = 
             }
             root.put("webDavSources", davArr)
 
+            root.put("hiddenMediaUris", JSONArray(state.hiddenMediaUris.toList()))
+            root.put("hiddenFolderPaths", JSONArray(state.hiddenFolderPaths.toList()))
+            root.put("hiddenDisplayNames", JSONObject(state.hiddenDisplayNames))
             root.put("aliases", JSONObject(state.aliases))
             val remote = JSONArray()
             state.remoteMedia.values.forEach { m -> remote.put(JSONObject().put("uri", m.uri).put("source", m.webDavSourceId)
@@ -763,6 +773,11 @@ class AppPersistenceRepository(private val storageDir: File, privateDir: File = 
                 tagsByUri = tagsMap,
                 excludedRecommendUris = readStringSet("excludedRecommendUris"),
                 excludedRecommendFolders = readStringSet("excludedRecommendFolders"),
+                hiddenMediaUris = readStringSet("hiddenMediaUris"),
+                hiddenFolderPaths = readStringSet("hiddenFolderPaths"),
+                hiddenDisplayNames = root.optJSONObject("hiddenDisplayNames")?.let { obj ->
+                    obj.keys().asSequence().associateWith { obj.getString(it) }
+                }.orEmpty(),
                 aliases = root.optJSONObject("aliases")?.let { obj -> obj.keys().asSequence().associateWith { obj.getString(it) } }.orEmpty(),
                 remoteMedia = buildMap {
                     val arr = root.optJSONArray("remoteMedia") ?: return@buildMap
