@@ -19,6 +19,7 @@ import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
@@ -36,6 +37,8 @@ import com.anmusic.player.ui.theme.AnMusicTheme
 import com.anmusic.player.viewmodel.AnMusicViewModel
 import com.anmusic.player.viewmodel.MainDestination
 import com.anmusic.player.viewmodel.SystemAuthPurpose
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.yield
 import kotlin.math.ceil
@@ -51,10 +54,19 @@ class MainActivity : FragmentActivity() {
         val targetOrientation: Int
     )
 
+    private data class VideoGeometrySnapshot(
+        val uri: String? = null,
+        val videoWidth: Int = 0,
+        val videoHeight: Int = 0,
+        val fallbackWidth: Int = 0,
+        val fallbackHeight: Int = 0
+    )
+
     private val viewModel: AnMusicViewModel by viewModels()
     private var isFullscreenVideo by mutableStateOf(false)
     private var manualFullscreenLandscape by mutableStateOf<Boolean?>(null)
     private var manualOrientationVideoUri: String? = null
+    private var canUseSystemAuth by mutableStateOf(false)
     private var lastVideoUri: String? = null
     private var lastPresentationKey: WindowPresentationKey? = null
     private var permissionRequestInFlight = false
@@ -91,6 +103,7 @@ class MainActivity : FragmentActivity() {
         lastVideoUri = manualOrientationVideoUri
         permissionRequestInFlight = savedInstanceState?.getBoolean("permissionRequest") == true
         viewModel.setInPictureInPicture(isInPictureInPictureMode)
+        canUseSystemAuth = canUseSystemBiometricOrCredential()
         viewModel.systemAuth.value?.let { createPrompt(it.id) }
 
         lifecycleScope.launch {
@@ -117,23 +130,35 @@ class MainActivity : FragmentActivity() {
         }
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
-                viewModel.mixerState.collect { mixer ->
-                    val currentUri = mixer.videoTrack.media?.uri
-                    if (currentUri != null) {
-                        if ((lastVideoUri != null && currentUri != lastVideoUri) ||
-                            (manualOrientationVideoUri != null && currentUri != manualOrientationVideoUri)
-                        ) {
+                viewModel.mixerState
+                    .map { mixer ->
+                        val vt = mixer.videoTrack
+                        VideoGeometrySnapshot(
+                            uri = vt.media?.uri,
+                            videoWidth = vt.videoWidth,
+                            videoHeight = vt.videoHeight,
+                            fallbackWidth = vt.media?.effectiveVideoWidth ?: 0,
+                            fallbackHeight = vt.media?.effectiveVideoHeight ?: 0
+                        )
+                    }
+                    .distinctUntilChanged()
+                    .collect { video ->
+                        val currentUri = video.uri
+                        if (currentUri != null) {
+                            if ((lastVideoUri != null && currentUri != lastVideoUri) ||
+                                (manualOrientationVideoUri != null && currentUri != manualOrientationVideoUri)
+                            ) {
+                                manualFullscreenLandscape = null
+                                manualOrientationVideoUri = null
+                            }
+                            lastVideoUri = currentUri
+                        } else if (lastVideoUri != null) {
+                            lastVideoUri = null
                             manualFullscreenLandscape = null
                             manualOrientationVideoUri = null
                         }
-                        lastVideoUri = currentUri
-                    } else if (lastVideoUri != null) {
-                        lastVideoUri = null
-                        manualFullscreenLandscape = null
-                        manualOrientationVideoUri = null
+                        applyWindowPresentation()
                     }
-                    applyWindowPresentation()
-                }
             }
         }
     }
@@ -141,22 +166,36 @@ class MainActivity : FragmentActivity() {
     private fun showContent() {
         val supportsPip = packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
         setContent {
-            val state by viewModel.uiState.collectAsStateWithLifecycle()
-            val mixer by viewModel.mixerState.collectAsStateWithLifecycle()
-            val videoTrack = mixer.videoTrack
+            val themeMode by remember {
+                viewModel.uiState.map { it.settings.themeMode }.distinctUntilChanged()
+            }.collectAsStateWithLifecycle(initialValue = viewModel.uiState.value.settings.themeMode)
+            val videoGeometry by remember {
+                viewModel.mixerState
+                    .map { mixer ->
+                        val vt = mixer.videoTrack
+                        VideoGeometrySnapshot(
+                            uri = vt.media?.uri,
+                            videoWidth = vt.videoWidth,
+                            videoHeight = vt.videoHeight,
+                            fallbackWidth = vt.media?.effectiveVideoWidth ?: 0,
+                            fallbackHeight = vt.media?.effectiveVideoHeight ?: 0
+                        )
+                    }
+                    .distinctUntilChanged()
+            }.collectAsStateWithLifecycle(initialValue = VideoGeometrySnapshot())
             val effectiveFullscreenLandscape = resolveFullscreenLandscape(
-                videoWidth = videoTrack.videoWidth,
-                videoHeight = videoTrack.videoHeight,
-                fallbackWidth = videoTrack.media?.effectiveVideoWidth ?: 0,
-                fallbackHeight = videoTrack.media?.effectiveVideoHeight ?: 0,
+                videoWidth = videoGeometry.videoWidth,
+                videoHeight = videoGeometry.videoHeight,
+                fallbackWidth = videoGeometry.fallbackWidth,
+                fallbackHeight = videoGeometry.fallbackHeight,
                 manualOverride = manualFullscreenLandscape
             )
-            AnMusicTheme(themeMode = state.settings.themeMode) {
+            AnMusicTheme(themeMode = themeMode) {
                 AnMusicRoot(
                     viewModel = viewModel,
                     isFullscreenVideo = isFullscreenVideo,
                     isFullscreenLandscape = effectiveFullscreenLandscape,
-                    canUseSystemAuth = canUseSystemBiometricOrCredential(),
+                    canUseSystemAuth = canUseSystemAuth,
                     onAuthenticateSystem = ::authenticateWithSystem,
                     onToggleFullscreenVideo = {
                         isFullscreenVideo = !isFullscreenVideo
@@ -214,6 +253,7 @@ class MainActivity : FragmentActivity() {
 
     override fun onResume() {
         super.onResume()
+        canUseSystemAuth = canUseSystemBiometricOrCredential()
         if (contentReady) {
             if (!isInPictureInPictureMode) viewModel.onAppForegrounded()
             refreshMediaPermissions(refreshSelected = true)
@@ -338,7 +378,9 @@ class MainActivity : FragmentActivity() {
         })
 
     private fun authenticateWithSystem(purpose: SystemAuthPurpose, auto: Boolean) {
-        if (!canUseSystemBiometricOrCredential()) return
+        val available = canUseSystemBiometricOrCredential()
+        canUseSystemAuth = available
+        if (!available) return
         val operation = viewModel.beginSystemAuth(purpose, auto) ?: return
         val title = if (purpose == SystemAuthPurpose.UNLOCK) "解锁 AnMusic" else "验证身份以重置密码"
         try {
@@ -346,6 +388,7 @@ class MainActivity : FragmentActivity() {
                 BiometricPrompt.PromptInfo.Builder()
                     .setTitle(title)
                     .setSubtitle("使用生物识别或设备锁屏凭据")
+                    .setConfirmationRequired(false)
                     .setAllowedAuthenticators(allowedAuthenticators())
                     .build()
             )

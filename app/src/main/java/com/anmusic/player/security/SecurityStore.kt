@@ -87,7 +87,12 @@ class SecurityStore(private val file: File, private val clock: () -> Long = Syst
         commit(data.put("configured", true).put("question", question.trim()))
     }
 
-    private fun authenticate(data: JSONObject, type: String, input: String, success: (JSONObject) -> AuthResult): AuthResult {
+    private fun authenticate(
+        data: JSONObject,
+        type: String,
+        input: String,
+        success: (JSONObject, Boolean) -> AuthResult
+    ): AuthResult {
         if (!data.getBoolean("configured")) return AuthResult.Invalid
         val now = clock()
         val until = data.getLong("until")
@@ -100,14 +105,18 @@ class SecurityStore(private val file: File, private val clock: () -> Long = Syst
             commit(data.put("failures", failures).put("until", next))
             return if (next > 0) AuthResult.LockedUntil(next) else AuthResult.Invalid
         }
-        if (!hash.startsWith("pbkdf2-sha256-v1:")) setSecret(data, type, input)
-        return success(data.put("failures", 0).put("until", 0))
+        val needsUpgrade = !hash.startsWith(SecurityUtils.CURRENT_HASH_PREFIX)
+        val dirty = needsUpgrade || data.getInt("failures") != 0 || until != 0L
+        if (needsUpgrade) setSecret(data, type, input)
+        return success(data.put("failures", 0).put("until", 0), dirty)
     }
 
-    suspend fun verifyPin(pin: String) = run { authenticate(it, "pin", pin, ::commit) }
+    suspend fun verifyPin(pin: String) = run {
+        authenticate(it, "pin", pin) { updated, dirty -> if (dirty) commit(updated) else AuthResult.Committed }
+    }
     suspend fun changePin(oldPin: String, newPin: String) = run { data ->
         if (!SecurityUtils.isValidFourDigitPin(newPin)) return@run AuthResult.Invalid
-        authenticate(data, "pin", oldPin) { setSecret(it, "pin", newPin); recovery = null; commit(it) }
+        authenticate(data, "pin", oldPin) { updated, _ -> setSecret(updated, "pin", newPin); recovery = null; commit(updated) }
     }
 
     private fun issueRecovery(): AuthResult.Recovery {
@@ -117,7 +126,10 @@ class SecurityStore(private val file: File, private val clock: () -> Long = Syst
     }
 
     suspend fun verifyRecoveryAnswer(answer: String) = run { data ->
-        authenticate(data, "answer", answer) { commit(it); issueRecovery() }
+        authenticate(data, "answer", answer) { updated, dirty ->
+            if (dirty) commit(updated)
+            issueRecovery()
+        }
     }
 
     /** Invoke only from the Activity's successful system authentication callback. */

@@ -9,6 +9,11 @@ import java.security.SecureRandom
 object SecurityUtils {
 
     private const val HEX = "0123456789abcdef"
+    internal const val PBKDF2_V1_PREFIX = "pbkdf2-sha256-v1:"
+    internal const val PBKDF2_V2_PREFIX = "pbkdf2-sha256-v2:"
+    internal const val CURRENT_HASH_PREFIX = PBKDF2_V2_PREFIX
+    private const val PBKDF2_V1_ITERATIONS = 600_000
+    private const val PBKDF2_V2_ITERATIONS = 20_000
 
     fun isValidFourDigitPin(pin: String): Boolean {
         return pin.length == 4 && pin.all { it in '0'..'9' }
@@ -20,13 +25,24 @@ object SecurityUtils {
         return bytesToHex(bytes)
     }
 
-    fun hashSecret(secret: String, saltHex: String): String {
-        val spec = javax.crypto.spec.PBEKeySpec(secret.trim().lowercase().toCharArray(),
-            saltHex.chunked(2).map { it.toInt(16).toByte() }.toByteArray(), 600_000, 256)
+    fun hashSecret(secret: String, saltHex: String): String =
+        pbkdf2Hash(secret, saltHex, PBKDF2_V2_ITERATIONS, PBKDF2_V2_PREFIX)
+
+    private fun pbkdf2Hash(secret: String, saltHex: String, iterations: Int, prefix: String): String {
+        val spec = javax.crypto.spec.PBEKeySpec(
+            secret.trim().lowercase().toCharArray(),
+            saltHex.chunked(2).map { it.toInt(16).toByte() }.toByteArray(),
+            iterations,
+            256
+        )
         return try {
-            "pbkdf2-sha256-v1:" + bytesToHex(javax.crypto.SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
-                .generateSecret(spec).encoded)
-        } finally { spec.clearPassword() }
+            prefix + bytesToHex(
+                javax.crypto.SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
+                    .generateSecret(spec).encoded
+            )
+        } finally {
+            spec.clearPassword()
+        }
     }
 
     private fun legacyHash(secret: String, saltHex: String): String {
@@ -40,7 +56,13 @@ object SecurityUtils {
 
     fun verifySecret(input: String, saltHex: String, expectedHash: String): Boolean {
         if (saltHex.isBlank() || expectedHash.isBlank()) return false
-        val actual = if (expectedHash.startsWith("pbkdf2-sha256-v1:")) hashSecret(input, saltHex) else legacyHash(input, saltHex)
+        val actual = when {
+            expectedHash.startsWith(PBKDF2_V2_PREFIX) ->
+                pbkdf2Hash(input, saltHex, PBKDF2_V2_ITERATIONS, PBKDF2_V2_PREFIX)
+            expectedHash.startsWith(PBKDF2_V1_PREFIX) ->
+                pbkdf2Hash(input, saltHex, PBKDF2_V1_ITERATIONS, PBKDF2_V1_PREFIX)
+            else -> legacyHash(input, saltHex)
+        }
         return constantTimeEquals(actual, expectedHash)
     }
 

@@ -73,7 +73,10 @@ class BackendSecurityTest {
         assertEquals(AuthResult.LockedUntil(11_000), second.verifyPin("0429"))
         now = 11_000
         assertEquals(AuthResult.Committed, second.verifyPin("0429"))
-        assertTrue(JSONObject(file.readText()).getString("pinHash").startsWith("pbkdf2-sha256-v1:"))
+        assertTrue(JSONObject(file.readText()).getString("pinHash").startsWith("pbkdf2-sha256-v2:"))
+        val unchangedBefore = file.readText()
+        assertEquals(AuthResult.Committed, second.verifyPin("0429"))
+        assertEquals(unchangedBefore, file.readText())
         val expired = second.verifyRecoveryAnswer(" RIVER ") as AuthResult.Recovery
         now += 60_001
         assertEquals(AuthResult.Invalid, second.resetPin(expired.token, "5678"))
@@ -152,5 +155,40 @@ class BackendSecurityTest {
         assertTrue(damaged.load().settings.pinConfigured)
         assertEquals(AuthResult.Unavailable, damaged.security.enrollPin("1234","Q","A"))
         assertEquals(AuthResult.Unavailable, damaged.security.verifyPin("0123"))
+    }
+
+    @Test fun pbkdf2V1HashVerifiesAndAutoUpgradesToV2() = runBlocking {
+        val dir = temp.newFolder()
+        val file = File(dir, "auth")
+        val salt = "00112233445566778899aabbccddeeff"
+        val spec = javax.crypto.spec.PBEKeySpec(
+            "2468".toCharArray(),
+            salt.chunked(2).map { it.toInt(16).toByte() }.toByteArray(),
+            600_000,
+            256
+        )
+        val v1Hash = "pbkdf2-sha256-v1:" + javax.crypto.SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
+            .generateSecret(spec).encoded.joinToString("") { "%02x".format(it) }
+        val answerHash = com.anmusic.player.security.SecurityUtils.hashSecret("ans", salt)
+        file.writeText(
+            JSONObject()
+                .put("version", 1)
+                .put("configured", true)
+                .put("failures", 0)
+                .put("until", 0)
+                .put("pinSalt", salt)
+                .put("pinHash", v1Hash)
+                .put("answerSalt", salt)
+                .put("answerHash", answerHash)
+                .put("question", "Q?")
+                .toString()
+        )
+        val auth = SecurityStore(file)
+        auth.initialize(null, false)
+        assertEquals(AuthResult.Invalid, auth.verifyPin("0000"))
+        assertTrue(JSONObject(file.readText()).getString("pinHash").startsWith("pbkdf2-sha256-v1:"))
+        assertEquals(AuthResult.Committed, auth.verifyPin("2468"))
+        assertTrue(JSONObject(file.readText()).getString("pinHash").startsWith("pbkdf2-sha256-v2:"))
+        assertEquals(AuthResult.Committed, auth.verifyPin("2468"))
     }
 }
