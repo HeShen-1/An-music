@@ -68,7 +68,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -164,57 +163,50 @@ fun MixerScreen(
             .fillMaxSize()
             .background(colors.background)
     ) {
-        Column(
+        FlowRow(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(start = 16.dp, end = 12.dp, top = 12.dp, bottom = 4.dp)
+                .padding(start = 8.dp, end = 12.dp, top = 4.dp, bottom = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
+            verticalArrangement = Arrangement.Center
         ) {
-            Text(
-                text = "混音台",
-                style = MaterialTheme.typography.headlineMedium,
-                color = colors.textPrimary,
-                modifier = Modifier.semantics { heading() }
+            MinimalIconButton(
+                icon = Icons.Rounded.Headphones,
+                contentDescription = "全局声道设置（单耳 Mono 与左右平衡）",
+                tint = if (mixerState.monoDownmix || abs(mixerState.stereoBalance) > 0.05f) colors.accent else colors.textSecondary,
+                containerColor = if (mixerState.monoDownmix || abs(mixerState.stereoBalance) > 0.05f) colors.accentSubtle else Color.Transparent,
+                onClick = { showStereoDialog = true }
             )
-
-            FlowRow(verticalArrangement = Arrangement.Center) {
-                MinimalIconButton(
-                    icon = Icons.Rounded.Headphones,
-                    contentDescription = "全局声道设置（单耳 Mono 与左右平衡）",
-                    tint = if (mixerState.monoDownmix || abs(mixerState.stereoBalance) > 0.05f) colors.accent else colors.textSecondary,
-                    containerColor = if (mixerState.monoDownmix || abs(mixerState.stereoBalance) > 0.05f) colors.accentSubtle else Color.Transparent,
-                    onClick = { showStereoDialog = true }
-                )
-                MinimalIconButton(
-                    icon = Icons.Rounded.Bedtime,
-                    contentDescription = "睡眠定时与平滑淡出",
-                    tint = if (mixerState.sleepTimerRemainingMs != null) colors.accent else colors.textSecondary,
-                    containerColor = if (mixerState.sleepTimerRemainingMs != null) colors.accentSubtle else Color.Transparent,
-                    stateDescriptionText = when {
-                        mixerState.sleepTimerRemainingMs == null -> "定时关闭"
-                        mixerState.sleepTimerRemainingMs <= 15_000L -> "正在淡出"
-                        else -> "定时已开启"
+            MinimalIconButton(
+                icon = Icons.Rounded.Bedtime,
+                contentDescription = "睡眠定时与平滑淡出",
+                tint = if (mixerState.sleepTimerRemainingMs != null) colors.accent else colors.textSecondary,
+                containerColor = if (mixerState.sleepTimerRemainingMs != null) colors.accentSubtle else Color.Transparent,
+                stateDescriptionText = when {
+                    mixerState.sleepTimerRemainingMs == null -> "定时关闭"
+                    mixerState.sleepTimerRemainingMs <= 15_000L -> "正在淡出"
+                    else -> "定时已开启"
+                },
+                onClick = { showSleepTimerDialog = true }
+            )
+            MinimalIconButton(
+                icon = Icons.Rounded.BookmarkAdd,
+                contentDescription = "保存当前多轨组合为混音预设",
+                enabled = tracks.isNotEmpty(),
+                onClick = { showSavePresetDialog = true }
+            )
+            if (tracks.isNotEmpty() || mixerState.videoTrack.media != null) {
+                MinimalActionChip(
+                    label = if (mixerState.hasPlayIntent) "全部暂停" else if (mixerState.hasGlobalPauseSnapshot) "全部恢复" else "全部播放",
+                    selected = true,
+                    compact = true,
+                    accessibilityLabel = when {
+                        mixerState.hasPlayIntent -> "一键全部暂停所有音轨"
+                        mixerState.hasGlobalPauseSnapshot -> "按暂停前状态恢复播放"
+                        else -> "播放全部已加载的音轨"
                     },
-                    onClick = { showSleepTimerDialog = true }
+                    onClick = onToggleGlobalPauseResume
                 )
-                MinimalIconButton(
-                    icon = Icons.Rounded.BookmarkAdd,
-                    contentDescription = "保存当前多轨组合为混音预设",
-                    enabled = tracks.isNotEmpty(),
-                    onClick = { showSavePresetDialog = true }
-                )
-                if (tracks.isNotEmpty() || mixerState.videoTrack.media != null) {
-                    MinimalActionChip(
-                        label = if (mixerState.hasPlayIntent) "全部暂停" else if (mixerState.hasGlobalPauseSnapshot) "全部恢复" else "全部播放",
-                        selected = true,
-                        compact = true,
-                        accessibilityLabel = when {
-                            mixerState.hasPlayIntent -> "一键全部暂停所有音轨"
-                            mixerState.hasGlobalPauseSnapshot -> "按暂停前状态恢复播放"
-                            else -> "播放全部已加载的音轨"
-                        },
-                        onClick = onToggleGlobalPauseResume
-                    )
-                }
             }
         }
         HairlineDivider()
@@ -421,7 +413,7 @@ fun MixerScreen(
             }
             message = result.failureMessage() ?: when {
                 outside -> "已跳到区间外并清除 A–B 循环"
-                result is PlaybackGate.RequiresSpeakerConfirmation -> "请确认输出方式后继续播放"
+                result is PlaybackGate.AllowedAutoMuted -> "未检测到耳机，已默认静音播放"
                 else -> "已跳转至 ${formatDurationMs(bookmark.positionMs)}"
             }
         }
