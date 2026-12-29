@@ -44,10 +44,19 @@ import kotlin.math.roundToInt
 @OptIn(UnstableApi::class)
 class MainActivity : FragmentActivity() {
 
+    private data class WindowPresentationKey(
+        val flagSecure: Boolean,
+        val darkBars: Boolean,
+        val immersive: Boolean,
+        val targetOrientation: Int
+    )
+
     private val viewModel: AnMusicViewModel by viewModels()
     private var isFullscreenVideo by mutableStateOf(false)
     private var manualFullscreenLandscape by mutableStateOf<Boolean?>(null)
+    private var manualOrientationVideoUri: String? = null
     private var lastVideoUri: String? = null
+    private var lastPresentationKey: WindowPresentationKey? = null
     private var permissionRequestInFlight = false
     private var pipDepartureRecorded = false
     private var contentReady = false
@@ -78,6 +87,8 @@ class MainActivity : FragmentActivity() {
             0 -> false
             else -> null
         }
+        manualOrientationVideoUri = savedInstanceState?.getString("manualOrientationVideoUri")
+        lastVideoUri = manualOrientationVideoUri
         permissionRequestInFlight = savedInstanceState?.getBoolean("permissionRequest") == true
         viewModel.setInPictureInPicture(isInPictureInPictureMode)
         viewModel.systemAuth.value?.let { createPrompt(it.id) }
@@ -108,9 +119,18 @@ class MainActivity : FragmentActivity() {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 viewModel.mixerState.collect { mixer ->
                     val currentUri = mixer.videoTrack.media?.uri
-                    if (currentUri != lastVideoUri) {
+                    if (currentUri != null) {
+                        if ((lastVideoUri != null && currentUri != lastVideoUri) ||
+                            (manualOrientationVideoUri != null && currentUri != manualOrientationVideoUri)
+                        ) {
+                            manualFullscreenLandscape = null
+                            manualOrientationVideoUri = null
+                        }
                         lastVideoUri = currentUri
+                    } else if (lastVideoUri != null) {
+                        lastVideoUri = null
                         manualFullscreenLandscape = null
+                        manualOrientationVideoUri = null
                     }
                     applyWindowPresentation()
                 }
@@ -140,24 +160,26 @@ class MainActivity : FragmentActivity() {
                     onAuthenticateSystem = ::authenticateWithSystem,
                     onToggleFullscreenVideo = {
                         isFullscreenVideo = !isFullscreenVideo
-                        if (!isFullscreenVideo) manualFullscreenLandscape = null
+                        if (!isFullscreenVideo) {
+                            manualFullscreenLandscape = null
+                            manualOrientationVideoUri = null
+                        }
                         applyWindowPresentation()
                     },
                     onRotateFullscreenOrientation = {
                         val currentTrack = viewModel.mixerState.value.videoTrack
-                        val currentLandscape = resolveFullscreenLandscape(
+                        val nextLandscape = computeNextManualFullscreenLandscape(
+                            isCurrentlyFullscreen = isFullscreenVideo,
+                            isCurrentConfigLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE,
                             videoWidth = currentTrack.videoWidth,
                             videoHeight = currentTrack.videoHeight,
                             fallbackWidth = currentTrack.media?.effectiveVideoWidth ?: 0,
                             fallbackHeight = currentTrack.media?.effectiveVideoHeight ?: 0,
-                            manualOverride = manualFullscreenLandscape
+                            currentManualOverride = manualFullscreenLandscape
                         )
-                        if (!isFullscreenVideo) {
-                            isFullscreenVideo = true
-                            manualFullscreenLandscape = !currentLandscape
-                        } else {
-                            manualFullscreenLandscape = !currentLandscape
-                        }
+                        isFullscreenVideo = true
+                        manualFullscreenLandscape = nextLandscape
+                        manualOrientationVideoUri = currentTrack.media?.uri
                         applyWindowPresentation()
                     },
                     onToggleFlagSecure = { enabled -> viewModel.setFlagSecureEnabled(enabled, ::applySecureFlag) },
@@ -179,6 +201,7 @@ class MainActivity : FragmentActivity() {
                 null -> -1
             }
         )
+        outState.putString("manualOrientationVideoUri", manualOrientationVideoUri)
         outState.putBoolean("permissionRequest", permissionRequestInFlight)
         super.onSaveInstanceState(outState)
     }
@@ -195,7 +218,7 @@ class MainActivity : FragmentActivity() {
             if (!isInPictureInPictureMode) viewModel.onAppForegrounded()
             refreshMediaPermissions(refreshSelected = true)
         }
-        applyWindowPresentation()
+        applyWindowPresentation(forceSystemBars = true)
     }
 
     override fun onPause() {
@@ -243,14 +266,14 @@ class MainActivity : FragmentActivity() {
         else window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
     }
 
-    private fun applyWindowPresentation() {
+    private fun applyWindowPresentation(forceSystemBars: Boolean = false) {
         val state = viewModel.uiState.value
         if (!state.loaded) return
-        applySecureFlag(state.settings.flagSecureEnabled)
         val videoTrack = viewModel.mixerState.value.videoTrack
         if (state.isAppLocked || state.destination != MainDestination.VIDEO || videoTrack.media == null) {
             isFullscreenVideo = false
             manualFullscreenLandscape = null
+            manualOrientationVideoUri = null
         }
         val immersive = isFullscreenVideo && !state.isInPictureInPicture
         val dark = when (state.settings.themeMode) {
@@ -258,9 +281,6 @@ class MainActivity : FragmentActivity() {
             ThemeMode.LIGHT -> false
             ThemeMode.DARK -> true
         }
-        val barStyle = if (dark || immersive) SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
-        else SystemBarStyle.light(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT)
-        enableEdgeToEdge(statusBarStyle = barStyle, navigationBarStyle = barStyle)
         val wantLandscape = resolveFullscreenLandscape(
             videoWidth = videoTrack.videoWidth,
             videoHeight = videoTrack.videoHeight,
@@ -268,18 +288,34 @@ class MainActivity : FragmentActivity() {
             fallbackHeight = videoTrack.media?.effectiveVideoHeight ?: 0,
             manualOverride = manualFullscreenLandscape
         )
-        val targetOrientation = if (state.isInPictureInPicture ||
-            (resources.configuration.smallestScreenWidthDp >= 600 && manualFullscreenLandscape == null)
-        ) {
-            ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-        } else if (immersive) {
-            if (wantLandscape) ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-            else ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-        } else {
-            ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        val targetOrientation = resolveActivityOrientation(
+            isInPictureInPicture = state.isInPictureInPicture,
+            isImmersiveFullscreen = immersive,
+            wantLandscape = wantLandscape,
+            smallestScreenWidthDp = resources.configuration.smallestScreenWidthDp
+        )
+        val newKey = WindowPresentationKey(
+            flagSecure = state.settings.flagSecureEnabled,
+            darkBars = dark || immersive,
+            immersive = immersive,
+            targetOrientation = targetOrientation
+        )
+        val prevKey = lastPresentationKey
+        if (prevKey?.flagSecure != newKey.flagSecure) {
+            applySecureFlag(newKey.flagSecure)
         }
-        if (requestedOrientation != targetOrientation) requestedOrientation = targetOrientation
-        applyImmersiveSystemBars(immersive)
+        if (prevKey == null || prevKey.darkBars != newKey.darkBars || prevKey.immersive != newKey.immersive) {
+            val barStyle = if (newKey.darkBars) SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+            else SystemBarStyle.light(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT)
+            enableEdgeToEdge(statusBarStyle = barStyle, navigationBarStyle = barStyle)
+        }
+        if (requestedOrientation != newKey.targetOrientation) {
+            requestedOrientation = newKey.targetOrientation
+        }
+        if (forceSystemBars || prevKey?.immersive != newKey.immersive) {
+            applyImmersiveSystemBars(newKey.immersive)
+        }
+        lastPresentationKey = newKey
     }
 
     private fun allowedAuthenticators(): Int =
@@ -412,4 +448,39 @@ internal fun resolveFullscreenLandscape(
     val width = if (videoWidth > 0 && videoHeight > 0) videoWidth else fallbackWidth
     val height = if (videoWidth > 0 && videoHeight > 0) videoHeight else fallbackHeight
     return if (width > 0 && height > 0) width >= height else true
+}
+
+internal fun resolveActivityOrientation(
+    isInPictureInPicture: Boolean,
+    isImmersiveFullscreen: Boolean,
+    wantLandscape: Boolean,
+    smallestScreenWidthDp: Int
+): Int = when {
+    isInPictureInPicture -> ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+    isImmersiveFullscreen -> {
+        if (wantLandscape) ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        else ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+    }
+    smallestScreenWidthDp >= 600 -> ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+    else -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+}
+
+internal fun computeNextManualFullscreenLandscape(
+    isCurrentlyFullscreen: Boolean,
+    isCurrentConfigLandscape: Boolean,
+    videoWidth: Int,
+    videoHeight: Int,
+    fallbackWidth: Int,
+    fallbackHeight: Int,
+    currentManualOverride: Boolean?
+): Boolean {
+    if (!isCurrentlyFullscreen) return !isCurrentConfigLandscape
+    val currentEffective = resolveFullscreenLandscape(
+        videoWidth = videoWidth,
+        videoHeight = videoHeight,
+        fallbackWidth = fallbackWidth,
+        fallbackHeight = fallbackHeight,
+        manualOverride = currentManualOverride
+    )
+    return !currentEffective
 }

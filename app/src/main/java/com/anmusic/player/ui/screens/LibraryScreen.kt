@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -103,11 +104,14 @@ import com.anmusic.player.model.MediaStat
 import com.anmusic.player.model.WebDavSource
 import com.anmusic.player.model.Playlist
 import com.anmusic.player.ui.components.HairlineDivider
+import com.anmusic.player.ui.components.MAX_OVERLAY_TRACKS
 import com.anmusic.player.ui.components.MinimalActionChip
 import com.anmusic.player.ui.components.MinimalEmptyState
 import com.anmusic.player.ui.components.MinimalIconButton
 import com.anmusic.player.ui.components.MinimalTextControl
+import com.anmusic.player.ui.components.OverlayCapacityDecision
 import com.anmusic.player.ui.components.formatDurationMs
+import com.anmusic.player.ui.components.planOverlayBatch
 import com.anmusic.player.ui.theme.AnMusicColors
 import com.anmusic.player.viewmodel.AppUiState
 import com.anmusic.player.viewmodel.LibraryTab
@@ -216,6 +220,8 @@ fun LibraryScreen(
     var selectedFolderPaths by remember { mutableStateOf<Set<String>>(emptySet()) }
     var batchMoreMenuExpanded by remember { mutableStateOf(false) }
     var folderBatchMoreExpanded by remember { mutableStateOf(false) }
+    var overlayCapacityWarning by remember { mutableStateOf<Pair<OverlayCapacityDecision<LocalMediaItem>, Boolean>?>(null) }
+    var overlayAlreadyLoadedNotice by remember { mutableStateOf(false) }
 
     val haptic = LocalHapticFeedback.current
     val focusManager = LocalFocusManager.current
@@ -1325,18 +1331,41 @@ fun LibraryScreen(
             val allFoldersExcluded = remember(targetFolderPaths, appState.excludedRecommendFolders) {
                 targetFolderPaths.all { it in appState.excludedRecommendFolders }
             }
+            val largeFont = LocalDensity.current.fontScale >= 1.4f
+            fun handleFolderBatchOverlay() {
+                val folderMedia = targetFolderPaths.flatMap { path ->
+                    val members = appState.folderMembers[path].orEmpty()
+                    appState.allMedia.filter { it.uri in members }
+                }.distinctBy { it.uri }
+                val candidates = folderMedia.filterNot { it.uri in overlayUris }
+                if (candidates.isEmpty()) {
+                    if (folderMedia.isNotEmpty()) overlayAlreadyLoadedNotice = true
+                    selectedFolderPaths = emptySet()
+                    return
+                }
+                val decision = planOverlayBatch(candidates, overlayUris.size, MAX_OVERLAY_TRACKS)
+                if (decision.requiresWarning) {
+                    overlayCapacityWarning = decision to true
+                } else {
+                    onAddFoldersAsOverlay(targetFolderPaths)
+                    selectedFolderPaths = emptySet()
+                }
+            }
             HairlineDivider()
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(colors.background)
+                    .then(if (largeFont) Modifier.horizontalScroll(rememberScrollState()) else Modifier)
                     .padding(horizontal = 8.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                val slotModifier = if (largeFont) Modifier.widthIn(min = 76.dp) else Modifier.weight(1f)
                 BatchBarAction(
                     icon = Icons.Rounded.VisibilityOff,
                     label = "隐藏",
-                    modifier = Modifier.weight(1f),
+                    accessibilityLabel = "从列表隐藏所选文件夹",
+                    modifier = slotModifier,
                     onClick = {
                         onHideFolders(targetFolderPaths)
                         selectedFolderPaths = emptySet()
@@ -1344,8 +1373,9 @@ fun LibraryScreen(
                 )
                 BatchBarAction(
                     icon = Icons.Rounded.PlayArrow,
-                    label = "合并播放",
-                    modifier = Modifier.weight(1f),
+                    label = "播队列",
+                    accessibilityLabel = "合并所选文件夹队列播放",
+                    modifier = slotModifier,
                     onClick = {
                         onPlayFoldersAsQueue(targetFolderPaths)
                         selectedFolderPaths = emptySet()
@@ -1353,18 +1383,17 @@ fun LibraryScreen(
                 )
                 BatchBarAction(
                     icon = Icons.Rounded.LibraryAdd,
-                    label = "批量叠音",
-                    modifier = Modifier.weight(1f),
-                    onClick = {
-                        onAddFoldersAsOverlay(targetFolderPaths)
-                        selectedFolderPaths = emptySet()
-                    }
+                    label = "叠音",
+                    accessibilityLabel = "将所选文件夹批量加入混音叠音",
+                    modifier = slotModifier,
+                    onClick = ::handleFolderBatchOverlay
                 )
-                Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.Center) {
+                Box(modifier = slotModifier, contentAlignment = Alignment.Center) {
                     BatchBarAction(
                         icon = Icons.Rounded.MoreVert,
                         label = "更多",
-                        modifier = Modifier.fillMaxWidth(),
+                        accessibilityLabel = "更多文件夹批量操作",
+                        modifier = if (largeFont) Modifier.widthIn(min = 76.dp) else Modifier.fillMaxWidth(),
                         onClick = { folderBatchMoreExpanded = true }
                     )
                     DropdownMenu(
@@ -1404,19 +1433,38 @@ fun LibraryScreen(
             val allExcluded = selectedCanonicals.all { it in appState.excludedRecommendUris }
             val batchUris = remember(selectedItems) { selectedItems.map { it.uri } }
             val activePlaylist = if (appState.libraryTab == LibraryTab.PLAYLISTS) selectedPlaylist else null
+            val largeFont = LocalDensity.current.fontScale >= 1.4f
+            fun handleMediaBatchOverlay() {
+                val candidates = selectedItems.filterNot { it.uri in overlayUris }
+                if (candidates.isEmpty()) {
+                    overlayAlreadyLoadedNotice = true
+                    selectedUris = emptySet()
+                    return
+                }
+                val decision = planOverlayBatch(candidates, overlayUris.size, MAX_OVERLAY_TRACKS)
+                if (decision.requiresWarning) {
+                    overlayCapacityWarning = decision to false
+                } else {
+                    onAddOverlaysBatch(decision.accepted)
+                    selectedUris = emptySet()
+                }
+            }
 
             HairlineDivider()
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(colors.background)
+                    .then(if (largeFont) Modifier.horizontalScroll(rememberScrollState()) else Modifier)
                     .padding(horizontal = 8.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                val slotModifier = if (largeFont) Modifier.widthIn(min = 76.dp) else Modifier.weight(1f)
                 BatchBarAction(
                     icon = Icons.Rounded.PlayArrow,
-                    label = "队列播放",
-                    modifier = Modifier.weight(1f),
+                    label = "播队列",
+                    accessibilityLabel = "队列播放所选文件",
+                    modifier = slotModifier,
                     onClick = {
                         onPlayAsAudioPrimary(selectedItems.first(), selectedItems)
                         selectedUris = emptySet()
@@ -1424,24 +1472,24 @@ fun LibraryScreen(
                 )
                 BatchBarAction(
                     icon = Icons.Rounded.LibraryAdd,
-                    label = "同步混播",
-                    modifier = Modifier.weight(1f),
-                    onClick = {
-                        onAddOverlaysBatch(selectedItems)
-                        selectedUris = emptySet()
-                    }
+                    label = "叠音",
+                    accessibilityLabel = "同步混播所选文件",
+                    modifier = slotModifier,
+                    onClick = ::handleMediaBatchOverlay
                 )
                 BatchBarAction(
                     icon = Icons.AutoMirrored.Rounded.PlaylistAdd,
-                    label = "加入歌单",
-                    modifier = Modifier.weight(1f),
+                    label = "歌单",
+                    accessibilityLabel = "将所选文件加入歌单",
+                    modifier = slotModifier,
                     onClick = { playlistPickerUris = batchUris }
                 )
-                Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.Center) {
+                Box(modifier = slotModifier, contentAlignment = Alignment.Center) {
                     BatchBarAction(
                         icon = Icons.Rounded.MoreVert,
                         label = "更多",
-                        modifier = Modifier.fillMaxWidth(),
+                        accessibilityLabel = "更多批量操作",
+                        modifier = if (largeFont) Modifier.widthIn(min = 76.dp) else Modifier.fillMaxWidth(),
                         onClick = { batchMoreMenuExpanded = true }
                     )
                     DropdownMenu(
@@ -1895,6 +1943,72 @@ fun LibraryScreen(
             }
         )
     }
+
+    overlayCapacityWarning?.let { (decision, fromFolders) ->
+        AlertDialog(
+            onDismissRequest = { overlayCapacityWarning = null },
+            containerColor = colors.background,
+            title = {
+                Text(
+                    text = if (decision.isFull) "叠音已达上限（$MAX_OVERLAY_TRACKS 轨）" else "超出并行叠音上限",
+                    color = colors.textPrimary
+                )
+            },
+            text = {
+                Text(
+                    text = if (decision.isFull) {
+                        "混音台最多同时并行 $MAX_OVERLAY_TRACKS 条叠音轨，请先前往混音台移除部分叠音后再添加。"
+                    } else {
+                        "混音台最多并行 $MAX_OVERLAY_TRACKS 条叠音轨，当前仅剩 ${decision.remainingSlots} 个空位（所选待加入 ${decision.candidates.size} 项）。是否仅将前 ${decision.remainingSlots} 项加入混音台？"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.textSecondary
+                )
+            },
+            confirmButton = {
+                if (decision.isFull) {
+                    TextButton(onClick = { overlayCapacityWarning = null }) {
+                        Text("知道了", color = colors.textPrimary, fontWeight = FontWeight.SemiBold)
+                    }
+                } else {
+                    TextButton(onClick = {
+                        onAddOverlaysBatch(decision.accepted)
+                        overlayCapacityWarning = null
+                        if (fromFolders) selectedFolderPaths = emptySet() else selectedUris = emptySet()
+                    }) {
+                        Text("仅加入前 ${decision.remainingSlots} 项", color = colors.textPrimary, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            },
+            dismissButton = {
+                if (!decision.isFull) {
+                    TextButton(onClick = { overlayCapacityWarning = null }) {
+                        Text("取消", color = colors.textSecondary)
+                    }
+                }
+            }
+        )
+    }
+
+    if (overlayAlreadyLoadedNotice) {
+        AlertDialog(
+            onDismissRequest = { overlayAlreadyLoadedNotice = false },
+            containerColor = colors.background,
+            title = { Text("已在混音台中", color = colors.textPrimary) },
+            text = {
+                Text(
+                    text = "所选音轨均已加载在当前混音台叠音列表中。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.textSecondary
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { overlayAlreadyLoadedNotice = false }) {
+                    Text("知道了", color = colors.textPrimary, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        )
+    }
 }
 
 @Composable
@@ -2031,15 +2145,16 @@ private fun BatchBarAction(
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     label: String,
     onClick: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    accessibilityLabel: String = label
 ) {
     val colors = AnMusicColors.current
     Column(
         modifier = modifier
-            .sizeIn(minHeight = 52.dp)
+            .sizeIn(minWidth = 48.dp, minHeight = 52.dp)
             .clip(RoundedCornerShape(10.dp))
-            .clickable(role = Role.Button, onClick = onClick)
-            .padding(vertical = 6.dp, horizontal = 4.dp),
+            .clickable(role = Role.Button, onClickLabel = accessibilityLabel, onClick = onClick)
+            .padding(vertical = 6.dp, horizontal = 6.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center
     ) {

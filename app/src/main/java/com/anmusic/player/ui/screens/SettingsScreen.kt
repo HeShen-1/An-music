@@ -188,7 +188,7 @@ fun SettingsScreen(
                 // Speaker Guard Mode
                 Text("未连耳机外放保护", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium, color = colors.textPrimary)
                 Text(
-                    text = "未连耳机时默认静音播放，拔掉耳机自动暂停、插上耳机自动恢复。",
+                    text = speakerGuardDescription(settings.speakerGuardMode),
                     style = MaterialTheme.typography.bodySmall,
                     color = colors.textSecondary
                 )
@@ -853,4 +853,13 @@ fun SettingsScreen(
             dismissButton = { TextButton(enabled = idle, onClick = ::cancel) { Text("取消") } }
         )
     }
+}
+
+internal fun speakerGuardDescription(mode: SpeakerGuardMode): String = when (mode) {
+    SpeakerGuardMode.AUTO_MUTE ->
+        "未连耳机起播时默认静音，播放中插上耳机将自动解除该自动静音恢复声音；有声播放中途拔出耳机将立即暂停（需手动恢复）。"
+    SpeakerGuardMode.HEADPHONES_ONLY ->
+        "仅允许连接有线或蓝牙耳机时播放，未连耳机将阻止起播；播放中途拔出耳机将立即暂停（需手动恢复）。"
+    SpeakerGuardMode.OFF ->
+        "允许直接使用扬声器外放；来电或播放中途拔出耳机时仍按系统媒体习惯自动暂停。"
 }

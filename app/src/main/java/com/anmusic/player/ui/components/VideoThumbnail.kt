@@ -5,6 +5,8 @@ import android.graphics.Bitmap
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
+import android.os.CancellationSignal
+import android.os.OperationCanceledException
 import android.util.LruCache
 import android.util.Size
 import androidx.compose.foundation.Image
@@ -29,12 +31,49 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlin.math.max
 import kotlin.math.roundToInt
 
-private object VideoThumbnailCache {
+private const val THUMB_TARGET_SIZE_PX = 480
+private const val THUMB_MAX_EDGE_PX = 640
+private const val LEGACY_MAX_UNSCALED_EDGE_PX = 2560
+
+internal enum class ThumbnailDecodeStatus {
+    SUCCESS,
+    FALLBACK_ELIGIBLE,
+    OUT_OF_MEMORY,
+    CANCELLED
+}
+
+internal fun shouldFallbackToRetriever(primaryStatus: ThumbnailDecodeStatus): Boolean =
+    primaryStatus == ThumbnailDecodeStatus.FALLBACK_ELIGIBLE
+
+internal fun isLegacyUnscaledVideoSafeToDecode(width: Int, height: Int): Boolean {
+    if (width <= 0 || height <= 0) return true
+    return max(width, height) <= LEGACY_MAX_UNSCALED_EDGE_PX
+}
+
+private data class PrimaryDecodeOutcome(
+    val status: ThumbnailDecodeStatus,
+    val bitmap: Bitmap? = null
+)
+
+private class InFlightThumbnail(
+    val deferred: Deferred<Bitmap?>,
+    var waiters: Int
+)
+
+private object VideoThumbnailLoader {
     private val maxCacheKb: Int = run {
         val maxMemKb = (Runtime.getRuntime().maxMemory() / 1024L).toInt().coerceAtLeast(8 * 1024)
         (maxMemKb / 8).coerceIn(4 * 1024, 24 * 1024)
@@ -45,74 +84,175 @@ private object VideoThumbnailCache {
             (value.allocationByteCount / 1024).coerceAtLeast(1)
     }
 
-    fun get(uri: String): Bitmap? = cache.get(uri)
+    private val decodeSemaphore = Semaphore(permits = 3)
+    private val loaderScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val inFlightLock = Any()
+    private val inFlight = HashMap<String, InFlightThumbnail>()
 
-    fun put(uri: String, bitmap: Bitmap) {
-        cache.put(uri, bitmap)
-    }
-}
+    fun getCached(uri: String): Bitmap? = cache.get(uri)?.takeUnless { it.isRecycled }
 
-private const val THUMB_TARGET_SIZE_PX = 480
-private const val THUMB_MAX_EDGE_PX = 640
-
-private fun downscaleIfNeeded(bitmap: Bitmap): Bitmap {
-    val maxEdge = max(bitmap.width, bitmap.height)
-    if (maxEdge <= THUMB_MAX_EDGE_PX || bitmap.width <= 0 || bitmap.height <= 0) return bitmap
-    val scale = THUMB_MAX_EDGE_PX.toFloat() / maxEdge.toFloat()
-    val targetW = (bitmap.width * scale).roundToInt().coerceAtLeast(1)
-    val targetH = (bitmap.height * scale).roundToInt().coerceAtLeast(1)
-    return try {
-        val scaled = Bitmap.createScaledBitmap(bitmap, targetW, targetH, true)
-        if (scaled !== bitmap) bitmap.recycle()
-        scaled
-    } catch (_: OutOfMemoryError) {
-        bitmap
-    }
-}
-
-private suspend fun loadVideoThumbnailBitmap(context: Context, uriString: String): Bitmap? =
-    withContext(Dispatchers.IO) {
-        VideoThumbnailCache.get(uriString)?.let { return@withContext it }
-        val parsedUri = runCatching { Uri.parse(uriString) }.getOrNull() ?: return@withContext null
-
-        val loaded = loadViaContentResolver(context, parsedUri)
-            ?: loadViaMediaMetadataRetriever(context, parsedUri)
-
-        loaded?.let { raw ->
-            val finalBitmap = downscaleIfNeeded(raw)
-            VideoThumbnailCache.put(uriString, finalBitmap)
-            finalBitmap
+    suspend fun load(context: Context, uriString: String): Bitmap? {
+        getCached(uriString)?.let { return it }
+        val appContext = context.applicationContext
+        val entry = acquireInFlight(appContext, uriString)
+        return try {
+            entry.deferred.await()
+        } finally {
+            releaseInFlight(uriString, entry)
         }
     }
 
-private fun loadViaContentResolver(context: Context, uri: Uri): Bitmap? {
-    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
-    return try {
-        context.contentResolver.loadThumbnail(uri, Size(THUMB_TARGET_SIZE_PX, THUMB_TARGET_SIZE_PX), null)
-    } catch (e: CancellationException) {
-        throw e
-    } catch (_: Exception) {
-        null
-    } catch (_: OutOfMemoryError) {
-        null
-    }
-}
+    private fun acquireInFlight(appContext: Context, uriString: String): InFlightThumbnail =
+        synchronized(inFlightLock) {
+            val existing = inFlight[uriString]
+            if (existing != null && existing.deferred.isActive) {
+                existing.waiters++
+                return existing
+            }
+            val created = InFlightThumbnail(
+                deferred = loaderScope.async {
+                    decodeSemaphore.withPermit {
+                        decodeBitmap(appContext, uriString)
+                    }
+                },
+                waiters = 1
+            )
+            inFlight[uriString] = created
+            created.deferred.invokeOnCompletion {
+                synchronized(inFlightLock) {
+                    if (inFlight[uriString] === created) inFlight.remove(uriString)
+                }
+            }
+            created
+        }
 
-private fun loadViaMediaMetadataRetriever(context: Context, uri: Uri): Bitmap? {
-    val retriever = MediaMetadataRetriever()
-    return try {
-        retriever.setDataSource(context, uri)
-        retriever.getFrameAtTime(1_000_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-            ?: retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-            ?: retriever.frameAtTime
-    } catch (e: CancellationException) {
-        throw e
-    } catch (_: Exception) {
-        null
-    } catch (_: OutOfMemoryError) {
-        null
-    } finally {
-        runCatching { retriever.release() }
+    private fun releaseInFlight(uriString: String, entry: InFlightThumbnail) {
+        val shouldCancel = synchronized(inFlightLock) {
+            entry.waiters--
+            if (entry.waiters <= 0) {
+                if (inFlight[uriString] === entry) inFlight.remove(uriString)
+                true
+            } else {
+                false
+            }
+        }
+        if (shouldCancel) entry.deferred.cancel()
+    }
+
+    private suspend fun decodeBitmap(appContext: Context, uriString: String): Bitmap? {
+        currentCoroutineContext().ensureActive()
+        getCached(uriString)?.let { return it }
+        val parsedUri = runCatching { Uri.parse(uriString) }.getOrNull() ?: return null
+
+        val primary = loadViaContentResolver(appContext, parsedUri)
+        if (primary.status == ThumbnailDecodeStatus.SUCCESS && primary.bitmap != null) {
+            return finalizeAndCache(uriString, primary.bitmap)
+        }
+        if (!shouldFallbackToRetriever(primary.status)) {
+            return null
+        }
+
+        currentCoroutineContext().ensureActive()
+        val fallback = loadViaMediaMetadataRetriever(appContext, parsedUri) ?: return null
+        return finalizeAndCache(uriString, fallback)
+    }
+
+    private suspend fun finalizeAndCache(uriString: String, raw: Bitmap): Bitmap? {
+        val scaled = downscaleIfNeeded(raw) ?: return null
+        try {
+            currentCoroutineContext().ensureActive()
+        } catch (ce: CancellationException) {
+            if (!scaled.isRecycled) scaled.recycle()
+            throw ce
+        }
+        cache.put(uriString, scaled)
+        return scaled
+    }
+
+    private fun downscaleIfNeeded(bitmap: Bitmap): Bitmap? {
+        val maxEdge = max(bitmap.width, bitmap.height)
+        if (maxEdge <= THUMB_MAX_EDGE_PX || bitmap.width <= 0 || bitmap.height <= 0) return bitmap
+        val scale = THUMB_MAX_EDGE_PX.toFloat() / maxEdge.toFloat()
+        val targetW = (bitmap.width * scale).roundToInt().coerceAtLeast(1)
+        val targetH = (bitmap.height * scale).roundToInt().coerceAtLeast(1)
+        return try {
+            val scaled = Bitmap.createScaledBitmap(bitmap, targetW, targetH, true)
+            if (scaled !== bitmap) bitmap.recycle()
+            scaled
+        } catch (_: OutOfMemoryError) {
+            if (!bitmap.isRecycled) bitmap.recycle()
+            null
+        }
+    }
+
+    private suspend fun loadViaContentResolver(context: Context, uri: Uri): PrimaryDecodeOutcome {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            return PrimaryDecodeOutcome(ThumbnailDecodeStatus.FALLBACK_ELIGIBLE)
+        }
+        val signal = CancellationSignal()
+        val job = currentCoroutineContext()[Job]
+        val cancelHandle = job?.invokeOnCompletion { cause ->
+            if (cause != null) signal.cancel()
+        }
+        return try {
+            currentCoroutineContext().ensureActive()
+            val bmp = context.contentResolver.loadThumbnail(
+                uri,
+                Size(THUMB_TARGET_SIZE_PX, THUMB_TARGET_SIZE_PX),
+                signal
+            )
+            PrimaryDecodeOutcome(ThumbnailDecodeStatus.SUCCESS, bmp)
+        } catch (e: CancellationException) {
+            signal.cancel()
+            throw e
+        } catch (_: OperationCanceledException) {
+            PrimaryDecodeOutcome(ThumbnailDecodeStatus.CANCELLED)
+        } catch (_: OutOfMemoryError) {
+            PrimaryDecodeOutcome(ThumbnailDecodeStatus.OUT_OF_MEMORY)
+        } catch (_: Exception) {
+            PrimaryDecodeOutcome(ThumbnailDecodeStatus.FALLBACK_ELIGIBLE)
+        } finally {
+            cancelHandle?.dispose()
+        }
+    }
+
+    private suspend fun loadViaMediaMetadataRetriever(context: Context, uri: Uri): Bitmap? {
+        currentCoroutineContext().ensureActive()
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(context, uri)
+            currentCoroutineContext().ensureActive()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                retriever.getScaledFrameAtTime(
+                    1_000_000L,
+                    MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                    THUMB_TARGET_SIZE_PX,
+                    THUMB_TARGET_SIZE_PX
+                ) ?: retriever.getScaledFrameAtTime(
+                    0L,
+                    MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                    THUMB_TARGET_SIZE_PX,
+                    THUMB_TARGET_SIZE_PX
+                )
+            } else {
+                val srcW = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
+                val srcH = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
+                if (!isLegacyUnscaledVideoSafeToDecode(srcW, srcH)) {
+                    null
+                } else {
+                    retriever.getFrameAtTime(1_000_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                        ?: retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: OutOfMemoryError) {
+            null
+        } catch (_: Exception) {
+            null
+        } finally {
+            runCatching { retriever.release() }
+        }
     }
 }
 
@@ -123,11 +263,11 @@ fun VideoThumbnail(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
-    var bitmap by remember(uri) { mutableStateOf(VideoThumbnailCache.get(uri)) }
+    var bitmap by remember(uri) { mutableStateOf(VideoThumbnailLoader.getCached(uri)) }
 
     LaunchedEffect(uri) {
         if (bitmap == null) {
-            bitmap = loadVideoThumbnailBitmap(context, uri)
+            bitmap = VideoThumbnailLoader.load(context, uri)
         }
     }
 

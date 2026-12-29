@@ -74,6 +74,33 @@ import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
+internal const val MAX_OVERLAY_TRACKS = 8
+
+internal data class OverlayCapacityDecision<T>(
+    val remainingSlots: Int,
+    val candidates: List<T>,
+    val accepted: List<T>,
+    val truncatedCount: Int
+) {
+    val isFull: Boolean get() = remainingSlots <= 0
+    val requiresWarning: Boolean get() = candidates.size > remainingSlots
+}
+
+internal fun <T> planOverlayBatch(
+    items: List<T>,
+    existingOverlayCount: Int,
+    maxOverlays: Int = MAX_OVERLAY_TRACKS
+): OverlayCapacityDecision<T> {
+    val remaining = (maxOverlays - existingOverlayCount).coerceAtLeast(0)
+    val accepted = items.take(remaining)
+    return OverlayCapacityDecision(
+        remainingSlots = remaining,
+        candidates = items,
+        accepted = accepted,
+        truncatedCount = (items.size - accepted.size).coerceAtLeast(0)
+    )
+}
+
 fun formatDurationMs(ms: Long): String {
     val totalSec = (ms.coerceAtLeast(0L) / 1000L)
     val h = totalSec / 3600L
@@ -304,12 +331,14 @@ fun AccessibleThinSlider(
     snapTolerance: Float = 4f,
     commitOnRelease: Boolean = false,
     onPreviewChange: (Float?) -> Unit = {},
+    onDraggingChanged: ((Boolean) -> Unit)? = null,
     keyboardStep: Float? = null,
     enabled: Boolean = true
 ) {
     val haptic = LocalHapticFeedback.current
     val changeValue by rememberUpdatedState(onValueChange)
     val changePreview by rememberUpdatedState(onPreviewChange)
+    val changeDragging by rememberUpdatedState(onDraggingChanged)
     var preview by remember(valueRange, enabled) { mutableStateOf<Float?>(null) }
     var focused by remember { mutableStateOf(false) }
     val displayValue = (preview ?: value).coerceIn(valueRange.start, valueRange.endInclusive)
@@ -360,6 +389,7 @@ fun AccessibleThinSlider(
                     }
                     .pointerInput(valueRange, unityTickValue, snapTolerance, commitOnRelease) {
                         var snappedLast = false
+                        var isDragging = false
                         fun previewAt(x: Float) {
                             val mapped = sliderValueAt(x, size.width.toFloat(), SliderInset.toPx(), valueRange)
                             val snapped = snapSliderValue(mapped, unityTickValue, snapTolerance)
@@ -374,10 +404,18 @@ fun AccessibleThinSlider(
                             preview = null
                             snappedLast = false
                             changePreview(null)
+                            if (isDragging) {
+                                isDragging = false
+                                changeDragging?.invoke(false)
+                            }
                         }
                         try {
                             detectHorizontalDragGestures(
-                                onDragStart = { previewAt(it.x) },
+                                onDragStart = {
+                                    isDragging = true
+                                    changeDragging?.invoke(true)
+                                    previewAt(it.x)
+                                },
                                 onDragEnd = {
                                     if (commitOnRelease) preview?.let(changeValue)
                                     clearPreview()
@@ -465,7 +503,8 @@ fun TimelineSlider(
     label: String,
     color: Color = AnMusicColors.current.textSecondary,
     activeColor: Color = AnMusicColors.current.accent,
-    inactiveColor: Color = AnMusicColors.current.sliderTrack
+    inactiveColor: Color = AnMusicColors.current.sliderTrack,
+    onDraggingChanged: ((Boolean) -> Unit)? = null
 ) {
     key(mediaUri, durationMs) {
         var preview by remember { mutableStateOf<Float?>(null) }
@@ -486,6 +525,7 @@ fun TimelineSlider(
                 thumbColor = activeColor,
                 commitOnRelease = true,
                 onPreviewChange = { preview = it },
+                onDraggingChanged = onDraggingChanged,
                 keyboardStep = 15_000f,
                 enabled = durationMs > 0
             )

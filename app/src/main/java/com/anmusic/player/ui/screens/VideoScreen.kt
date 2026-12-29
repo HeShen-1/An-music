@@ -14,9 +14,9 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.focusGroup
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -37,10 +37,13 @@ import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectableGroup
@@ -93,16 +96,25 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.onClick
@@ -133,15 +145,18 @@ import com.anmusic.player.model.VideoSortMode
 import com.anmusic.player.model.VideoTrackState
 import com.anmusic.player.ui.components.AccessibleThinSlider
 import com.anmusic.player.ui.components.HairlineDivider
+import com.anmusic.player.ui.components.MAX_OVERLAY_TRACKS
 import com.anmusic.player.ui.components.MinimalActionChip
 import com.anmusic.player.ui.components.MinimalEmptyState
 import com.anmusic.player.ui.components.MinimalIconButton
 import com.anmusic.player.ui.components.MinimalTextControl
+import com.anmusic.player.ui.components.OverlayCapacityDecision
 import com.anmusic.player.ui.components.SpeedSelectorDialog
 import com.anmusic.player.ui.components.TimelineSlider
 import com.anmusic.player.ui.components.VideoThumbnail
 import com.anmusic.player.ui.components.formatDurationMs
 import com.anmusic.player.ui.components.formatSpeed
+import com.anmusic.player.ui.components.planOverlayBatch
 import com.anmusic.player.ui.components.playbackStateLabel
 import com.anmusic.player.ui.theme.AnMusicColors
 import com.anmusic.player.viewmodel.failureMessage
@@ -151,12 +166,69 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.max
 import kotlin.math.roundToInt
 
 private val VideoHudBackground = Color(0xD9111111)
 private val VideoTopGradient = Brush.verticalGradient(listOf(Color(0xCC000000), Color.Transparent))
 private val VideoBottomGradient = Brush.verticalGradient(listOf(Color.Transparent, Color(0xD6000000)))
 private val VideoBadgeBackground = Color(0xB3000000)
+
+private const val DOUBLE_TAP_MIN_INTERVAL_MS = 40L
+
+internal data class PendingTapRecord(
+    val x: Float,
+    val y: Float,
+    val upTimeMs: Long
+)
+
+internal enum class CanvasGestureKind {
+    NONE,
+    HORIZONTAL_SEEK,
+    VERTICAL_BRIGHTNESS,
+    VERTICAL_VOLUME,
+    LONG_PRESS_SPEED
+}
+
+internal fun isDoubleTapCandidate(
+    previousTap: PendingTapRecord?,
+    downX: Float,
+    downY: Float,
+    downTimeMs: Long,
+    minIntervalMs: Long = DOUBLE_TAP_MIN_INTERVAL_MS,
+    maxIntervalMs: Long = 300L,
+    maxDistancePx: Float = 96f
+): Boolean {
+    val prev = previousTap ?: return false
+    val dt = downTimeMs - prev.upTimeMs
+    if (dt < minIntervalMs || dt > maxIntervalMs) return false
+    val dx = downX - prev.x
+    val dy = downY - prev.y
+    return (dx * dx + dy * dy) <= (maxDistancePx * maxDistancePx)
+}
+
+internal fun classifyDragGesture(
+    downX: Float,
+    totalDx: Float,
+    totalDy: Float,
+    canvasWidth: Float,
+    touchSlopPx: Float,
+    pointerCount: Int
+): CanvasGestureKind {
+    if (pointerCount != 1) return CanvasGestureKind.NONE
+    val distSq = totalDx * totalDx + totalDy * totalDy
+    if (distSq <= touchSlopPx * touchSlopPx) return CanvasGestureKind.NONE
+    return if (abs(totalDx) > abs(totalDy)) {
+        CanvasGestureKind.HORIZONTAL_SEEK
+    } else if (downX < canvasWidth / 2f) {
+        CanvasGestureKind.VERTICAL_BRIGHTNESS
+    } else {
+        CanvasGestureKind.VERTICAL_VOLUME
+    }
+}
+
+internal fun isCanvasOverlayToggleKey(key: Key): Boolean =
+    key == Key.Enter || key == Key.NumPadEnter || key == Key.DirectionCenter || key == Key.Spacebar
 
 enum class VideoOrientationFilter(val label: String) {
     ALL("全部"),
@@ -269,11 +341,19 @@ fun VideoScreen(
 ) {
     val colors = AnMusicColors.current
     val context = LocalContext.current
+    val density = LocalDensity.current
     val window = (context as? Activity)?.window
     val haptic = LocalHapticFeedback.current
     val videoState = mixerState.videoTrack
     val media = videoState.media
     val uri = media?.uri
+
+    // Lifted grid filter, sort & scroll state so closing video preserves 100% of grid context
+    var gridOrientationFilter by rememberSaveable { mutableStateOf(VideoOrientationFilter.ALL) }
+    var gridDurationFilter by rememberSaveable { mutableStateOf(VideoDurationFilter.ALL) }
+    var gridSelectedFolderPath by rememberSaveable { mutableStateOf<String?>(null) }
+    var gridSortMode by rememberSaveable { mutableStateOf(VideoSortMode.RECENT_MODIFIED) }
+    val videoGridState = rememberLazyGridState()
 
     // Overlay starts hidden for a clean immersive video canvas
     var controlsVisible by rememberSaveable(uri) { mutableStateOf(false) }
@@ -282,6 +362,8 @@ fun VideoScreen(
     var showSpeedDialog by rememberSaveable(uri) { mutableStateOf(false) }
     var showVideoSettings by rememberSaveable(uri) { mutableStateOf(false) }
     var isTempSpeedActive by remember(uri) { mutableStateOf(false) }
+    var isScrubbing by remember(uri) { mutableStateOf(false) }
+    var overlayControlPressed by remember(uri) { mutableStateOf(false) }
     var retryError by remember(uri, videoState.errorMessage) { mutableStateOf<String?>(null) }
     var pendingGesture by remember(uri) { mutableStateOf<Pair<Long, String>?>(null) }
     var brightness by remember(uri) { mutableStateOf<Float?>(null) }
@@ -291,6 +373,8 @@ fun VideoScreen(
     var gestureHudText by remember(uri) { mutableStateOf<String?>(null) }
     var interaction by remember { mutableLongStateOf(0L) }
     val accessibilityEnabled = accessibilityKeepsControlsVisible()
+    val canvasFocusRequester = remember { FocusRequester() }
+    var hadControlsVisible by remember(uri) { mutableStateOf(false) }
     val systemBrightness = remember(context, uri) {
         runCatching { Settings.System.getInt(context.contentResolver, Settings.System.SCREEN_BRIGHTNESS) / 255f }.getOrNull()
     }
@@ -327,13 +411,15 @@ fun VideoScreen(
         }
     }
 
-    LaunchedEffect(isInPip, uri, isTouchLocked) {
+    LaunchedEffect(isInPip, uri, isTouchLocked, videoState.errorMessage) {
         if (isInPip || uri == null) {
             showInVideoMixer = false
             showVideoSettings = false
             showSpeedDialog = false
         }
-        if (isInPip || uri == null || isTouchLocked) {
+        if (isInPip || uri == null || isTouchLocked || videoState.errorMessage != null) {
+            isScrubbing = false
+            overlayControlPressed = false
             if (isTempSpeedActive) {
                 isTempSpeedActive = false
                 latestSetTempSpeed(null)
@@ -344,9 +430,20 @@ fun VideoScreen(
         }
     }
 
-    BackHandler(
-        enabled = !isInPip && (showSpeedDialog || showVideoSettings || showInVideoMixer || isTouchLocked || isFullscreen)
-    ) {
+    LaunchedEffect(controlsVisible, uri, isInPip, isTouchLocked, showInVideoMixer) {
+        if (!controlsVisible) {
+            overlayControlPressed = false
+            isScrubbing = false
+            if (hadControlsVisible && uri != null && !isInPip && !isTouchLocked && !showInVideoMixer) {
+                runCatching { canvasFocusRequester.requestFocus() }
+            }
+        }
+        hadControlsVisible = controlsVisible
+    }
+
+    // Strict Back priority while playing video (non-PiP):
+    // Dialog/Drawer -> Touch Unlock -> Exit Fullscreen -> Close video back to grid
+    BackHandler(enabled = !isInPip && media != null && videoPlayer != null) {
         when {
             showSpeedDialog -> showSpeedDialog = false
             showVideoSettings -> showVideoSettings = false
@@ -357,6 +454,7 @@ fun VideoScreen(
                 interaction++
             }
             isFullscreen -> onToggleFullscreen()
+            else -> onCloseVideo()
         }
     }
 
@@ -372,15 +470,15 @@ fun VideoScreen(
         }
     }
 
-    // Auto-hide controls after 3.5s while playing (both non-fullscreen and fullscreen)
+    // Auto-hide controls after 3.5s while playing (paused during scrubbing, dialogs, a11y, touch lock, or 2x hold)
     LaunchedEffect(
         controlsVisible, videoState.isPlaying, interaction, showInVideoMixer, isTouchLocked,
         accessibilityEnabled, controlsFocused, headerFocused, showSpeedDialog, showVideoSettings,
-        isInPip, isTempSpeedActive
+        isInPip, isTempSpeedActive, isScrubbing, overlayControlPressed
     ) {
         if (controlsVisible && videoState.isPlaying && !showInVideoMixer && !isTouchLocked &&
             !accessibilityEnabled && !controlsFocused && !headerFocused && !showSpeedDialog &&
-            !showVideoSettings && !isInPip && !isTempSpeedActive
+            !showVideoSettings && !isInPip && !isTempSpeedActive && !isScrubbing && !overlayControlPressed
         ) {
             delay(3500)
             controlsVisible = false
@@ -398,10 +496,23 @@ fun VideoScreen(
         if (isInPip) {
             Box(Modifier.fillMaxSize().background(Color.Black))
         } else {
+            val existingOverlayUris = remember(mixerState.overlayTracks) {
+                mixerState.overlayTracks.mapTo(hashSetOf()) { it.media.uri }
+            }
             LocalVideoGridScreen(
                 allMedia = allMedia,
                 playlists = playlists,
                 mediaStats = mediaStats,
+                existingOverlayUris = existingOverlayUris,
+                orientationFilter = gridOrientationFilter,
+                onOrientationFilterChange = { gridOrientationFilter = it },
+                durationFilter = gridDurationFilter,
+                onDurationFilterChange = { gridDurationFilter = it },
+                selectedFolderPath = gridSelectedFolderPath,
+                onSelectedFolderPathChange = { gridSelectedFolderPath = it },
+                sortMode = gridSortMode,
+                onSortModeChange = { gridSortMode = it },
+                gridState = videoGridState,
                 getStatFor = getStatFor,
                 onOpenVideo = onOpenVideo,
                 onHideMediaItems = onHideMediaItems,
@@ -420,22 +531,55 @@ fun VideoScreen(
     val latestWindow by rememberUpdatedState(window)
     val updateBrightness by rememberUpdatedState<(Float?) -> Unit>(::setBrightness)
     val latestHaptic by rememberUpdatedState(haptic)
+    val latestOverlayControlPressed by rememberUpdatedState(overlayControlPressed)
+    val latestIsScrubbing by rememberUpdatedState(isScrubbing)
+    val maxDoubleTapDistancePx = with(density) { 48.dp.toPx() }
     val gesturesBlocked = isInPip || isTouchLocked || showInVideoMixer || showVideoSettings || showSpeedDialog
 
-    // Unified conflict-free gesture system:
-    // - Single tap: toggle overlay
-    // - Double tap anywhere: play / pause
-    // - Long press: temporary 2.0x speed while held, immediately restored on release / cancel
-    // - Horizontal drag: seek preview + commit on release
-    // - Left-half vertical drag: brightness
-    // - Right-half vertical drag: independent video volume 0%..200%
-    val canvasGestures = if (gesturesBlocked) Modifier else Modifier.pointerInput(uri, gesturesBlocked) {
+    // Lightweight touch-claim applied ONLY to actual interactive buttons & TimelineSlider,
+    // leaving static video title, gradient bars, and blank spacing transparent to canvas gestures.
+    val interactiveOverlayModifier = Modifier.pointerInput(Unit) {
+        awaitEachGesture {
+            awaitFirstDown(requireUnconsumed = false)
+            overlayControlPressed = true
+            interaction++
+            try {
+                do {
+                    val event = awaitPointerEvent()
+                } while (event.changes.any { it.pressed })
+            } finally {
+                overlayControlPressed = false
+                interaction++
+            }
+        }
+    }
+
+    // Unified conflict-free gesture state machine on the common parent container:
+    // - Tracks first tap coordinates & up time; validates spatial threshold & interval before double-tap
+    // - Pauses first-tap timer while 2nd finger is down, and flushes first tap independently if 2nd press becomes drag/long-press/multi-touch/distant
+    // - Long-press activates 2.0x speed and ALWAYS restores via finally
+    val canvasGestures = if (gesturesBlocked) Modifier else Modifier.pointerInput(uri, gesturesBlocked, maxDoubleTapDistancePx) {
         coroutineScope {
+            var pendingTap: PendingTapRecord? = null
             var pendingSingleTapJob: Job? = null
+
+            fun flushPendingSingleTap() {
+                if (pendingTap != null) {
+                    pendingSingleTapJob?.cancel()
+                    pendingSingleTapJob = null
+                    pendingTap = null
+                    interaction++
+                    controlsVisible = !controlsVisible
+                }
+            }
+
             awaitEachGesture {
                 val down = awaitFirstDown(requireUnconsumed = true)
+                if (latestOverlayControlPressed || latestIsScrubbing) return@awaitEachGesture
+
                 val downPos = down.position
                 val touchSlop = viewConfiguration.touchSlop
+                val effectiveDoubleTapDistPx = max(maxDoubleTapDistancePx, touchSlop * 2f)
                 val longPressTimeout = viewConfiguration.longPressTimeoutMillis
                 val doubleTapTimeout = viewConfiguration.doubleTapTimeoutMillis
                 val initial = latestVideo
@@ -444,19 +588,35 @@ fun VideoScreen(
                 val width = size.width.coerceAtLeast(1).toFloat()
                 val height = size.height.coerceAtLeast(1).toFloat()
 
-                var longPressTriggered = false
-                var dragStarted = false
-                var horizontal = false
+                val isDoubleCandidate = isDoubleTapCandidate(
+                    previousTap = pendingTap,
+                    downX = downPos.x,
+                    downY = downPos.y,
+                    downTimeMs = down.uptimeMillis,
+                    minIntervalMs = DOUBLE_TAP_MIN_INTERVAL_MS,
+                    maxIntervalMs = doubleTapTimeout,
+                    maxDistancePx = effectiveDoubleTapDistPx
+                )
+                if (isDoubleCandidate) {
+                    // Hold first tap pending while 2nd finger is down so timer doesn't fire prematurely
+                    pendingSingleTapJob?.cancel()
+                    pendingSingleTapJob = null
+                } else if (pendingTap != null) {
+                    // Second press is too far or outside interval -> commit first tap independently
+                    flushPendingSingleTap()
+                }
+
+                var activeGesture = CanvasGestureKind.NONE
+                var multiTouchDetected = false
                 var dragMovement = Offset.Zero
                 var lastPos = downPos
                 var seekTarget: Long? = null
 
                 val longPressJob = launch {
                     delay(longPressTimeout)
-                    if (!dragStarted) {
-                        longPressTriggered = true
-                        pendingSingleTapJob?.cancel()
-                        pendingSingleTapJob = null
+                    if (activeGesture == CanvasGestureKind.NONE && !multiTouchDetected) {
+                        if (isDoubleCandidate) flushPendingSingleTap()
+                        activeGesture = CanvasGestureKind.LONG_PRESS_SPEED
                         latestHaptic.performHapticFeedback(HapticFeedbackType.LongPress)
                         isTempSpeedActive = true
                         latestSetTempSpeed(2.0f)
@@ -467,86 +627,121 @@ fun VideoScreen(
                 try {
                     while (true) {
                         val event = awaitPointerEvent()
-                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                        if (change.isConsumed) break
-                        if (!change.pressed) {
-                            change.consume()
-                            if (dragStarted) {
-                                seekTarget?.let(seek)
-                            } else if (!longPressTriggered) {
-                                // Quick tap completed
-                                if (pendingSingleTapJob?.isActive == true) {
-                                    pendingSingleTapJob?.cancel()
-                                    pendingSingleTapJob = null
-                                    interaction++
-                                    val prev = latestVideo
-                                    pendingGesture = interaction to playbackStateLabel(
-                                        prev.isPlaying,
-                                        prev.isBuffering,
-                                        prev.playWhenReady
-                                    )
-                                    togglePlay()
-                                } else {
-                                    pendingSingleTapJob = launch {
-                                        delay(doubleTapTimeout)
-                                        interaction++
-                                        controlsVisible = !controlsVisible
-                                    }
-                                }
+                        val pressedCount = event.changes.count { it.pressed }
+                        if (pressedCount > 1) {
+                            multiTouchDetected = true
+                            longPressJob.cancel()
+                            if (activeGesture == CanvasGestureKind.NONE && isDoubleCandidate) {
+                                flushPendingSingleTap()
                             }
                             break
                         }
 
-                        if (longPressTriggered) {
+                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                        if (change.isConsumed || latestOverlayControlPressed || latestIsScrubbing) {
+                            if (activeGesture == CanvasGestureKind.NONE && isDoubleCandidate) {
+                                flushPendingSingleTap()
+                            }
+                            break
+                        }
+
+                        if (!change.pressed) {
+                            change.consume()
+                            when (activeGesture) {
+                                CanvasGestureKind.HORIZONTAL_SEEK -> seekTarget?.let(seek)
+                                CanvasGestureKind.NONE -> {
+                                    if (!multiTouchDetected) {
+                                        if (isDoubleCandidate) {
+                                            pendingTap = null
+                                            pendingSingleTapJob?.cancel()
+                                            pendingSingleTapJob = null
+                                            interaction++
+                                            val prev = latestVideo
+                                            pendingGesture = interaction to playbackStateLabel(
+                                                prev.isPlaying,
+                                                prev.isBuffering,
+                                                prev.playWhenReady
+                                            )
+                                            togglePlay()
+                                        } else {
+                                            pendingTap = PendingTapRecord(
+                                                x = downPos.x,
+                                                y = downPos.y,
+                                                upTimeMs = change.uptimeMillis
+                                            )
+                                            pendingSingleTapJob = launch {
+                                                delay(doubleTapTimeout)
+                                                flushPendingSingleTap()
+                                            }
+                                        }
+                                    }
+                                }
+                                else -> Unit
+                            }
+                            break
+                        }
+
+                        if (activeGesture == CanvasGestureKind.LONG_PRESS_SPEED) {
                             change.consume()
                             continue
                         }
 
                         val totalDelta = change.position - downPos
-                        if (!dragStarted && totalDelta.getDistance() > touchSlop) {
-                            dragStarted = true
-                            longPressJob.cancel()
-                            pendingSingleTapJob?.cancel()
-                            pendingSingleTapJob = null
-                            horizontal = abs(totalDelta.x) > abs(totalDelta.y)
-                            dragMovement = totalDelta
-                            lastPos = change.position
-                            change.consume()
-                        } else if (dragStarted) {
+                        if (activeGesture == CanvasGestureKind.NONE) {
+                            val classified = classifyDragGesture(
+                                downX = downPos.x,
+                                totalDx = totalDelta.x,
+                                totalDy = totalDelta.y,
+                                canvasWidth = width,
+                                touchSlopPx = touchSlop,
+                                pointerCount = pressedCount
+                            )
+                            if (classified != CanvasGestureKind.NONE) {
+                                longPressJob.cancel()
+                                if (isDoubleCandidate) flushPendingSingleTap()
+                                activeGesture = classified
+                                dragMovement = totalDelta
+                                lastPos = change.position
+                                change.consume()
+                            }
+                        } else {
                             val step = change.position - lastPos
                             lastPos = change.position
                             dragMovement += step
                             change.consume()
                         }
 
-                        if (dragStarted) {
-                            interaction++
-                            val leftSide = downPos.x < width / 2f
-                            when {
-                                horizontal && initial.durationMs > 0L -> {
+                        when (activeGesture) {
+                            CanvasGestureKind.HORIZONTAL_SEEK -> {
+                                interaction++
+                                if (initial.durationMs > 0L) {
                                     val deltaMs = (dragMovement.x / width * 90_000f).toLong()
                                     val target = (initial.positionMs + deltaMs).coerceIn(0L, initial.durationMs)
                                     seekTarget = target
                                     gestureHudText = "${formatDurationMs(target)} / ${formatDurationMs(initial.durationMs)}"
                                 }
-                                horizontal -> Unit
-                                leftSide && windowAtStart != null && currentBrightness != null -> {
+                            }
+                            CanvasGestureKind.VERTICAL_BRIGHTNESS -> {
+                                interaction++
+                                if (windowAtStart != null && currentBrightness != null) {
                                     val target = (currentBrightness - dragMovement.y / (height * 0.85f)).coerceIn(0.05f, 1f)
                                     updateBrightness(target)
                                     gestureHudText = "屏幕亮度 ${(target * 100).roundToInt()}%"
                                 }
-                                !leftSide -> {
-                                    val volume = (initial.volumePercent - dragMovement.y / (height * 0.85f) * 200f)
-                                        .roundToInt().coerceIn(0, 200)
-                                    setVolume(volume)
-                                    gestureHudText = "视频音量 ${volumeLabel(volume)}"
-                                }
                             }
+                            CanvasGestureKind.VERTICAL_VOLUME -> {
+                                interaction++
+                                val volume = (initial.volumePercent - dragMovement.y / (height * 0.85f) * 200f)
+                                    .roundToInt().coerceIn(0, 200)
+                                setVolume(volume)
+                                gestureHudText = "视频音量 ${volumeLabel(volume)}"
+                            }
+                            else -> Unit
                         }
                     }
                 } finally {
                     longPressJob.cancel()
-                    if (longPressTriggered) {
+                    if (activeGesture == CanvasGestureKind.LONG_PRESS_SPEED) {
                         isTempSpeedActive = false
                         latestSetTempSpeed(null)
                         interaction++
@@ -562,6 +757,7 @@ fun VideoScreen(
     fun AutoMuteGuardPill(pillModifier: Modifier = Modifier) {
         Row(
             modifier = pillModifier
+                .then(interactiveOverlayModifier)
                 .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
                 .clickable(role = Role.Button, onClickLabel = "解除自动静音") {
                     interaction++
@@ -596,6 +792,7 @@ fun VideoScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Black)
+            .then(canvasGestures)
     ) {
         VideoSurface(
             player = videoPlayer,
@@ -603,24 +800,39 @@ fun VideoScreen(
             modifier = Modifier.fillMaxSize()
         )
 
-        // Dedicated sibling gesture layer below overlay controls so overlay taps/sliders never conflict
+        // Keyboard / D-pad / TalkBack focusable canvas target so controls can always be toggled from a clean screen
         Box(
             modifier = Modifier
                 .fillMaxSize()
+                .focusRequester(canvasFocusRequester)
                 .then(
-                    if (!isInPip && !isTouchLocked && !showInVideoMixer) {
-                        Modifier.semantics {
-                            onClick(label = if (controlsVisible) "隐藏视频控制栏" else "显示视频控制栏") {
-                                interaction++
-                                controlsVisible = !controlsVisible
-                                true
+                    if (!gesturesBlocked) {
+                        Modifier
+                            .onKeyEvent { event ->
+                                if (event.type == KeyEventType.KeyDown &&
+                                    event.nativeKeyEvent.repeatCount == 0 &&
+                                    isCanvasOverlayToggleKey(event.key)
+                                ) {
+                                    interaction++
+                                    controlsVisible = !controlsVisible
+                                    true
+                                } else {
+                                    false
+                                }
                             }
-                        }
+                            .focusable(enabled = !controlsVisible)
+                            .semantics {
+                                contentDescription = if (controlsVisible) "视频画布，双击暂停或播放，单击隐藏控制栏" else "视频画布，点击或按确认键显示控制栏"
+                                onClick(label = if (controlsVisible) "隐藏视频控制栏" else "显示视频控制栏") {
+                                    interaction++
+                                    controlsVisible = !controlsVisible
+                                    true
+                                }
+                            }
                     } else {
                         Modifier
                     }
                 )
-                .then(canvasGestures)
         )
 
         if (!isInPip && !showInVideoMixer) {
@@ -687,12 +899,11 @@ fun VideoScreen(
                         .fillMaxSize()
                         .then(safeModifier)
                 ) {
-                    // Top translucent gradient bar
+                    // Top translucent gradient bar (blank areas & static title pass touches through to canvas!)
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .background(VideoTopGradient)
-                            .pointerInput(Unit) { detectTapGestures { interaction++ } }
                             .onFocusChanged { headerFocused = it.hasFocus }
                             .focusGroup()
                             .padding(start = 4.dp, end = 6.dp, top = 4.dp, bottom = 10.dp),
@@ -702,6 +913,7 @@ fun VideoScreen(
                             icon = Icons.AutoMirrored.Rounded.ArrowBack,
                             contentDescription = "关闭视频并返回列表",
                             tint = Color.White,
+                            modifier = interactiveOverlayModifier,
                             onClick = onCloseVideo
                         )
                         Column(
@@ -730,47 +942,70 @@ fun VideoScreen(
                             label = resizeMode.labelZh(),
                             textColor = Color.White,
                             accessibilityLabel = "切换画面比例，当前${resizeMode.labelZh()}",
+                            modifier = interactiveOverlayModifier,
                             onClick = {
                                 interaction++
                                 resizeMode = resizeMode.next()
                                 gestureHudText = "画面比例：${resizeMode.labelZh()}"
                             }
                         )
-                        Box(contentAlignment = Alignment.Center) {
-                            MinimalIconButton(
-                                icon = Icons.Rounded.Tune,
-                                contentDescription = if (mixerState.audioTrackCount > 0) {
-                                    "后台音频混音抽屉（${mixerState.audioTrackCount} 轨）"
-                                } else {
-                                    "打开后台音频混音抽屉"
-                                },
-                                tint = Color.White,
-                                onClick = { interaction++; showInVideoMixer = true }
-                            )
-                            if (mixerState.audioTrackCount > 0) {
-                                Box(
+                        // Non-overlapping background audio mixer button (side-by-side icon + count pill when active)
+                        if (mixerState.audioTrackCount > 0) {
+                            Box(
+                                modifier = Modifier
+                                    .then(interactiveOverlayModifier)
+                                    .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                    .clickable(
+                                        role = Role.Button,
+                                        onClickLabel = "打开后台音频混音抽屉"
+                                    ) {
+                                        interaction++
+                                        showInVideoMixer = true
+                                    }
+                                    .semantics {
+                                        contentDescription = "后台音频混音抽屉（${mixerState.audioTrackCount} 轨）"
+                                    }
+                                    .padding(horizontal = 4.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Row(
                                     modifier = Modifier
-                                        .align(Alignment.TopEnd)
-                                        .padding(top = 6.dp, end = 6.dp)
-                                        .clip(CircleShape)
-                                        .background(Color.White)
-                                        .padding(horizontal = 4.dp, vertical = 1.dp),
-                                    contentAlignment = Alignment.Center
+                                        .clip(RoundedCornerShape(16.dp))
+                                        .background(Color(0x33FFFFFF))
+                                        .padding(horizontal = 9.dp, vertical = 5.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
                                 ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Tune,
+                                        contentDescription = null,
+                                        tint = Color.White,
+                                        modifier = Modifier.size(17.dp)
+                                    )
                                     Text(
                                         text = "${mixerState.audioTrackCount}",
-                                        color = Color.Black,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        fontWeight = FontWeight.Bold
+                                        color = Color.White,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1
                                     )
                                 }
                             }
+                        } else {
+                            MinimalIconButton(
+                                icon = Icons.Rounded.Tune,
+                                contentDescription = "打开后台音频混音抽屉",
+                                tint = Color.White,
+                                modifier = interactiveOverlayModifier,
+                                onClick = { interaction++; showInVideoMixer = true }
+                            )
                         }
                         if (onEnterPip != null) {
                             MinimalIconButton(
                                 icon = Icons.Rounded.PictureInPictureAlt,
                                 contentDescription = "进入画中画模式",
                                 tint = Color.White,
+                                modifier = interactiveOverlayModifier,
                                 onClick = onEnterPip
                             )
                         }
@@ -784,26 +1019,31 @@ fun VideoScreen(
                         )
                     }
 
-                    // Bottom translucent gradient bar
+                    // Bottom translucent gradient bar (only actual buttons & slider capture touch; gaps pass to canvas)
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
                             .background(VideoBottomGradient)
-                            .pointerInput(Unit) { detectTapGestures { interaction++ } }
                             .onFocusChanged { controlsFocused = it.hasFocus }
                             .focusGroup()
                             .padding(start = 14.dp, end = 14.dp, top = 12.dp, bottom = 6.dp)
                     ) {
-                        TimelineSlider(
-                            mediaUri = media.uri,
-                            positionMs = videoState.positionMs,
-                            durationMs = videoState.durationMs,
-                            onSeek = { interaction++; onSeekVideo(it) },
-                            label = "视频播放进度",
-                            color = Color.White,
-                            activeColor = Color.White,
-                            inactiveColor = Color(0x88FFFFFF)
-                        )
+                        Box(modifier = Modifier.fillMaxWidth().then(interactiveOverlayModifier)) {
+                            TimelineSlider(
+                                mediaUri = media.uri,
+                                positionMs = videoState.positionMs,
+                                durationMs = videoState.durationMs,
+                                onSeek = { interaction++; onSeekVideo(it) },
+                                label = "视频播放进度",
+                                color = Color.White,
+                                activeColor = Color.White,
+                                inactiveColor = Color(0x88FFFFFF),
+                                onDraggingChanged = { dragging ->
+                                    isScrubbing = dragging
+                                    interaction++
+                                }
+                            )
+                        }
 
                         // Primary transport row
                         Row(
@@ -816,11 +1056,12 @@ fun VideoScreen(
                                 contentDescription = "上一集",
                                 tint = Color.White,
                                 enabled = videoState.queue.size > 1,
+                                modifier = interactiveOverlayModifier,
                                 onClick = { interaction++; onVideoPrevious() }
                             )
                             MinimalTextControl(
                                 label = "−15",
-                                modifier = Modifier.size(48.dp),
+                                modifier = Modifier.size(48.dp).then(interactiveOverlayModifier),
                                 compactSlot = true,
                                 textColor = Color.White,
                                 accessibilityLabel = "视频回退 15 秒",
@@ -833,11 +1074,12 @@ fun VideoScreen(
                                 tint = Color.Black,
                                 containerColor = Color.White,
                                 visualSize = 36.dp,
+                                modifier = interactiveOverlayModifier,
                                 onClick = { interaction++; onToggleVideoPlay() }
                             )
                             MinimalTextControl(
                                 label = "+15",
-                                modifier = Modifier.size(48.dp),
+                                modifier = Modifier.size(48.dp).then(interactiveOverlayModifier),
                                 compactSlot = true,
                                 textColor = Color.White,
                                 accessibilityLabel = "视频快进 15 秒",
@@ -848,6 +1090,7 @@ fun VideoScreen(
                                 contentDescription = "下一集",
                                 tint = Color.White,
                                 enabled = videoState.queue.size > 1,
+                                modifier = interactiveOverlayModifier,
                                 onClick = { interaction++; onVideoNext() }
                             )
                         }
@@ -864,6 +1107,7 @@ fun VideoScreen(
                                 textColor = Color.White,
                                 accessibilityLabel = "调整视频倍速",
                                 accessibilityState = formatSpeed(videoState.speed),
+                                modifier = interactiveOverlayModifier,
                                 onClick = { interaction++; showSpeedDialog = true }
                             )
                             MinimalIconButton(
@@ -873,6 +1117,7 @@ fun VideoScreen(
                                 tint = if (videoState.loopMode == LoopMode.NONE) Color(0x99FFFFFF) else Color.White,
                                 containerColor = if (videoState.loopMode != LoopMode.NONE) Color(0x33FFFFFF) else Color.Transparent,
                                 visualSize = 32.dp,
+                                modifier = interactiveOverlayModifier,
                                 onClick = {
                                     interaction++
                                     onCycleVideoLoopMode()
@@ -888,12 +1133,14 @@ fun VideoScreen(
                                 contentDescription = "视频音量、静音、亮度与后台音频设置",
                                 stateDescriptionText = if (videoState.isMuted) "已静音" else volumeLabel(videoState.volumePercent),
                                 tint = Color.White,
+                                modifier = interactiveOverlayModifier,
                                 onClick = { interaction++; showVideoSettings = true }
                             )
                             MinimalIconButton(
                                 icon = Icons.Rounded.Lock,
                                 contentDescription = "锁屏防误触",
                                 tint = Color.White,
+                                modifier = interactiveOverlayModifier,
                                 onClick = { onTouchLockChanged(true) }
                             )
                             MinimalIconButton(
@@ -904,6 +1151,7 @@ fun VideoScreen(
                                     "手动旋转横竖屏"
                                 },
                                 tint = Color.White,
+                                modifier = interactiveOverlayModifier,
                                 onClick = {
                                     interaction++
                                     onRotateFullscreenOrientation()
@@ -913,6 +1161,7 @@ fun VideoScreen(
                                 icon = if (isFullscreen) Icons.Rounded.FullscreenExit else Icons.Rounded.Fullscreen,
                                 contentDescription = if (isFullscreen) "退出全屏" else "全屏播放",
                                 tint = Color.White,
+                                modifier = interactiveOverlayModifier,
                                 onClick = { interaction++; onToggleFullscreen() }
                             )
                         }
@@ -1029,6 +1278,16 @@ private fun LocalVideoGridScreen(
     allMedia: List<LocalMediaItem>,
     playlists: List<Playlist>,
     mediaStats: Map<String, MediaStat>,
+    existingOverlayUris: Set<String>,
+    orientationFilter: VideoOrientationFilter,
+    onOrientationFilterChange: (VideoOrientationFilter) -> Unit,
+    durationFilter: VideoDurationFilter,
+    onDurationFilterChange: (VideoDurationFilter) -> Unit,
+    selectedFolderPath: String?,
+    onSelectedFolderPathChange: (String?) -> Unit,
+    sortMode: VideoSortMode,
+    onSortModeChange: (VideoSortMode) -> Unit,
+    gridState: LazyGridState,
     getStatFor: (String) -> MediaStat?,
     onOpenVideo: (LocalMediaItem, List<LocalMediaItem>) -> Unit,
     onHideMediaItems: (List<String>) -> Unit,
@@ -1039,6 +1298,7 @@ private fun LocalVideoGridScreen(
     val colors = AnMusicColors.current
     val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
+    val largeFont = LocalDensity.current.fontScale >= 1.4f
 
     val allVideos = remember(allMedia) { allMedia.filter { it.kind == MediaKind.VIDEO } }
     val videoFolders = remember(allVideos) {
@@ -1051,10 +1311,6 @@ private fun LocalVideoGridScreen(
             .sortedBy { it.second.lowercase(Locale.getDefault()) }
     }
 
-    var orientationFilter by rememberSaveable { mutableStateOf(VideoOrientationFilter.ALL) }
-    var durationFilter by rememberSaveable { mutableStateOf(VideoDurationFilter.ALL) }
-    var selectedFolderPath by rememberSaveable { mutableStateOf<String?>(null) }
-    var sortMode by rememberSaveable { mutableStateOf(VideoSortMode.RECENT_MODIFIED) }
     var folderMenuExpanded by remember { mutableStateOf(false) }
     var sortMenuExpanded by remember { mutableStateOf(false) }
 
@@ -1062,10 +1318,12 @@ private fun LocalVideoGridScreen(
     var playlistPickerUris by remember { mutableStateOf<List<String>?>(null) }
     var showCreatePlaylistDialog by remember { mutableStateOf(false) }
     var pendingNewPlaylistUris by remember { mutableStateOf<List<String>>(emptyList()) }
+    var overlayCapacityWarning by remember { mutableStateOf<OverlayCapacityDecision<LocalMediaItem>?>(null) }
+    var overlayAlreadyLoadedNotice by remember { mutableStateOf(false) }
 
     LaunchedEffect(videoFolders, selectedFolderPath) {
         if (selectedFolderPath != null && videoFolders.none { it.first == selectedFolderPath }) {
-            selectedFolderPath = null
+            onSelectedFolderPathChange(null)
         }
     }
 
@@ -1184,7 +1442,7 @@ private fun LocalVideoGridScreen(
                             selected = orientationFilter == filter,
                             compact = true,
                             selectionRole = Role.RadioButton,
-                            onClick = { orientationFilter = filter }
+                            onClick = { onOrientationFilterChange(filter) }
                         )
                     }
                 }
@@ -1217,7 +1475,7 @@ private fun LocalVideoGridScreen(
                                 )
                             },
                             onClick = {
-                                selectedFolderPath = null
+                                onSelectedFolderPathChange(null)
                                 folderMenuExpanded = false
                             }
                         )
@@ -1233,7 +1491,7 @@ private fun LocalVideoGridScreen(
                                     )
                                 },
                                 onClick = {
-                                    selectedFolderPath = path
+                                    onSelectedFolderPathChange(path)
                                     folderMenuExpanded = false
                                 }
                             )
@@ -1263,7 +1521,7 @@ private fun LocalVideoGridScreen(
                                     )
                                 },
                                 onClick = {
-                                    sortMode = mode
+                                    onSortModeChange(mode)
                                     sortMenuExpanded = false
                                 }
                             )
@@ -1290,7 +1548,7 @@ private fun LocalVideoGridScreen(
                             selected = durationFilter == filter,
                             compact = true,
                             selectionRole = Role.RadioButton,
-                            onClick = { durationFilter = filter }
+                            onClick = { onDurationFilterChange(filter) }
                         )
                     }
                 }
@@ -1299,9 +1557,9 @@ private fun LocalVideoGridScreen(
                         label = "重置",
                         accessibilityLabel = "重置视频筛选条件",
                         onClick = {
-                            orientationFilter = VideoOrientationFilter.ALL
-                            durationFilter = VideoDurationFilter.ALL
-                            selectedFolderPath = null
+                            onOrientationFilterChange(VideoOrientationFilter.ALL)
+                            onDurationFilterChange(VideoDurationFilter.ALL)
+                            onSelectedFolderPathChange(null)
                         }
                     )
                 }
@@ -1309,7 +1567,7 @@ private fun LocalVideoGridScreen(
             HairlineDivider()
         }
 
-        // Main 2-column thumbnail grid
+        // Main 2-column thumbnail grid (retaining lifted LazyGridState)
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
             when {
                 allVideos.isEmpty() -> MinimalEmptyState(
@@ -1321,13 +1579,14 @@ private fun LocalVideoGridScreen(
                     subtitle = "可调整方向、时长或文件夹筛选。",
                     actionLabel = "重置筛选",
                     onAction = {
-                        orientationFilter = VideoOrientationFilter.ALL
-                        durationFilter = VideoDurationFilter.ALL
-                        selectedFolderPath = null
+                        onOrientationFilterChange(VideoOrientationFilter.ALL)
+                        onDurationFilterChange(VideoDurationFilter.ALL)
+                        onSelectedFolderPathChange(null)
                     }
                 )
                 else -> LazyVerticalGrid(
                     columns = GridCells.Fixed(2),
+                    state = gridState,
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -1470,21 +1729,39 @@ private fun LocalVideoGridScreen(
             }
         }
 
-        // Bottom multi-select batch bar
+        // Bottom multi-select batch bar (compact short labels + adaptive scroll at 200% font scale)
         if (selectionMode && selectedVideos.isNotEmpty()) {
             val batchUris = remember(selectedVideos) { selectedVideos.map { it.uri } }
+            val slotModifier = if (largeFont) Modifier.widthIn(min = 96.dp) else Modifier.weight(1f)
+            fun handleVideoBatchOverlay() {
+                val candidates = selectedVideos.filterNot { it.uri in existingOverlayUris }
+                if (candidates.isEmpty()) {
+                    overlayAlreadyLoadedNotice = true
+                    selectedUris = emptySet()
+                    return
+                }
+                val decision = planOverlayBatch(candidates, existingOverlayUris.size, MAX_OVERLAY_TRACKS)
+                if (decision.requiresWarning) {
+                    overlayCapacityWarning = decision
+                } else {
+                    onAddOverlaysBatch(decision.accepted)
+                    selectedUris = emptySet()
+                }
+            }
             HairlineDivider()
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(colors.background)
+                    .then(if (largeFont) Modifier.horizontalScroll(rememberScrollState()) else Modifier)
                     .padding(horizontal = 8.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 VideoBatchAction(
                     icon = Icons.Rounded.VisibilityOff,
-                    label = "从列表隐藏",
-                    modifier = Modifier.weight(1f),
+                    label = "隐藏",
+                    accessibilityLabel = "从列表隐藏所选视频",
+                    modifier = slotModifier,
                     onClick = {
                         onHideMediaItems(batchUris)
                         selectedUris = emptySet()
@@ -1492,21 +1769,87 @@ private fun LocalVideoGridScreen(
                 )
                 VideoBatchAction(
                     icon = Icons.AutoMirrored.Rounded.PlaylistAdd,
-                    label = "加入歌单",
-                    modifier = Modifier.weight(1f),
+                    label = "歌单",
+                    accessibilityLabel = "将所选视频加入歌单",
+                    modifier = slotModifier,
                     onClick = { playlistPickerUris = batchUris }
                 )
                 VideoBatchAction(
                     icon = Icons.Rounded.LibraryAdd,
-                    label = "纯音叠入",
-                    modifier = Modifier.weight(1f),
-                    onClick = {
-                        onAddOverlaysBatch(selectedVideos)
-                        selectedUris = emptySet()
-                    }
+                    label = "叠音",
+                    accessibilityLabel = "提取纯音叠入混音台",
+                    modifier = slotModifier,
+                    onClick = ::handleVideoBatchOverlay
                 )
             }
         }
+    }
+
+    // Overlay capacity warning dialog (P0-1)
+    overlayCapacityWarning?.let { decision ->
+        AlertDialog(
+            onDismissRequest = { overlayCapacityWarning = null },
+            containerColor = colors.background,
+            title = {
+                Text(
+                    text = if (decision.isFull) "叠音已达上限（$MAX_OVERLAY_TRACKS 轨）" else "超出并行叠音上限",
+                    color = colors.textPrimary
+                )
+            },
+            text = {
+                Text(
+                    text = if (decision.isFull) {
+                        "混音台最多同时并行 $MAX_OVERLAY_TRACKS 条叠音轨，请先前往混音台移除部分叠音后再添加。"
+                    } else {
+                        "混音台最多并行 $MAX_OVERLAY_TRACKS 条叠音轨，当前仅剩 ${decision.remainingSlots} 个空位（所选待加入 ${decision.candidates.size} 项）。是否仅将前 ${decision.remainingSlots} 项纯音叠入混音台？"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.textSecondary
+                )
+            },
+            confirmButton = {
+                if (decision.isFull) {
+                    TextButton(onClick = { overlayCapacityWarning = null }) {
+                        Text("知道了", color = colors.textPrimary, fontWeight = FontWeight.SemiBold)
+                    }
+                } else {
+                    TextButton(onClick = {
+                        onAddOverlaysBatch(decision.accepted)
+                        overlayCapacityWarning = null
+                        selectedUris = emptySet()
+                    }) {
+                        Text("仅加入前 ${decision.remainingSlots} 项", color = colors.textPrimary, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            },
+            dismissButton = {
+                if (!decision.isFull) {
+                    TextButton(onClick = { overlayCapacityWarning = null }) {
+                        Text("取消", color = colors.textSecondary)
+                    }
+                }
+            }
+        )
+    }
+
+    if (overlayAlreadyLoadedNotice) {
+        AlertDialog(
+            onDismissRequest = { overlayAlreadyLoadedNotice = false },
+            containerColor = colors.background,
+            title = { Text("已在混音台中", color = colors.textPrimary) },
+            text = {
+                Text(
+                    text = "所选视频的纯音轨均已加载在当前混音台叠音列表中。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.textSecondary
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { overlayAlreadyLoadedNotice = false }) {
+                    Text("知道了", color = colors.textPrimary, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        )
     }
 
     // Playlist picker dialog for video multi-select
@@ -1619,15 +1962,16 @@ private fun VideoBatchAction(
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     label: String,
     onClick: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    accessibilityLabel: String = label
 ) {
     val colors = AnMusicColors.current
     Column(
         modifier = modifier
-            .sizeIn(minHeight = 52.dp)
+            .sizeIn(minWidth = 48.dp, minHeight = 52.dp)
             .clip(RoundedCornerShape(10.dp))
-            .clickable(role = Role.Button, onClick = onClick)
-            .padding(vertical = 6.dp, horizontal = 4.dp),
+            .clickable(role = Role.Button, onClickLabel = accessibilityLabel, onClick = onClick)
+            .padding(vertical = 6.dp, horizontal = 6.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center
     ) {
