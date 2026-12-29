@@ -1,11 +1,11 @@
 package com.anmusic.player.data
 
+import com.anmusic.player.model.LanDiscoveredPeer
 import com.anmusic.player.model.LanPairingInput
+import org.json.JSONObject
+import java.net.URI
+import java.net.URLDecoder
 
-/**
- * Pure JVM-testable parser for LAN PC pairing codes and manual host:port addresses.
- * Full implementation lives in the backend workstream.
- */
 object LanPairing {
     const val DEFAULT_PORT = 9836
     const val DISCOVERY_UDP_PORT = 9837
@@ -15,6 +15,72 @@ object LanPairing {
     const val DEFAULT_USERNAME = "anmusic"
     const val SCHEME = "anmusic-lan"
 
-    fun parse(raw: String): Result<LanPairingInput> =
-        Result.failure(IllegalArgumentException("LAN pairing parser stub"))
+    fun parse(raw: String): Result<LanPairingInput> = runCatching {
+        val text = raw.trim()
+        require(text.isNotBlank() && text.none(Char::isISOControl)) { "请输入有效的电脑地址或配对码" }
+        val shorthand = !text.startsWith("$SCHEME://", true) && !text.startsWith("http://", true)
+        if (shorthand) {
+            require("://" !in text && text.substringBefore(':', "").lowercase() !in reservedSchemes) {
+                "只支持 HTTP 地址和 AnMusic 配对码"
+            }
+        }
+        val uri = try {
+            URI(if (shorthand) "$SCHEME://$text" else text)
+        } catch (_: Exception) {
+            throw IllegalArgumentException("电脑地址或配对码格式错误")
+        }
+        val authority = requireNotNull(uri.rawAuthority) { "缺少电脑地址" }
+        require(uri.rawUserInfo == null && uri.rawFragment == null && !authority.endsWith(':')) { "电脑地址无效" }
+        val host = requireNotNull(uri.host) { "电脑地址或端口无效" }
+        require('%' !in host) { "电脑地址无效" }
+        val port = if (uri.port != -1) uri.port else if (uri.scheme.equals("http", true)) 80 else DEFAULT_PORT
+        require(port in 1..65535) { "端口必须在 1 到 65535 之间" }
+        val query = uri.rawQuery.orEmpty().split('&').associate {
+            it.substringBefore('=') to URLDecoder.decode(it.substringAfter('=', ""), "UTF-8")
+        }
+        val key = query["key"].orEmpty()
+        require(key.none(Char::isISOControl)) { "密钥含有无效字符" }
+        LanPairingInput(
+            name = cleanName(query["name"], host),
+            baseUrl = "http://$host:$port",
+            rootPath = checkedRoot(query["root"] ?: uri.path),
+            key = key, host = host, port = port
+        )
+    }
+
+    internal fun cleanName(name: String?, host: String): String =
+        name.orEmpty().filterNot(Char::isISOControl).trim().take(128).ifBlank { host }
+
+    internal fun checkedRoot(path: String): String {
+        val root = "/" + path.ifBlank { "/" }.trimStart('/')
+        // DavTransport consumes encoded path segments. Check escaped separators and dot segments too.
+        var decoded = root
+        repeat(4) {
+            require(decoded.none(Char::isISOControl) && '\\' !in decoded &&
+                decoded.split('/').none { it == "." || it == ".." }) { "共享目录路径无效" }
+            if (!escape.containsMatchIn(decoded)) return root
+            decoded = URLDecoder.decode(decoded.replace("+", "%2B"), "UTF-8")
+        }
+        throw IllegalArgumentException("共享目录路径编码过多")
+    }
+
+    private val reservedSchemes = setOf("javascript", "file", "data", "ftp", "https", "http", SCHEME)
+    private val escape = Regex("%[0-9a-fA-F]{2}")
+
+    fun parseDiscoveryReply(json: String, senderHost: String): LanDiscoveredPeer? = runCatching {
+        val reply = JSONObject(json)
+        require(reply.getString("magic") == DISCOVERY_REPLY_MAGIC)
+        val version = (reply.get("version") as Number).toString().toInt()
+        val port = (reply.get("port") as Number).toString().toInt()
+        require(version >= 1 && port in 1..65535 && senderHost.isNotBlank())
+        val host = if (':' in senderHost && !senderHost.startsWith('[')) "[$senderHost]" else senderHost
+        require('%' !in host)
+        require(URI("http://$host:$port").host == host)
+        LanDiscoveredPeer(
+            name = cleanName(reply.opt("name") as? String, host),
+            host = host, port = port,
+            rootPath = checkedRoot(reply.opt("root") as? String ?: "/"),
+            version = version, keyRequired = reply.optBoolean("keyRequired", true)
+        )
+    }.getOrNull()
 }
