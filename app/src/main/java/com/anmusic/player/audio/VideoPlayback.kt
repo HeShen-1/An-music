@@ -26,9 +26,12 @@ internal class VideoPlayback {
         temporarySpeed = null
     }
 
-    fun move(delta: Int): LocalMediaItem? {
-        if (queue.isEmpty()) return null
+    fun move(delta: Int, seekToStart: () -> Unit = {}): LocalMediaItem? {
         temporarySpeed = null
+        if (queue.size <= 1) {
+            if (queue.size == 1 && delta < 0) seekToStart()
+            return null
+        }
         index = Math.floorMod(index + delta, queue.size)
         return queue[index]
     }
@@ -36,7 +39,7 @@ internal class VideoPlayback {
     fun completed(): LocalMediaItem? = when (loopMode) {
         LoopMode.NONE -> null
         LoopMode.ONE -> queue.getOrNull(index)
-        LoopMode.LIST -> move(1)
+        LoopMode.LIST -> move(1) ?: queue.singleOrNull()
     }
 
     fun cycleLoop() { loopMode = loopMode.next() }

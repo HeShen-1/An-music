@@ -1,5 +1,6 @@
 package com.anmusic.player
 
+import android.media.AudioDeviceInfo
 import com.anmusic.player.audio.*
 import com.anmusic.player.audio.PlaybackGuardState.Change
 import com.anmusic.player.model.*
@@ -16,6 +17,125 @@ class V3PlaybackTest {
     private val guard = PlaybackGuardState()
     private val video = VideoPlayback()
     private val videos = listOf("a", "b", "c").map { LocalMediaItem(it, it, it, kind = MediaKind.VIDEO) }
+
+    @Test fun a2dpRequiresScoAndNeverOverridesAnActiveSpeakerOrUnknownOutput() {
+        val a2dp = AudioDeviceInfo.TYPE_BLUETOOTH_A2DP
+        val sco = AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+        val outputs = listOf(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, a2dp, sco)
+        assertEquals(headset, AudioOutputGuard.classify(listOf(a2dp), outputs))
+        assertEquals(headset, AudioOutputGuard.classify(listOf(a2dp, AudioDeviceInfo.TYPE_USB_HEADSET), outputs))
+        assertEquals(OutputRoute.AMBIGUOUS_EXTERNAL, AudioOutputGuard.classify(listOf(a2dp), outputs - sco))
+        assertEquals(OutputRoute.AMBIGUOUS_EXTERNAL, AudioOutputGuard.classify(listOf(a2dp, AudioDeviceInfo.TYPE_HDMI), outputs))
+        assertEquals(speaker, AudioOutputGuard.classify(listOf(a2dp, AudioDeviceInfo.TYPE_BUILTIN_SPEAKER), outputs))
+        assertEquals(OutputRoute.AMBIGUOUS_EXTERNAL, AudioOutputGuard.classify(emptyList(), outputs))
+    }
+
+    @Test fun idleLegacyOutputsIgnoreBuiltInsButNotRemoteRoutesOrSpeakers() {
+        val builtIns = listOf(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, AudioDeviceInfo.TYPE_BUILTIN_EARPIECE)
+        val bluetooth = builtIns + AudioDeviceInfo.TYPE_BLUETOOTH_A2DP
+        for (type in listOf(AudioDeviceInfo.TYPE_WIRED_HEADPHONES, AudioDeviceInfo.TYPE_WIRED_HEADSET,
+            AudioDeviceInfo.TYPE_USB_HEADSET, AudioDeviceInfo.TYPE_BLE_HEADSET)) {
+            assertEquals(headset, AudioOutputGuard.classifyIdleOutputs(builtIns + type, false))
+        }
+        assertEquals(speaker, AudioOutputGuard.classifyIdleOutputs(builtIns, false))
+        assertEquals(headset, AudioOutputGuard.classifyIdleOutputs(bluetooth + AudioDeviceInfo.TYPE_BLUETOOTH_SCO, false))
+        assertEquals(OutputRoute.AMBIGUOUS_EXTERNAL, AudioOutputGuard.classifyIdleOutputs(bluetooth, false))
+        assertEquals(OutputRoute.AMBIGUOUS_EXTERNAL,
+            AudioOutputGuard.classifyIdleOutputs(builtIns + AudioDeviceInfo.TYPE_WIRED_HEADSET, true))
+        assertEquals(speaker, AudioOutputGuard.classifyIdleOutputs(builtIns + AudioDeviceInfo.TYPE_BLE_SPEAKER, false))
+    }
+
+    @Test fun ambiguousOutputFallingBackToPhonePausesAfterManualUnmute() {
+        val external = OutputRoute.AMBIGUOUS_EXTERNAL
+        guard.observe(external, auto, emptySet())
+        guard.start(AudioOutputGuard.gate(external, auto, request), manual)
+        assertEquals(Change.NONE, guard.observe(speaker, auto, setOf("main", "video")))
+        guard.observe(external, auto, emptySet())
+        guard.toggleMute("main", false)
+        assertEquals(Change.PAUSE, guard.observe(speaker, auto, setOf("main", "video")))
+        assertTrue(guard.checkedForAdvance("main").isEmpty())
+        assertFalse(guard.isAutoMuted("main"))
+    }
+
+    @Test fun noisyBroadcastRequiresGuardModeAndAtLeastOneUnmutedTarget() {
+        guard.start(AudioOutputGuard.gate(speaker, auto, request), manual)
+        assertFalse(guard.shouldPauseOnNoisy(auto, setOf("main", "video")))
+        assertFalse(guard.shouldPauseOnNoisy(auto, emptySet()))
+        guard.toggleMute("video", false)
+        assertTrue(guard.shouldPauseOnNoisy(auto, setOf("main", "video")))
+        assertTrue(guard.shouldPauseOnNoisy(SpeakerGuardMode.HEADPHONES_ONLY, setOf("video")))
+        assertFalse(guard.shouldPauseOnNoisy(SpeakerGuardMode.OFF, setOf("video")))
+    }
+
+    @Test fun turningOffReleasesGuardMutesOnceButPreservesManualMute() {
+        guard.observe(speaker, auto, emptySet())
+        guard.start(AudioOutputGuard.gate(speaker, auto, request), manual)
+        assertEquals(Change.REFRESH_GAIN, guard.observe(speaker, SpeakerGuardMode.OFF, emptySet()))
+        assertTrue(request.trackIds.none(guard::isAutoMuted))
+        val overlay = TrackState("overlay", false, "overlay", videos.first(), isMuted = true)
+        assertTrue(guard.snapshot(overlay, false).isMuted)
+        assertEquals(Change.NONE, guard.observe(speaker, SpeakerGuardMode.OFF, emptySet()))
+    }
+
+    @Test fun naturalAudioAndVideoAdvanceRetainOnlyExplicitOverridesOnSameDevice() {
+        val ids = setOf("main", "video")
+        val gate = AudioOutputGuard.gate(speaker, auto, request)
+        guard.observe(speaker, auto, emptySet(), setOf(2))
+        guard.start(gate, manual)
+        guard.toggleMute("main", false)
+        guard.volumeChanged("video", 90, 100, false)
+        video.open(videos.first(), videos)
+        video.cycleLoop()
+        video.cycleLoop()
+        repeat(2) {
+            assertNotNull(video.completed())
+            assertEquals(Change.NONE, guard.observe(speaker, auto, ids, setOf(2)))
+            val checked = guard.checkedForAdvance("main") + guard.checkedForAdvance("video")
+            assertEquals(ids, checked)
+            assertEquals(PlaybackGate.AllowedAutoMuted(emptySet()), guard.start(gate, manual, checked))
+            assertTrue(ids.none(guard::isAutoMuted))
+        }
+        guard.observe(speaker, auto, ids, setOf(3))
+        assertTrue(ids.all { guard.checkedForAdvance(it).isEmpty() })
+        assertEquals(PlaybackGate.AllowedAutoMuted(ids), guard.start(gate, manual))
+    }
+
+    @Test fun blockedTrackCanBeGuardedAgainAndPolicyChangesInvalidateOverrides() {
+        guard.observe(speaker, auto, emptySet())
+        val gate = AudioOutputGuard.gate(speaker, auto, request)
+        guard.start(gate, manual)
+        guard.forget("main")
+        assertEquals(PlaybackGate.AllowedAutoMuted(setOf("main")), guard.start(gate, manual))
+        guard.toggleMute("video", false)
+        assertEquals(Change.PAUSE, guard.observe(speaker, SpeakerGuardMode.HEADPHONES_ONLY, setOf("video")))
+        assertTrue(guard.checkedForAdvance("video").isEmpty())
+    }
+
+    @Test fun singleVideoNavigationNeverReloadsAndOnlyPreviousSeeks() {
+        video.open(videos.first(), videos.take(1))
+        video.setSpeed(1.25f)
+        var seeks = 0
+        video.setTemporarySpeed(2f)
+        assertNull(video.move(1) { seeks++ })
+        assertEquals(0, seeks)
+        assertEquals(1.25f, video.speed)
+        video.setTemporarySpeed(2f)
+        assertNull(video.move(-1) { seeks++ })
+        assertEquals(1, seeks)
+        assertEquals(1.25f, video.speed)
+        assertEquals(0, video.index)
+        video.cycleLoop()
+        video.cycleLoop()
+        assertEquals(videos.first(), video.completed())
+    }
+
+    @Test fun unappliedQuarterTurnSwapsPixelAdjustedDimensions() {
+        assertEquals(1920 to 1080, videoDimensions(1440, 1080, 4f / 3, 0))
+        assertEquals(1920 to 1080, videoDimensions(1920, 1080, 1f, 180))
+        for (angle in listOf(90, 270, -90)) {
+            assertEquals(1080 to 1920, videoDimensions(1440, 1080, 4f / 3, angle))
+        }
+    }
 
     @Test fun autoMuteAllowsAllTargetsButReportsOnlyNewGuardMutes() {
         for (route in listOf(speaker, OutputRoute.AMBIGUOUS_EXTERNAL)) {

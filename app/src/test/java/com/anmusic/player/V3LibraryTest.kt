@@ -1,5 +1,7 @@
 package com.anmusic.player
 
+import com.anmusic.player.audio.MixerMath
+import com.anmusic.player.audio.PlaybackGate
 import com.anmusic.player.data.AppPersistenceRepository
 import com.anmusic.player.data.AppPersistenceRepository.PersistedState
 import com.anmusic.player.data.LocalMediaScanner.ScanResult
@@ -11,6 +13,7 @@ import com.anmusic.player.data.restoreHidden
 import com.anmusic.player.data.visibleTo
 import com.anmusic.player.model.*
 import com.anmusic.player.viewmodel.AppUiState
+import com.anmusic.player.viewmodel.addOverlayBatch
 import com.anmusic.player.viewmodel.folderItems
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
@@ -118,7 +121,76 @@ class V3LibraryTest {
             sortMode = LibrarySortMode.MOST_PLAYED, mediaStats = mapOf("b" to MediaStat("b", playCount = 3)))
         val batch = ui.folderItems(listOf("Videos", "Music", "Music", "missing"))
         assertEquals(listOf(item("b"), item("a"), video), batch)
-        assertEquals(listOf(item("b"), item("a")), batch.filter { it.kind == MediaKind.AUDIO })
+        val added = mutableListOf<LocalMediaItem>()
+        MixerUiState().addOverlayBatch(batch, { added.add(it); PlaybackGate.Allowed }, {})
+        assertEquals(batch, added)
+        assertEquals(video, added.last())
+    }
+
+    @Test fun largeVideoFolderKeepsFullQueueButOnlyAllocatesRemainingOverlaySlots() {
+        val movies = List(500) { item("video$it", "Videos").copy(kind = MediaKind.VIDEO) }
+        val raw = scan(*movies.toTypedArray())
+        val queue = AppUiState(allMedia = movies, folders = raw.folders, folderMembers = raw.folderMembers)
+            .folderItems(listOf("Videos"))
+        assertEquals(movies, queue)
+        val primary = TrackState("primary", true, "main", item("main"))
+        val mixer = MixerUiState(primaryTrack = primary, videoTrack = VideoTrackState(media = movies.first()),
+            overlayTracks = List(6) { primary.copy(trackId = "o$it", isPrimary = false) })
+        val added = mutableListOf<LocalMediaItem>()
+        val gates = mutableListOf<PlaybackGate>()
+        val message = mixer.addOverlayBatch(queue, {
+            added.add(it)
+            PlaybackGate.AllowedAutoMuted(setOf(it.uri))
+        }, { gates.add(it) })
+        assertEquals(movies.take(2), added)
+        assertEquals(PlaybackGate.AllowedAutoMuted(setOf("video0", "video1")), gates.single())
+        assertTrue(message!!.contains("2 条") && message.contains("8 条") && message.contains("跳过"))
+        assertEquals(500, queue.size)
+    }
+
+    @Test fun overlayCapRejectsFullMixerAndStopsAtFirstCreationFailure() {
+        val items = List(30) { item("$it") }
+        assertEquals(8, MixerMath.remainingOverlaySlots(0))
+        assertEquals(0, MixerMath.remainingOverlaySlots(9))
+        val full = MixerUiState(overlayTracks = List(8) { TrackState("$it", false, "o", items[it]) })
+        val message = full.addOverlayBatch(items, { error("allocated player past cap") }, {})
+        assertTrue(message!!.contains("上限") && message.contains("8 条"))
+        var attempts = 0
+        val gates = mutableListOf<PlaybackGate>()
+        val partial = MixerUiState().addOverlayBatch(items, {
+            if (++attempts == 2) PlaybackGate.OverlayCreationFailed else PlaybackGate.Allowed
+        }, { gates.add(it) })
+        assertEquals(2, attempts)
+        assertEquals(PlaybackGate.OverlayCreationFailed, gates.single())
+        assertTrue(partial!!.contains("1 条"))
+    }
+
+    @Test fun blankHiddenIdsCannotMaskTheEntireLibrary() {
+        val empty = PersistedState()
+        val blank = mapOf("" to "blank", "  " to "spaces")
+        assertEquals(empty, empty.hideItems(blank, true).hideItems(blank, false))
+        val raw = scan(item("safe", "/Music"))
+        assertEquals(raw.allMedia, raw.visibleTo(PersistedState(hiddenFolderPaths = setOf(""))).allMedia)
+    }
+
+    @Test fun categorySeriesIgnoresVolumeAuthorityAndOpaqueDocumentId() {
+        val files = listOf(item("sd", "mediastore://CAFE-1234/Music"),
+            item("parent", "mediastore://ABCD-5678/RJ123/Part"),
+            item("saf", "content://ABC1234/tree/BJ5/document/doc1234").copy(folderName = "Books"),
+            item("readable", "content://host/document/doc1234").copy(folderName = "VJ42"))
+        val groups = MediaAutoClassifier.classify(files).filter { it.kind == AutoCategoryKind.AUTHOR_SERIES }
+        assertEquals(mapOf("Music" to listOf("sd"), "RJ 系列" to listOf("parent"), "Books" to listOf("saf"),
+            "VJ 系列" to listOf("readable")), groups.associate { it.title to it.mediaUris })
+    }
+
+    @Test fun onlyFolderDerivedAlbumYieldsToFileNameOrTitleSeries() {
+        val base = item("one", "Download").copy(album = " download ")
+        val tracks = listOf(base, base.copy(uri = "two", title = "BJ123"), base.copy(uri = "three", title = "VJ123",
+            album = "Real album"), base.copy(uri = "four", title = "RJ01", artist = "Artist"))
+        val groups = MediaAutoClassifier.classify(tracks, mapOf("one" to "[RJ123456] 章节1.mp3"))
+            .filter { it.kind == AutoCategoryKind.AUTHOR_SERIES }
+        assertEquals(mapOf("RJ 系列" to listOf("one"), "BJ 系列" to listOf("two"),
+            "Real album" to listOf("three"), "Artist" to listOf("four")), groups.associate { it.title to it.mediaUris })
     }
 
     @Test fun durationUsesInclusiveMiddleBoundsAndExcludesVideos() {

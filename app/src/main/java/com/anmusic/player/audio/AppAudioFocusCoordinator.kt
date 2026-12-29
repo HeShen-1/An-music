@@ -1,9 +1,6 @@
 package com.anmusic.player.audio
 
-import android.content.BroadcastReceiver
 import android.content.Context
-import android.content.Intent
-import android.content.IntentFilter
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
@@ -11,8 +8,7 @@ import android.os.Build
 import com.anmusic.player.model.ExternalAudioFocusPolicy
 
 /**
- * Single App-level Audio Focus, Becoming-Noisy (headset/Bluetooth disconnect),
- * and phone-call mode coordinator.
+ * Single app-level audio focus and phone-call mode coordinator.
  *
  * Internal ExoPlayer instances disable per-player audio focus so they NEVER pause each other.
  */
@@ -32,7 +28,6 @@ class AppAudioFocusCoordinator(
     private var focusBlocked = false
     private var callActive = false
     private var generation = 0
-    private var noisyRegistered = false
     private var modeListenerRegistered = false
 
     private fun focusChanged(change: Int) {
@@ -71,15 +66,6 @@ class AppAudioFocusCoordinator(
         else if (!focusBlocked) onResumeFromTransientInterruption()
     }
 
-    private val becomingNoisyReceiver = object : BroadcastReceiver() {
-        override fun onReceive(ctx: Context?, intent: Intent?) {
-            if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY) {
-                abandonFocus()
-                onPauseAllForInterruption(false)
-            }
-        }
-    }
-
     private val modeChangedListener: Any? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
         AudioManager.OnModeChangedListener { mode -> checkCallMode(mode) }
     } else {
@@ -87,16 +73,6 @@ class AppAudioFocusCoordinator(
     }
 
     fun startMonitoring() {
-        if (!noisyRegistered) {
-            val filter = IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                context.registerReceiver(becomingNoisyReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
-            } else {
-                @Suppress("DEPRECATION")
-                context.registerReceiver(becomingNoisyReceiver, filter)
-            }
-            noisyRegistered = true
-        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !modeListenerRegistered && modeChangedListener != null) {
             audioManager.addOnModeChangedListener(
                 context.mainExecutor,
@@ -148,10 +124,6 @@ class AppAudioFocusCoordinator(
 
     fun release() {
         abandonFocus()
-        if (noisyRegistered) {
-            runCatching { context.unregisterReceiver(becomingNoisyReceiver) }
-            noisyRegistered = false
-        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && modeListenerRegistered && modeChangedListener != null) {
             runCatching {
                 audioManager.removeOnModeChangedListener(

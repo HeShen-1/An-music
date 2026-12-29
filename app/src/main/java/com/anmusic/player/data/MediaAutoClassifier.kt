@@ -37,16 +37,29 @@ object MediaAutoClassifier {
         }
     }
 
+    private fun seriesName(text: String): String? {
+        val match = series.find(text) ?: return null
+        return (match.groupValues[1] + match.groupValues[2]).uppercase() + " 系列"
+    }
+
     private fun authorOrSeries(item: LocalMediaItem, fileName: String?): String? {
-        for (tag in listOf(item.artist, item.album)) {
-            val name = tag.trim()
-            if (name.isNotEmpty() && !name.equals("<unknown>", ignoreCase = true)) return name
+        fun tag(value: String) = value.trim().takeIf { it.isNotEmpty() && !it.equals("<unknown>", ignoreCase = true) }
+        tag(item.artist)?.let { return it }
+        val folder = item.folderName.trim()
+        val album = tag(item.album)
+        if (album != null && !album.equals(folder, ignoreCase = true)) return album
+
+        // MediaStore may synthesize an album from the folder name when the file lacks a tag.
+        fileName?.let(::seriesName)?.let { return it }
+        seriesName(item.title)?.let { return it }
+        if (album != null) return album
+        val path = when {
+            item.folderPath.startsWith("content://") -> ""
+            item.folderPath.startsWith("mediastore://") ->
+                item.folderPath.removePrefix("mediastore://").substringAfter('/', "")
+            else -> item.folderPath
         }
-        for (text in listOfNotNull(fileName, item.title, item.folderName, item.folderPath)) {
-            val match = series.find(text) ?: continue
-            return (match.groupValues[1] + match.groupValues[2]).uppercase() + " 系列"
-        }
-        return item.folderName.trim().ifBlank { item.folderPath.trimEnd('/').substringAfterLast('/') }
-            .takeIf { it.isNotBlank() }
+        return seriesName(folder) ?: seriesName(path)
+            ?: folder.ifBlank { path.trimEnd('/').substringAfterLast('/') }.takeIf { it.isNotBlank() }
     }
 }

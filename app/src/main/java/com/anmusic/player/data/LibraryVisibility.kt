@@ -6,7 +6,8 @@ import com.anmusic.player.model.HiddenItemEntry
 
 internal fun PersistedState.hideItems(names: Map<String, String>, folders: Boolean): PersistedState {
     val entries = if (folders) names else names.mapKeys { canonicalUri(it.key) }
-    val added = entries - if (folders) hiddenFolderPaths else hiddenMediaUris
+    val existing = if (folders) hiddenFolderPaths else hiddenMediaUris
+    val added = entries.filterKeys { it.isNotBlank() && it !in existing }
     return copy(
         hiddenFolderPaths = if (folders) hiddenFolderPaths + added.keys else hiddenFolderPaths,
         hiddenMediaUris = if (folders) hiddenMediaUris else hiddenMediaUris + added.keys,
@@ -40,7 +41,7 @@ internal fun ScanResult.visibleTo(state: PersistedState): ScanResult {
         val value = if (path.startsWith("content://")) path.replace("%2F", "/", ignoreCase = true) else path
         return value.trimEnd('/')
     }
-    val hidden = state.hiddenFolderPaths.mapTo(hashSetOf(), ::normalized)
+    val hidden = state.hiddenFolderPaths.filter { it.isNotBlank() }.mapTo(hashSetOf(), ::normalized)
     fun hiddenPath(path: String): Boolean {
         if (hidden.isEmpty()) return false
         var current = path

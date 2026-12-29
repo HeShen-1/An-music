@@ -100,6 +100,8 @@ fun PlaybackGate.failureMessage(): String? = when (this) {
     PlaybackGate.BlockedHeadphonesOnly -> "仅耳机模式已开启，请连接有线耳机或蓝牙耳机"
     PlaybackGate.ForegroundUnavailable -> "无法启动后台播放服务，请返回应用后重试"
     PlaybackGate.FocusDenied -> "系统未授予音频焦点，请稍后重试"
+    PlaybackGate.OverlayLimitReached -> "混音台已达上限（最多 ${MixerMath.MAX_OVERLAY_TRACKS} 条叠音），请先移除部分音轨"
+    PlaybackGate.OverlayCreationFailed -> "无法创建音轨，请先移除部分音轨或稍后重试"
     else -> null
 }
 
@@ -182,6 +184,34 @@ internal fun libraryPlaybackOf(mixer: MixerUiState): LibraryPlayback {
         activeTrackCount = mixer.activeTrackCount,
         audioTrackCount = audio.size
     )
+}
+
+internal fun MixerUiState.addOverlayBatch(
+    items: List<LocalMediaItem>,
+    add: (LocalMediaItem) -> PlaybackGate,
+    present: (PlaybackGate) -> Unit
+): String? {
+    if (items.isEmpty()) return null
+    val slots = MixerMath.remainingOverlaySlots(overlayTracks.size)
+    if (slots == 0) return PlaybackGate.OverlayLimitReached.failureMessage()
+    var added = 0
+    val muted = mutableSetOf<String>()
+    for (item in items.take(slots)) {
+        val gate = add(item)
+        if (!gate.isAllowed) {
+            present(gate)
+            break
+        }
+        if (gate is PlaybackGate.AllowedAutoMuted) muted.addAll(gate.trackIds)
+        added++
+    }
+    if (muted.isNotEmpty()) present(PlaybackGate.AllowedAutoMuted(muted))
+    return when {
+        added == slots && items.size > slots ->
+            "已加入 $added 条叠音（最多同时支持 ${MixerMath.MAX_OVERLAY_TRACKS} 条叠音，其余已跳过）"
+        added > 0 -> "已叠加 $added 条音轨"
+        else -> null
+    }
 }
 
 internal fun AppUiState.folderItems(paths: List<String>): List<LocalMediaItem> {
@@ -652,6 +682,7 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
             if (previousError == null) return playbackGate.value
         }
         val overlayStart = if (overlay) engine.addOverlayTrack(item, queue, queue.indexOf(item)) else null
+        if (overlayStart != null && overlayStart.trackId == null) return presentPlayback(overlayStart.gate)
         val gate = overlayStart?.gate ?: if (video) engine.openVideo(item, queue)
             else playPrimary(item, queue.filter { it.kind == MediaKind.AUDIO })
         val trackId = overlayStart?.trackId ?: if (video) null else mixerState.value.primaryTrack?.trackId
@@ -1024,20 +1055,10 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun addMultipleOverlayTracks(items: List<LocalMediaItem>) {
-        if (items.isEmpty()) return
-        var added = 0
-        val muted = mutableSetOf<String>()
-        for (item in items) {
-            val gate = engine.addOverlayTrack(item, listOf(item), 0).gate
-            if (!gate.isAllowed) {
-                presentPlayback(gate)
-                break
-            }
-            if (gate is PlaybackGate.AllowedAutoMuted) muted.addAll(gate.trackIds)
-            added++
-        }
-        if (muted.isNotEmpty()) presentPlayback(PlaybackGate.AllowedAutoMuted(muted))
-        if (added > 0) emitFeedback("已叠加 $added 条音轨")
+        mixerState.value.addOverlayBatch(items,
+            add = { engine.addOverlayTrack(it).gate },
+            present = { presentPlayback(it) }
+        )?.let(::emitFeedback)
     }
 
     fun toggleGlobalPauseResume() {
@@ -1150,19 +1171,19 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
 
     fun restoreAllHidden() { restore(all = true) }
 
-    private fun folderAudio(paths: List<String>): List<LocalMediaItem> {
-        val audio = _uiState.value.folderItems(paths).filter { it.kind == MediaKind.AUDIO }
-        if (audio.isEmpty()) emitFeedback("所选文件夹中没有可播放的音频")
-        return audio
+    private fun folderMedia(paths: List<String>): List<LocalMediaItem> {
+        val media = _uiState.value.folderItems(paths)
+        if (media.isEmpty()) emitFeedback("所选文件夹中没有可播放的媒体")
+        return media
     }
 
     fun playFoldersAsQueue(folderPaths: List<String>) {
-        val queue = folderAudio(folderPaths)
+        val queue = folderMedia(folderPaths)
         queue.firstOrNull()?.let { presentPlayback(playPrimary(it, queue)) }
     }
 
     fun addFoldersAsOverlayTracks(folderPaths: List<String>) {
-        addMultipleOverlayTracks(folderAudio(folderPaths))
+        addMultipleOverlayTracks(folderMedia(folderPaths))
     }
 
     fun addFoldersToPlaylist(playlistId: String, folderPaths: List<String>) {
@@ -1333,12 +1354,15 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
         val state = persistence.load()
         val result = engine.restoreMixPreset(preset, state.mediaLookup(_uiState.value.allMedia))
         presentPlayback(result.gate)
+        if (result.gate == PlaybackGate.OverlayCreationFailed) return
         val message = when {
             result.restoredCount == 0 -> "预设中的文件均已失效、未扫描到或对应服务器不可用"
             result.missingCount > 0 -> "已恢复 ${result.restoredCount} 轨，${result.missingCount} 个文件不可用"
             else -> "已恢复混音预设：${preset.name}（${result.restoredCount} 轨）"
         }
-        emitFeedback(message)
+        emitFeedback(if (result.skippedOverlays > 0) {
+            "$message，最多支持 ${MixerMath.MAX_OVERLAY_TRACKS} 条叠音，已跳过 ${result.skippedOverlays} 条"
+        } else message)
     }
 
     fun deleteMixPreset(presetId: String) = persist {

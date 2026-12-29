@@ -1,7 +1,11 @@
 package com.anmusic.player.audio
 
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
+import android.media.AudioManager
+import android.os.Build
 import android.os.SystemClock
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
@@ -62,10 +66,11 @@ class MultiTrackPlaybackEngine(
     data class PresetRestoreResult(
         val restoredCount: Int,
         val missingCount: Int,
-        val gate: PlaybackGate = PlaybackGate.Allowed
+        val gate: PlaybackGate = PlaybackGate.Allowed,
+        val skippedOverlays: Int = 0
     )
 
-    data class OverlayStart(val trackId: String, val gate: PlaybackGate)
+    data class OverlayStart(val trackId: String?, val gate: PlaybackGate)
 
     private val ledger = ListeningLedger()
     private var videoForegroundOrPipEligible = true
@@ -82,7 +87,16 @@ class MultiTrackPlaybackEngine(
     private var video = VideoPlayback()
     private val awaitingService = mutableMapOf<String, Target>()
     private var serviceRequested = false
-    private val routeManager = context.getSystemService(android.media.AudioManager::class.java)
+    private val routeManager = context.getSystemService(AudioManager::class.java)
+    private val becomingNoisyReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (released || intent.action != AudioManager.ACTION_AUDIO_BECOMING_NOISY) return
+            val mode = persistence.load().settings.speakerGuardMode
+            val unmuted = allChannels().filter { !it.isMuted && (it.wantsPlayback() || it.trackId in waiting) }
+                .mapTo(hashSetOf()) { it.trackId }
+            if (guard.shouldPauseOnNoisy(mode, unmuted)) pauseAll()
+        }
+    }
     private val routeCallback = object : android.media.AudioDeviceCallback() {
         override fun onAudioDevicesAdded(addedDevices: Array<out android.media.AudioDeviceInfo>) = checkActiveRoute()
         override fun onAudioDevicesRemoved(removedDevices: Array<out android.media.AudioDeviceInfo>) = checkActiveRoute()
@@ -154,6 +168,13 @@ class MultiTrackPlaybackEngine(
     private fun startMonitoring() {
         audioFocusCoordinator.updatePolicy(persistence.load().settings.audioFocusPolicy)
         audioFocusCoordinator.startMonitoring()
+        val filter = IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            context.registerReceiver(becomingNoisyReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            @Suppress("DEPRECATION")
+            context.registerReceiver(becomingNoisyReceiver, filter)
+        }
         routeManager.registerAudioDeviceCallback(routeCallback, android.os.Handler(android.os.Looper.getMainLooper()))
 
         scope.launch {
@@ -327,37 +348,48 @@ class MultiTrackPlaybackEngine(
         explicitStartPositionMs: Long? = null,
         autoPlay: Boolean = true
     ): OverlayStart {
-        overlayCounter++
+        if (MixerMath.remainingOverlaySlots(overlayChannels.size) == 0) {
+            gateState.value = PlaybackGate.OverlayLimitReached
+            return OverlayStart(null, PlaybackGate.OverlayLimitReached)
+        }
         val id = "overlay_${UUID.randomUUID()}"
         ensureEngineActive()
         val resumePos = explicitStartPositionMs ?: persistence.playbackBookmark(media.uri)
         val normalizedQueue = queue.ifEmpty { listOf(media) }
         val safeIndex = startIndex.coerceIn(0, normalizedQueue.lastIndex)
 
-        val channel = TrackChannel(
-            context = context,
-            dataSourceFactory = dataSourceFactory,
-            trackId = id,
-            isPrimary = false,
-            label = "叠加音轨 $overlayCounter",
-            audioOnly = true,
-            initialMedia = normalizedQueue[safeIndex],
-            initialQueue = normalizedQueue,
-            initialQueueIndex = safeIndex,
-            onRouteChanged = ::checkActiveRoute,
-            onStateChanged = ::publishState,
-            initialPositionMs = resumePos,
-            onCompleted = ::clearResumePosition,
-            resumePosition = persistence::playbackBookmark,
-            onAutoAdvance = ::guardAutoAdvance
-        )
-        channel.setVolumePercent(volumePercent)
-        channel.setSpeed(speed)
-        channel.setLoopMode(loopMode)
-        channel.setMuted(muted)
-        channel.setSolo(solo)
-        channel.applyStereoConfig(globalMonoDownmix, globalStereoBalance)
+        var channel: TrackChannel? = null
+        try {
+            channel = TrackChannel(
+                context = context,
+                dataSourceFactory = dataSourceFactory,
+                trackId = id,
+                isPrimary = false,
+                label = "叠加音轨 ${overlayCounter + 1}",
+                audioOnly = true,
+                initialMedia = normalizedQueue[safeIndex],
+                initialQueue = normalizedQueue,
+                initialQueueIndex = safeIndex,
+                onRouteChanged = ::checkActiveRoute,
+                onStateChanged = ::publishState,
+                initialPositionMs = resumePos,
+                onCompleted = ::clearResumePosition,
+                resumePosition = persistence::playbackBookmark,
+                onAutoAdvance = ::guardAutoAdvance
+            )
+            channel.setVolumePercent(volumePercent)
+            channel.setSpeed(speed)
+            channel.setLoopMode(loopMode)
+            channel.setMuted(muted)
+            channel.setSolo(solo)
+            channel.applyStereoConfig(globalMonoDownmix, globalStereoBalance)
+        } catch (_: Exception) {
+            channel?.release()
+            gateState.value = PlaybackGate.OverlayCreationFailed
+            return OverlayStart(null, PlaybackGate.OverlayCreationFailed)
+        }
 
+        overlayCounter++
         overlayChannels.add(channel)
         val outcome = if (autoPlay) {
             if (!solo) clearSoloIfNonSoloStarted(setOf(id))
@@ -416,7 +448,7 @@ class MultiTrackPlaybackEngine(
     }
 
     fun restoreOverlayTrack(memento: RemovedOverlayMemento): PlaybackGate {
-        val id = addOverlayTrack(
+        val result = addOverlayTrack(
             media = memento.media,
             queue = memento.queue,
             startIndex = memento.queueIndex,
@@ -427,7 +459,8 @@ class MultiTrackPlaybackEngine(
             solo = memento.isSolo,
             explicitStartPositionMs = memento.positionMs,
             autoPlay = false
-        ).trackId
+        )
+        val id = result.trackId ?: return result.gate
         findAudioChannel(id)?.setAbLoop(memento.abLoop)
         if (memento.inPauseSnapshot) globalPauseSnapshot = globalPauseSnapshot.orEmpty() + id
         publishState()
@@ -597,9 +630,18 @@ class MultiTrackPlaybackEngine(
         return playVideoItem(media, reload = videoChannel?.currentMedia?.uri != media.uri)
     }
 
-    fun videoNext(): PlaybackGate = video.move(1)?.let { playVideoItem(it) } ?: PlaybackGate.Allowed
+    fun videoNext(): PlaybackGate = navigateVideo(1)
 
-    fun videoPrevious(): PlaybackGate = video.move(-1)?.let { playVideoItem(it) } ?: PlaybackGate.Allowed
+    fun videoPrevious(): PlaybackGate = navigateVideo(-1)
+
+    private fun navigateVideo(delta: Int): PlaybackGate {
+        val item = video.move(delta) { videoChannel?.seekTo(0L) }
+        if (item != null) return playVideoItem(item)
+        videoChannel?.let { channel ->
+            if (channel.speed != video.speed) channel.setSpeed(video.speed)
+        }
+        return PlaybackGate.Allowed
+    }
 
     fun cycleVideoLoopMode() {
         video.cycleLoop()
@@ -610,6 +652,10 @@ class MultiTrackPlaybackEngine(
         clearResumePosition(uri)
         val channel = videoChannel ?: return
         if (!channel.player.playWhenReady || channel.currentMedia.uri != uri) return
+        // STATE_ENDED no longer counts as wantsPlayback, but a loop still intends to play.
+        if (video.loopMode != LoopMode.NONE &&
+            !syncRoute(selectedRoute(), persistence.load().settings.speakerGuardMode, channel)
+        ) return channel.pause()
         val next = video.completed() ?: return channel.pause()
         if (video.loopMode == LoopMode.ONE) channel.seekTo(0L)
         else playVideoItem(next, completed = true)
@@ -644,7 +690,7 @@ class MultiTrackPlaybackEngine(
             existing.setSpeed(video.speed)
         }
         globalPauseSnapshot = null
-        val outcome = requestPlayback(setOf(VIDEO_TRACK_ID))
+        val outcome = requestPlayback(setOf(VIDEO_TRACK_ID), autoAdvance = completed)
         reapplyAllEffectiveGains()
         publishState()
         return outcome
@@ -820,13 +866,19 @@ class MultiTrackPlaybackEngine(
     ): PresetRestoreResult {
         val available = persistence.load().mediaLookup(mediaByUri.values.toList()) + mediaByUri
         var hasPrimary = false
+        var overlays = 0
+        var skippedOverlays = 0
         val resolved = preset.tracks.mapNotNull { snap ->
             val item = available[snap.mediaUri] ?: return@mapNotNull null
             if (snap.isPrimary && hasPrimary) return@mapNotNull null
             if (snap.isPrimary) hasPrimary = true
+            else if (MixerMath.remainingOverlaySlots(overlays) == 0) {
+                skippedOverlays++
+                return@mapNotNull null
+            } else overlays++
             snap to item
         }
-        val missing = preset.tracks.size - resolved.size
+        val missing = preset.tracks.size - resolved.size - skippedOverlays
         if (resolved.isEmpty()) return PresetRestoreResult(0, missing)
         ensureEngineActive()
         val staged = mutableListOf<Pair<TrackChannel, Boolean>>()
@@ -853,8 +905,8 @@ class MultiTrackPlaybackEngine(
                     resumePosition = persistence::playbackBookmark,
                     onAutoAdvance = ::guardAutoAdvance
                 )
-                channel.setAbLoop(snap.abLoop)
                 staged.add(channel to snap.wasPlaying)
+                channel.setAbLoop(snap.abLoop)
                 channel.setVolumePercent(snap.volumePercent)
                 channel.setSpeed(snap.speed)
                 channel.setLoopMode(snap.loopMode)
@@ -862,9 +914,10 @@ class MultiTrackPlaybackEngine(
                 channel.setSolo(snap.solo)
                 channel.applyStereoConfig(globalMonoDownmix, globalStereoBalance)
             }
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             staged.forEach { it.first.release() }
-            throw e
+            gateState.value = PlaybackGate.OverlayCreationFailed
+            return PresetRestoreResult(0, missing, PlaybackGate.OverlayCreationFailed)
         } finally {
             replacingScene = false
         }
@@ -895,7 +948,7 @@ class MultiTrackPlaybackEngine(
         val outcome = requestPlayback(startIds)
         abandonIfIdle()
         publishState()
-        return PresetRestoreResult(staged.size, missing, outcome)
+        return PresetRestoreResult(staged.size, missing, outcome, skippedOverlays)
     }
 
     // ==================== EFFECTIVE LISTENING STATS ====================
@@ -1008,28 +1061,28 @@ class MultiTrackPlaybackEngine(
         allChannels().filter { it.player.isPlaying }.map { it.routedType ?: android.media.AudioDeviceInfo.TYPE_UNKNOWN })
 
     internal fun checkActiveRoute() {
-        if (!released) syncRoute(selectedRoute().route, persistence.load().settings.speakerGuardMode)
+        if (!released) syncRoute(selectedRoute(), persistence.load().settings.speakerGuardMode)
     }
 
-    private fun syncRoute(route: OutputRoute, mode: SpeakerGuardMode) {
-        val active = allChannels().filter { it.wantsPlayback() || it.trackId in waiting }
+    private fun syncRoute(selection: RouteSelection, mode: SpeakerGuardMode, continuing: TrackChannel? = null): Boolean {
+        val route = selection.route
+        val active = allChannels().filter { it == continuing || it.wantsPlayback() || it.trackId in waiting }
         val unmuted = active.filterNot { it.isMuted }.mapTo(hashSetOf()) { it.trackId }
-        val change = guard.observe(route, mode, unmuted)
+        val change = guard.observe(route, mode, unmuted, selection.deviceIds)
         if (route == OutputRoute.PRIVATE_HEADSET && gateState.value == PlaybackGate.BlockedHeadphonesOnly) {
             dismissSpeakerRequest()
         }
-        if (mode == SpeakerGuardMode.HEADPHONES_ONLY && route != OutputRoute.PRIVATE_HEADSET && active.isNotEmpty()) {
+        if (change == PlaybackGuardState.Change.PAUSE ||
+            (mode == SpeakerGuardMode.HEADPHONES_ONLY && route != OutputRoute.PRIVATE_HEADSET && active.isNotEmpty())
+        ) {
             pauseAll()
-            return
+            return false
         }
-        when (change) {
-            PlaybackGuardState.Change.PAUSE -> pauseAll()
-            PlaybackGuardState.Change.REFRESH_GAIN -> {
-                reapplyAllEffectiveGains()
-                publishState()
-            }
-            PlaybackGuardState.Change.NONE -> Unit
+        if (change == PlaybackGuardState.Change.REFRESH_GAIN) {
+            reapplyAllEffectiveGains()
+            publishState()
         }
+        return true
     }
 
     private fun block(outcome: PlaybackGate, channels: List<TrackChannel>): PlaybackGate {
@@ -1037,6 +1090,7 @@ class MultiTrackPlaybackEngine(
         waiting.removeAll(ids)
         awaitingService.keys.removeAll(ids)
         pauseSpecificChannels(ids)
+        ids.forEach(guard::forget)
         gateState.value = outcome
         publishState()
         return outcome
@@ -1050,7 +1104,6 @@ class MultiTrackPlaybackEngine(
     ): PlaybackGate {
         val targets = channels.mapTo(hashSetOf()) { it.trackId }
         val gate = AudioOutputGuard.gate(route, mode, SpeakerRequest(++nextRequestId, targets))
-        if (mode == SpeakerGuardMode.OFF) targets.forEach(guard::forget)
         val manual = channels.filter { it.isMuted }.mapTo(hashSetOf()) { it.trackId }
         val outcome = guard.start(gate, manual, alreadyChecked)
         // Apply both layers before a renderer can start.
@@ -1061,22 +1114,24 @@ class MultiTrackPlaybackEngine(
     // Media3 advances audio playlists within the existing service and focus session.
     private fun guardAutoAdvance(channel: TrackChannel) {
         if (released || channel !in audioChannels()) return
-        val route = selectedRoute().route
+        val route = selectedRoute()
         val mode = persistence.load().settings.speakerGuardMode
-        syncRoute(route, mode)
-        if (!channel.wantsPlayback()) return
-        val outcome = applyGuard(listOf(channel), route, mode)
+        if (!syncRoute(route, mode) || !channel.wantsPlayback()) return
+        val outcome = applyGuard(listOf(channel), route.route, mode, guard.checkedForAdvance(channel.trackId))
         if (!outcome.isAllowed) block(outcome, listOf(channel))
     }
 
-    private fun requestPlayback(ids: Set<String>): PlaybackGate {
+    private fun requestPlayback(ids: Set<String>, autoAdvance: Boolean = false): PlaybackGate {
         val channels = validTargets(ids)
         if (channels.isEmpty()) return PlaybackGate.Allowed
         val targets = channels.map { it.trackId }.toSet()
         val route = selectedRoute()
         val mode = persistence.load().settings.speakerGuardMode
-        syncRoute(route.route, mode)
-        val outcome = applyGuard(channels, route.route, mode)
+        val continuing = if (autoAdvance) channels.single() else null
+        val safe = syncRoute(route, mode, continuing)
+        if (continuing != null && !safe) return PlaybackGate.Allowed
+        val checked = continuing?.let { guard.checkedForAdvance(it.trackId) }.orEmpty()
+        val outcome = applyGuard(channels, route.route, mode, checked)
         if (!outcome.isAllowed) return block(outcome, channels)
         dismissSpeakerRequest()
         for (ch in channels) awaitingService[ch.trackId] = Target(ch, ch.occurrence, route, mode)
@@ -1105,7 +1160,7 @@ class MultiTrackPlaybackEngine(
         val route = selectedRoute()
         val mode = persistence.load().settings.speakerGuardMode
         // A disconnect while the service was starting must cancel the batch before it is copied.
-        syncRoute(route.route, mode)
+        syncRoute(route, mode)
         val batch = awaitingService.toMap()
         awaitingService.clear()
         val channels = validTargets(batch.keys.intersect(waiting)).filter { ch ->
@@ -1221,6 +1276,7 @@ class MultiTrackPlaybackEngine(
         if (released) return
         flushListeningStats()
         released = true
+        context.unregisterReceiver(becomingNoisyReceiver)
         routeManager.unregisterAudioDeviceCallback(routeCallback)
         awaitingService.clear()
         serviceRequested = false

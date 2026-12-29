@@ -14,6 +14,10 @@ object MixerMath {
     const val MAX_SPEED = 3.0f
     const val SEEK_DELTA_MS = 15_000L
     const val HIGH_TRACK_WARNING_THRESHOLD = 6
+    const val MAX_OVERLAY_TRACKS = 8
+
+    fun remainingOverlaySlots(overlayCount: Int): Int =
+        (MAX_OVERLAY_TRACKS - overlayCount).coerceIn(0, MAX_OVERLAY_TRACKS)
     const val SLEEP_FADE_DURATION_MS = 15_000L
 
     /**

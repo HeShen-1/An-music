@@ -26,6 +26,11 @@ import com.anmusic.player.model.LocalMediaItem
 import com.anmusic.player.model.LoopMode
 import com.anmusic.player.model.TrackState
 
+internal fun videoDimensions(width: Int, height: Int, pixelRatio: Float, rotation: Int): Pair<Int, Int> {
+    val displayWidth = (width * pixelRatio).roundToInt()
+    return if (rotation % 180 != 0) height to displayWidth else displayWidth to height
+}
+
 /**
  * Encapsulates a single independent Media3 ExoPlayer channel.
  * - handleAudioFocus = false (internal channels NEVER interrupt each other)
@@ -137,6 +142,15 @@ class TrackChannel(
             .setHandleAudioBecomingNoisy(false)
             .build()
 
+        try {
+            initializePlayer(initialPositionMs)
+        } catch (failure: Exception) {
+            release()
+            throw failure
+        }
+    }
+
+    private fun initializePlayer(initialPositionMs: Long) {
         if (audioOnly) {
             player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
                 .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, true)
@@ -145,8 +159,11 @@ class TrackChannel(
 
         player.addListener(object : Player.Listener {
             override fun onVideoSizeChanged(videoSize: VideoSize) {
-                videoWidth = (videoSize.width * videoSize.pixelWidthHeightRatio).roundToInt()
-                videoHeight = videoSize.height
+                @Suppress("DEPRECATION")
+                val (width, height) = videoDimensions(videoSize.width, videoSize.height,
+                    videoSize.pixelWidthHeightRatio, videoSize.unappliedRotationDegrees)
+                videoWidth = width
+                videoHeight = height
                 onStateChanged()
             }
 
@@ -389,9 +406,12 @@ class TrackChannel(
     }
 
     fun release() {
-        clearLoop()
-        outputTrack?.removeOnRoutingChangedListener(routeListener)
-        player.release()
-        outputTrack = null
+        try {
+            clearLoop()
+            outputTrack?.removeOnRoutingChangedListener(routeListener)
+        } finally {
+            outputTrack = null
+            player.release()
+        }
     }
 }

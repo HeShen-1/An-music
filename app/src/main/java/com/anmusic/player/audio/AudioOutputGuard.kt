@@ -19,39 +19,50 @@ sealed interface PlaybackGate {
     data class RequiresSpeakerConfirmation(val request: SpeakerRequest) : PlaybackGate
     data object ForegroundUnavailable : PlaybackGate
     data object FocusDenied : PlaybackGate
+    data object OverlayLimitReached : PlaybackGate
+    data object OverlayCreationFailed : PlaybackGate
 }
 
 object AudioOutputGuard {
-    fun classify(types: List<Int>): OutputRoute {
+    fun classify(types: List<Int>, allOutputTypes: List<Int> = emptyList()): OutputRoute {
         if (types.any { it == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER || it == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER_SAFE ||
                 it == AudioDeviceInfo.TYPE_BLE_SPEAKER }) return OutputRoute.SPEAKER
-        if (types.isNotEmpty() && types.all { it in privateTypes }) return OutputRoute.PRIVATE_HEADSET
+        val scoAvailable = AudioDeviceInfo.TYPE_BLUETOOTH_SCO in allOutputTypes
+        val privateOnly = types.all {
+            it in privateTypes || (it == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP && scoAvailable)
+        }
+        if (types.isNotEmpty() && privateOnly) return OutputRoute.PRIVATE_HEADSET
         return OutputRoute.AMBIGUOUS_EXTERNAL
     }
     private val privateTypes = setOf(AudioDeviceInfo.TYPE_WIRED_HEADSET, AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
         AudioDeviceInfo.TYPE_USB_HEADSET, AudioDeviceInfo.TYPE_BLE_HEADSET, AudioDeviceInfo.TYPE_HEARING_AID,
         AudioDeviceInfo.TYPE_BUILTIN_EARPIECE)
 
+    // API 26–32 before rendering: built-in outputs are always enumerated, even with a headset.
+    internal fun classifyIdleOutputs(types: List<Int>, remote: Boolean): OutputRoute {
+        if (remote) return OutputRoute.AMBIGUOUS_EXTERNAL
+        val external = types.filterNot {
+            it == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER || it == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER_SAFE ||
+                it == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE || it == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+        }
+        return if (external.isEmpty()) classify(types) else classify(external, types)
+    }
+
     internal fun selection(context: Context, renderingTypes: List<Int> = emptyList()): RouteSelection {
         val am = context.getSystemService(AudioManager::class.java)
         return try {
+            val outputs = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+            val types = outputs.map { it.type }
             if (Build.VERSION.SDK_INT >= 33) {
                 val devices = am.getAudioDevicesForAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
                     .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
-                RouteSelection(classify(devices.map { it.type }), devices.map { it.id }.toSet())
-            } else if (renderingTypes.isNotEmpty()) {
-                RouteSelection(classify(renderingTypes), am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).map { it.id }.toSet())
+                RouteSelection(classify(devices.map { it.type }, types), devices.map { it.id }.toSet())
             } else {
-                val route = context.getSystemService(MediaRouter::class.java).getSelectedRoute(MediaRouter.ROUTE_TYPE_LIVE_AUDIO)
-                val devices = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
-                val types = devices.map { it.type }
-                val selected = when {
-                    route.playbackType == MediaRouter.RouteInfo.PLAYBACK_TYPE_REMOTE -> OutputRoute.AMBIGUOUS_EXTERNAL
-                    types.all { it in privateTypes } -> classify(types)
-                    types.all { it == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER || it == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE } -> OutputRoute.SPEAKER
-                    else -> OutputRoute.AMBIGUOUS_EXTERNAL
+                val selected = if (renderingTypes.isNotEmpty()) classify(renderingTypes, types) else {
+                    val route = context.getSystemService(MediaRouter::class.java).getSelectedRoute(MediaRouter.ROUTE_TYPE_LIVE_AUDIO)
+                    classifyIdleOutputs(types, route.playbackType == MediaRouter.RouteInfo.PLAYBACK_TYPE_REMOTE)
                 }
-                RouteSelection(selected, devices.map { it.id }.toSet())
+                RouteSelection(selected, outputs.map { it.id }.toSet())
             }
         } catch (_: RuntimeException) { RouteSelection(OutputRoute.AMBIGUOUS_EXTERNAL, emptySet()) }
     }
@@ -70,43 +81,61 @@ internal val PlaybackGate.isAllowed: Boolean
 /** Guard mute is a layer over user mute. Only the latter belongs in presets and undo snapshots. */
 internal class PlaybackGuardState {
     private val autoMutedByGuardIds = mutableSetOf<String>()
+    private val manualOverrides = mutableSetOf<String>()
     private var previousRoute: OutputRoute? = null
+    private var previousDevices: Set<Int> = emptySet()
     private var previousMode: SpeakerGuardMode? = null
 
     enum class Change { NONE, REFRESH_GAIN, PAUSE }
 
-    fun observe(route: OutputRoute, mode: SpeakerGuardMode, unmutedPlaying: Set<String>): Change {
-        val unplugged = previousRoute == OutputRoute.PRIVATE_HEADSET && route != OutputRoute.PRIVATE_HEADSET
+    fun shouldPauseOnNoisy(mode: SpeakerGuardMode, unmutedPlaying: Set<String>): Boolean =
+        mode != SpeakerGuardMode.OFF && unmutedPlaying.any { it !in autoMutedByGuardIds }
+
+    fun observe(
+        route: OutputRoute,
+        mode: SpeakerGuardMode,
+        unmutedPlaying: Set<String>,
+        deviceIds: Set<Int> = emptySet()
+    ): Change {
+        val unplugged = (previousRoute == OutputRoute.PRIVATE_HEADSET && route != OutputRoute.PRIVATE_HEADSET) ||
+            (previousRoute == OutputRoute.AMBIGUOUS_EXTERNAL && route == OutputRoute.SPEAKER)
+        if (previousRoute != route || previousMode != mode || previousDevices != deviceIds) manualOverrides.clear()
+        previousDevices = deviceIds
         val enabled = previousMode == SpeakerGuardMode.OFF && mode == SpeakerGuardMode.AUTO_MUTE
         previousRoute = route
         previousMode = mode
-        if (route == OutputRoute.PRIVATE_HEADSET) {
+        if (route == OutputRoute.PRIVATE_HEADSET || mode == SpeakerGuardMode.OFF) {
             if (autoMutedByGuardIds.isEmpty()) return Change.NONE
             autoMutedByGuardIds.clear()
             return Change.REFRESH_GAIN
         }
-        if (mode == SpeakerGuardMode.OFF) return Change.NONE
         if (mode == SpeakerGuardMode.HEADPHONES_ONLY || unplugged) {
-            if (unmutedPlaying.any { it !in autoMutedByGuardIds }) return Change.PAUSE
+            if (shouldPauseOnNoisy(mode, unmutedPlaying)) return Change.PAUSE
         } else if (enabled && autoMutedByGuardIds.addAll(unmutedPlaying)) return Change.REFRESH_GAIN
         return Change.NONE
     }
 
     fun start(gate: PlaybackGate, manuallyMuted: Set<String>, alreadyChecked: Set<String> = emptySet()): PlaybackGate {
         if (gate !is PlaybackGate.AllowedAutoMuted) return gate
+        manualOverrides.removeAll(gate.trackIds - alreadyChecked)
         val added = gate.trackIds - manuallyMuted - autoMutedByGuardIds - alreadyChecked
         autoMutedByGuardIds.addAll(added)
         return PlaybackGate.AllowedAutoMuted(added)
     }
 
+    fun checkedForAdvance(id: String): Set<String> =
+        if (id in manualOverrides && id !in autoMutedByGuardIds) setOf(id) else emptySet()
+
     fun toggleMute(id: String, manuallyMuted: Boolean): Boolean {
         val automatic = autoMutedByGuardIds.remove(id)
-        return !manuallyMuted && !automatic
+        val mute = !manuallyMuted && !automatic
+        if (mute) manualOverrides.remove(id) else manualOverrides.add(id)
+        return mute
     }
 
     fun volumeChanged(id: String, old: Int, new: Int, manuallyMuted: Boolean): Boolean {
         if (new <= old || new <= 0) return manuallyMuted
-        forget(id)
+        if (autoMutedByGuardIds.remove(id) || manuallyMuted || old == 0) manualOverrides.add(id)
         return false
     }
 
@@ -117,5 +146,8 @@ internal class PlaybackGuardState {
     }
 
     fun isAutoMuted(id: String) = id in autoMutedByGuardIds
-    fun forget(id: String) { autoMutedByGuardIds.remove(id) }
+    fun forget(id: String) {
+        autoMutedByGuardIds.remove(id)
+        manualOverrides.remove(id)
+    }
 }
