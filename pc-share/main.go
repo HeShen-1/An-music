@@ -153,10 +153,13 @@ func promptDir(in io.Reader, out io.Writer, last string) string {
 		return ""
 	}
 	p := strings.TrimSpace(line)
+	if len(p) >= 2 && (p[0] == '"' || p[0] == '\'') && p[len(p)-1] == p[0] {
+		p = strings.TrimSpace(p[1 : len(p)-1])
+	}
 	if p == "" {
 		return last
 	}
-	return strings.Trim(p, "\"")
+	return p
 }
 
 func listenHTTP(port int, forced bool) (net.Listener, error) {

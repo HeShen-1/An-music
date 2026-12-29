@@ -168,6 +168,43 @@ func TestSymlinks(t *testing.T) {
 	}
 }
 
+func TestSymlinkMediaType(t *testing.T) {
+	dir := t.TempDir()
+	writeFixture(t, filepath.Join(dir, "track.mp3"))
+	for _, link := range []string{"cover.jpg", "song.mp3"} {
+		if err := os.Symlink("track.mp3", filepath.Join(dir, link)); err != nil {
+			t.Skip(err)
+		}
+	}
+	server := httptest.NewServer(testShare(t, dir))
+	defer server.Close()
+	for _, method := range []string{"GET", "HEAD", "PROPFIND"} {
+		request(t, server.URL, method, "/cover.jpg", "0", "", 403)
+	}
+	_, body := request(t, server.URL, "PROPFIND", "/", "1", "", 207)
+	if strings.Contains(body, "cover.jpg") || !strings.Contains(body, "song.mp3") {
+		t.Fatal(body)
+	}
+	request(t, server.URL, "GET", "/song.mp3", "", "", 200)
+}
+
+func TestAudioExtensions(t *testing.T) {
+	dir := t.TempDir()
+	files := map[string]string{"a.OGA": "audio/ogg", "b.3ga": "audio/3gpp", "c.weba": "audio/webm"}
+	for name := range files {
+		writeFixture(t, filepath.Join(dir, name))
+	}
+	server := httptest.NewServer(testShare(t, dir))
+	defer server.Close()
+	_, body := request(t, server.URL, "PROPFIND", "/", "1", "", 207)
+	for name, mime := range files {
+		h, _ := request(t, server.URL, "GET", "/"+name, "", "", 200)
+		if h.Get("Content-Type") != mime || !strings.Contains(body, mime) || !strings.Contains(body, name) {
+			t.Errorf("missing or incorrect type for %s", name)
+		}
+	}
+}
+
 func TestAuth(t *testing.T) {
 	s := testShare(t, t.TempDir())
 	call := func(ip, user, key string, want int) {

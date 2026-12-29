@@ -90,8 +90,11 @@ func (s *sandbox) lookup(raw string) (string, os.FileInfo, int) {
 	if err != nil {
 		return "", nil, pathStatus(err)
 	}
-	if !info.IsDir() && (!info.Mode().IsRegular() || mediaType(path.Clean(raw)) == "" || mediaType(rel) == "") {
-		return "", nil, http.StatusForbidden
+	if !info.IsDir() {
+		targetType := mediaType(filepath.ToSlash(rel))
+		if !info.Mode().IsRegular() || targetType == "" || mediaType(path.Clean(raw)) != targetType {
+			return "", nil, http.StatusForbidden
+		}
 	}
 	return rel, info, http.StatusOK
 }

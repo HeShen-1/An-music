@@ -3,11 +3,92 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"net"
+	"os"
 	"reflect"
 	"testing"
 	"time"
 )
+
+func TestMDNSNetworks(t *testing.T) {
+	for _, ip := range []string{"169.254.0.1", "169.254.255.254", "127.0.0.1", "0.0.0.0", "fe80::1"} {
+		if lanIPv4(net.ParseIP(ip)) {
+			t.Errorf("unexpected LAN address %s", ip)
+		}
+	}
+	wifi := net.Interface{Index: 4, Flags: net.FlagMulticast}
+	primary := network{iface: wifi, ip: net.IPv4(192, 168, 1, 2)}
+	secondary := network{iface: wifi, ip: net.IPv4(192, 168, 1, 3)}
+	virtual := network{iface: net.Interface{Index: 8, Flags: net.FlagMulticast}, ip: net.IPv4(172, 16, 1, 2)}
+	got := mdnsNetworks([]network{primary, secondary, virtual, {iface: net.Interface{Index: 9}}})
+	if !lanIPv4(primary.ip) || !reflect.DeepEqual(got, []network{primary, virtual}) {
+		t.Fatal(got)
+	}
+}
+
+// Use separate loopback sockets for group packets and legacy unicast replies.
+func TestMDNSSubnetAndAnnouncements(t *testing.T) {
+	for _, tc := range []struct {
+		subnet string
+		local  bool
+	}{
+		{"127.0.0.0/8", true},
+		{"172.16.0.0/16", false},
+	} {
+		t.Run(tc.subnet, func(t *testing.T) {
+			listen := func() *net.UDPConn {
+				c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { c.Close() })
+				return c
+			}
+			server, group, client := listen(), listen(), listen()
+			_, subnet, err := net.ParseCIDR(tc.subnet)
+			if err != nil {
+				t.Fatal(err)
+			}
+			p := newPeer("PC", 9836, subnet.IP)
+			start := time.Now()
+			stop, err := serveMDNS(server, group.LocalAddr().(*net.UDPAddr), subnet, p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(stop)
+			expect := func(c *net.UDPConn, want []byte) {
+				t.Helper()
+				c.SetReadDeadline(time.Now().Add(3 * time.Second))
+				var buf [1500]byte
+				n, _, err := c.ReadFromUDP(buf[:])
+				if err != nil || !bytes.Equal(buf[:n], want) {
+					t.Fatalf("unexpected packet (%d bytes): %v", n, err)
+				}
+			}
+			expect(group, p.packet(120, nil))
+			q := question(service, typePTR)
+			if _, err := client.WriteToUDP(q, server.LocalAddr().(*net.UDPAddr)); err != nil {
+				t.Fatal(err)
+			}
+			if tc.local {
+				expect(client, p.packet(10, q))
+				// Stop before the second announcement.
+			} else {
+				expect(group, p.packet(120, nil))
+				if time.Since(start) < 900*time.Millisecond {
+					t.Fatal("announcement repeated too early")
+				}
+				client.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+				if _, _, err := client.ReadFromUDP(make([]byte, 1500)); !errors.Is(err, os.ErrDeadlineExceeded) {
+					t.Fatal("cross-subnet reply", err)
+				}
+			}
+			stop()
+			expect(group, p.packet(0, nil))
+		})
+	}
+}
 
 func TestUDPProbe(t *testing.T) {
 	listener, err := startProbe(0, "客厅", 9840)
@@ -55,7 +136,7 @@ func TestMDNSPacket(t *testing.T) {
 			}
 			owner := []string{service, p.instance, p.instance, p.host}[i]
 			class := uint16(0x8001)
-			if i == 0 {
+			if i == 0 || ttl == 0 {
 				class = 1
 			}
 			if name != owner || be.Uint16(msg[end:]) != typ || be.Uint16(msg[end+2:]) != class || be.Uint32(msg[end+4:]) != ttl {
@@ -105,6 +186,11 @@ func question(name string, typ byte) []byte {
 
 func TestMDNSQueries(t *testing.T) {
 	p := newPeer("PC", 9836, net.IPv4(192, 168, 1, 2))
+	rcode := question(service, 12)
+	rcode[3] = 3
+	if q, _ := p.query(rcode); q != nil {
+		t.Error("matched a query with a non-zero RCODE")
+	}
 	for _, msg := range [][]byte{question(service, 12), question(p.instance, 33), question(p.instance, 16), question(p.host, 1), question("PC._ANMUSIC-DAV._tcp.local.", 255)} {
 		if q, uni := p.query(msg); q == nil || uni {
 			t.Fatal(msg)

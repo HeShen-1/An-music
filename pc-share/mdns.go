@@ -78,7 +78,7 @@ var be = binary.BigEndian
 
 // Return just the header and questions for legacy unicast responses.
 func (p peer) query(msg []byte) ([]byte, bool) {
-	if len(msg) < 12 || msg[2]&0xf8 != 0 {
+	if len(msg) < 12 || msg[2]&0xf8 != 0 || msg[3]&0x0f != 0 {
 		return nil, false
 	}
 	count := int(be.Uint16(msg[4:]))
@@ -117,9 +117,9 @@ func (p peer) packet(ttl uint32, legacy []byte) []byte {
 	be.PutUint16(msg[6:], 4)
 	add := func(name string, typ uint16, data []byte) {
 		class := uint16(1)
-		if typ != typePTR && legacy == nil {
+		if typ != typePTR && legacy == nil && ttl > 0 {
 			class |= 0x8000
-		} // flush only unique multicast records
+		}
 		msg = append(msg, dnsName(name)...)
 		msg = be.AppendUint16(msg, typ)
 		msg = be.AppendUint16(msg, class)

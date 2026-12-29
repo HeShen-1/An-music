@@ -82,7 +82,13 @@ func TestConfig(t *testing.T) {
 
 func TestPromptAndPairing(t *testing.T) {
 	last := t.TempDir()
-	for input, want := range map[string]string{"\r\n": last, "\"C:\\我的 音乐\"\r\n": "C:\\我的 音乐", "": ""} {
+	for input, want := range map[string]string{
+		"\r\n": last, "\"\"\n": last, "'  '\r\n": last, "": "",
+		"\"C:\\我的 音乐\"\r\n":      "C:\\我的 音乐",
+		" ' C:\\My Music ' \r\n": "C:\\My Music",
+		"'unmatched\"\n":         "'unmatched\"",
+		"''folder''\n":           "'folder'",
+	} {
 		var out bytes.Buffer
 		if got := promptDir(strings.NewReader(input), &out, last); got != want || !strings.Contains(out.String(), last) {
 			t.Fatal(got, out.String())

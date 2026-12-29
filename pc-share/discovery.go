@@ -16,8 +16,13 @@ const (
 var mdnsGroup = &net.UDPAddr{IP: net.IPv4(224, 0, 0, 251), Port: 5353}
 
 type network struct {
-	iface net.Interface
-	ip    net.IP
+	iface  net.Interface
+	ip     net.IP
+	subnet *net.IPNet
+}
+
+func lanIPv4(ip net.IP) bool {
+	return ip.To4() != nil && !ip.IsLoopback() && !ip.IsUnspecified() && !ip.IsLinkLocalUnicast()
 }
 
 func lanNetworks() []network {
@@ -34,12 +39,26 @@ func lanNetworks() []network {
 				continue
 			}
 			ip := ipnet.IP.To4()
-			if ip != nil && !ip.IsLoopback() && !ip.IsUnspecified() {
-				result = append(result, network{iface, ip})
+			if lanIPv4(ip) {
+				result = append(result, network{iface: iface, ip: ip, subnet: ipnet})
 			}
 		}
 	}
 	return result
+}
+
+// Keep all usable addresses for manual pairing, but advertise only one per interface.
+func mdnsNetworks(networks []network) []network {
+	seen := make(map[int]bool)
+	var selected []network
+	for _, lan := range networks {
+		if lan.iface.Flags&net.FlagMulticast == 0 || seen[lan.iface.Index] {
+			continue
+		}
+		seen[lan.iface.Index] = true
+		selected = append(selected, lan)
+	}
+	return selected
 }
 
 func startDiscovery(name string, port int, networks []network) func() {
@@ -50,10 +69,7 @@ func startDiscovery(name string, port int, networks []network) func() {
 	} else {
 		stops = append(stops, func() { udp.Close() })
 	}
-	for _, lan := range networks {
-		if lan.iface.Flags&net.FlagMulticast == 0 {
-			continue
-		}
+	for _, lan := range mdnsNetworks(networks) {
 		stop, err := startMDNS(lan, name, port)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "%s 上 mDNS 不可用：%v\n", lan.iface.Name, err)
@@ -109,29 +125,46 @@ func startMDNS(lan network, name string, port int) (func(), error) {
 		}
 		return nil, optErr
 	}
-	peer := newPeer(name, port, lan.ip)
+	return serveMDNS(c, mdnsGroup, lan.subnet, newPeer(name, port, lan.ip))
+}
+
+func serveMDNS(c *net.UDPConn, group *net.UDPAddr, subnet *net.IPNet, peer peer) (func(), error) {
 	announcement := peer.packet(120, nil)
-	if _, err = c.WriteToUDP(announcement, mdnsGroup); err != nil {
+	if _, err := c.WriteToUDP(announcement, group); err != nil {
 		c.Close()
 		return nil, err
 	}
+	repeated := make(chan struct{})
+	repeat := time.AfterFunc(time.Second, func() {
+		defer close(repeated)
+		c.WriteToUDP(announcement, group)
+	})
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		defer c.Close()
-		defer c.WriteToUDP(peer.packet(0, nil), mdnsGroup)
+		defer func() {
+			// An already running announcement must finish before the goodbye.
+			if !repeat.Stop() {
+				<-repeated
+			}
+			c.WriteToUDP(peer.packet(0, nil), group)
+		}()
 		var buf [9000]byte
 		for {
 			n, sender, err := c.ReadFromUDP(buf[:])
 			if err != nil {
 				return
 			}
+			if sender == nil || !subnet.Contains(sender.IP) {
+				continue
+			}
 			q, unicast := peer.query(buf[:n])
 			if q == nil {
 				continue
 			}
-			dest, reply := mdnsGroup, announcement
-			if sender.Port != mdnsGroup.Port {
+			dest, reply := group, announcement
+			if sender.Port != group.Port {
 				dest, reply = sender, peer.packet(10, q)
 			} else if unicast {
 				dest = sender
