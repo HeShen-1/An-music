@@ -1,0 +1,1860 @@
+package com.anmusic.player.ui.screens
+
+import android.net.Uri
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
+import androidx.compose.material.icons.automirrored.rounded.QueueMusic
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.BarChart
+import androidx.compose.material.icons.rounded.Casino
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Cloud
+import androidx.compose.material.icons.rounded.CreateNewFolder
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.Folder
+import androidx.compose.material.icons.rounded.LibraryAdd
+import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material.icons.rounded.MusicNote
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Star
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.anmusic.player.data.LocalMediaScanner.SourceStatus
+import com.anmusic.player.audio.PlaybackGate
+import com.anmusic.player.data.StatsRecommender
+import com.anmusic.player.data.WebDavClient
+import com.anmusic.player.model.LibrarySortMode
+import com.anmusic.player.model.LocalMediaItem
+import com.anmusic.player.model.MediaKind
+import com.anmusic.player.model.MediaStat
+import com.anmusic.player.model.WebDavSource
+import com.anmusic.player.model.Playlist
+import com.anmusic.player.ui.components.HairlineDivider
+import com.anmusic.player.ui.components.MinimalActionChip
+import com.anmusic.player.ui.components.MinimalEmptyState
+import com.anmusic.player.ui.components.MinimalIconButton
+import com.anmusic.player.ui.components.MinimalTextControl
+import com.anmusic.player.ui.components.formatDurationMs
+import com.anmusic.player.ui.theme.AnMusicColors
+import com.anmusic.player.viewmodel.AppUiState
+import com.anmusic.player.viewmodel.LibraryTab
+import com.anmusic.player.viewmodel.LibraryPlayback
+import kotlinx.coroutines.launch
+import java.util.Locale
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun LibraryScreen(
+    appState: AppUiState,
+    playback: LibraryPlayback,
+    playbackError: String?,
+    onRequestPermission: () -> Unit,
+    onImportSafFolder: () -> Unit,
+    onRescan: () -> Unit,
+    onOpenSettings: () -> Unit,
+    onSelectTab: (LibraryTab) -> Unit,
+    onSearchQueryChange: (String) -> Unit,
+    onSelectSortMode: (LibrarySortMode) -> Unit,
+    onToggleFavoritesOnly: () -> Unit,
+    onSelectTag: (String?) -> Unit,
+    onClearFacets: () -> Unit,
+    onOpenFolder: (String?) -> Unit,
+    onOpenPlaylist: (String?) -> Unit,
+    onMediaClick: (LocalMediaItem, List<LocalMediaItem>) -> Unit,
+    onPlayAsAudioPrimary: (LocalMediaItem, List<LocalMediaItem>) -> Unit,
+    onAddOverlay: (LocalMediaItem, List<LocalMediaItem>) -> Unit,
+    onAddOverlaysBatch: (List<LocalMediaItem>) -> Unit,
+    onCreatePlaylist: suspend (String, List<String>) -> String?,
+    onRenamePlaylist: suspend (String, String) -> String?,
+    onDeletePlaylist: (String) -> Unit,
+    onAddMediaToPlaylist: (String, List<String>) -> Unit,
+    onRemoveMediaFromPlaylist: (String, String) -> Unit,
+    onRemoveMediaBatchFromPlaylist: (String, List<String>) -> Unit,
+    resolvePlaylistItems: (Playlist) -> List<LocalMediaItem>,
+    getStatFor: (String) -> MediaStat?,
+    statsOverview: () -> StatsRecommender.Overview,
+    onPlayRecommendation: (Boolean) -> PlaybackGate,
+    onTriggerRecommendation: (List<LocalMediaItem>, String, Boolean) -> Unit,
+    onRerollRecommendation: () -> Unit,
+    onDismissRecommendation: () -> Unit,
+    onToggleFavorite: (String) -> Unit,
+    onSetFavoritesBatch: (List<String>, Boolean) -> Unit,
+    onAddTag: (String, String) -> Unit,
+    onAddTagBatch: (List<String>, String) -> Unit,
+    onRemoveTag: (String, String) -> Unit,
+    onRenameTag: (String, String) -> Unit,
+    onToggleExcludeMedia: (String) -> Unit,
+    onSetExcludeMediaBatch: (List<String>, Boolean) -> Unit,
+    onToggleExcludeFolder: (String) -> Unit,
+    onSaveWebDavSource: suspend (WebDavSource) -> String?,
+    webDavCredentialNeedsEntry: suspend (WebDavSource) -> Boolean,
+    onTestWebDavSource: suspend (WebDavSource) -> String,
+    onNavigateWebDavAncestor: (Int) -> Unit,
+    onDeleteWebDavSource: (String) -> Unit,
+    onOpenWebDavSource: (String?) -> Unit,
+    onOpenWebDavDirectory: (String) -> Unit,
+    onNavigateWebDavUp: () -> Boolean,
+    onRefreshWebDav: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val colors = AnMusicColors.current
+    var showSearchBar by rememberSaveable { mutableStateOf(appState.searchQuery.isNotEmpty()) }
+    var showCreatePlaylistDialog by rememberSaveable { mutableStateOf(false) }
+    var showStatsDialog by rememberSaveable { mutableStateOf(false) }
+    var showWebDavEditor by remember { mutableStateOf(false) }
+    var webDavToEdit by remember { mutableStateOf<WebDavSource?>(null) }
+    var webDavToDelete by remember { mutableStateOf<WebDavSource?>(null) }
+    var playlistPickerUris by remember { mutableStateOf<List<String>?>(null) }
+    var tagEditorMedia by remember { mutableStateOf<LocalMediaItem?>(null) }
+    var batchTagUris by remember { mutableStateOf<List<String>?>(null) }
+    var pendingPlaylistMediaUris by remember { mutableStateOf<List<String>>(emptyList()) }
+    var renamePlaylistId by rememberSaveable { mutableStateOf<String?>(null) }
+    var selectedUris by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var batchMoreMenuExpanded by remember { mutableStateOf(false) }
+
+    val haptic = LocalHapticFeedback.current
+    val focusManager = LocalFocusManager.current
+    fun closeSearch() {
+        focusManager.clearFocus()
+        showSearchBar = false
+        onSearchQueryChange("")
+    }
+
+    LaunchedEffect(
+        appState.libraryTab,
+        appState.selectedFolderPath,
+        appState.selectedPlaylistId,
+        appState.activeWebDavSourceId,
+        appState.webDavPathStack
+    ) {
+        selectedUris = emptySet()
+        batchMoreMenuExpanded = false
+    }
+
+    val selectionMode = selectedUris.isNotEmpty()
+    val webDavCanGoBack = appState.libraryTab == LibraryTab.WEBDAV && appState.activeWebDavSourceId != null
+    BackHandler(
+        enabled = selectionMode || webDavCanGoBack || appState.selectedFolderPath != null || appState.selectedPlaylistId != null || showSearchBar
+    ) {
+        when {
+            selectionMode -> selectedUris = emptySet()
+            webDavCanGoBack -> onNavigateWebDavUp()
+            appState.selectedFolderPath != null -> onOpenFolder(null)
+            appState.selectedPlaylistId != null -> onOpenPlaylist(null)
+            else -> closeSearch()
+        }
+    }
+
+    val primaryUri = playback.primaryUri
+    val overlayUris = playback.overlayUris
+    val allTags = remember(appState.tagsByUri) {
+        appState.tagsByUri.values.flatten().distinct().sorted()
+    }
+
+    val query = appState.searchQuery.trim().lowercase(Locale.getDefault())
+    @Composable
+    fun filterAndSort(list: List<LocalMediaItem>): List<LocalMediaItem> = remember(
+        list, query, appState.aliases, appState.tagsByUri, appState.favoriteUris,
+        appState.favoritesOnly, appState.selectedTag, appState.sortMode, appState.mediaStats
+    ) {
+        val filtered = list.filter { item ->
+            val canonical = appState.aliases[item.uri] ?: item.uri
+            val matchesQuery = query.isEmpty() ||
+                item.title.lowercase(Locale.getDefault()).contains(query) ||
+                item.artist.lowercase(Locale.getDefault()).contains(query) ||
+                item.folderName.lowercase(Locale.getDefault()).contains(query) ||
+                item.formatLabel.lowercase(Locale.getDefault()).contains(query) ||
+                appState.tagsByUri[canonical].orEmpty().any { it.lowercase(Locale.getDefault()).contains(query) }
+            val matchesFav = !appState.favoritesOnly || canonical in appState.favoriteUris
+            val matchesTag = appState.selectedTag == null ||
+                appState.selectedTag in appState.tagsByUri[canonical].orEmpty()
+            matchesQuery && matchesFav && matchesTag
+        }
+        when (appState.sortMode) {
+            LibrarySortMode.RECENT_ADDED -> filtered
+            LibrarySortMode.LEAST_PLAYED -> filtered.sortedWith(
+                compareBy<LocalMediaItem>(
+                    { getStatFor(it.uri)?.playCount ?: 0 },
+                    { getStatFor(it.uri)?.totalListenMs ?: 0L },
+                    { it.title.lowercase(Locale.getDefault()) }
+                )
+            )
+            LibrarySortMode.MOST_PLAYED -> filtered.sortedWith(
+                compareByDescending<LocalMediaItem> { getStatFor(it.uri)?.playCount ?: 0 }
+                    .thenByDescending { getStatFor(it.uri)?.totalListenMs ?: 0L }
+            )
+            LibrarySortMode.RECENT_PLAYED -> filtered.sortedByDescending { getStatFor(it.uri)?.lastPlayedAtMs ?: 0L }
+        }
+    }
+
+    val localItems = filterAndSort(appState.allMedia)
+    val localAudio = remember(localItems) { localItems.filter { it.kind == MediaKind.AUDIO } }
+    val localVideo = remember(localItems) { localItems.filter { it.kind == MediaKind.VIDEO } }
+    val selectedFolder = appState.folders.firstOrNull { it.path == appState.selectedFolderPath }
+    val labeledFolderItems = remember(localItems, appState.folderMembers, selectedFolder) {
+        val members = appState.folderMembers[selectedFolder?.path].orEmpty()
+        localItems.filter { it.uri in members }
+    }
+    val selectedPlaylist = appState.playlists.firstOrNull { it.id == appState.selectedPlaylistId }
+    val resolvedPlaylist = remember(selectedPlaylist, appState.allMedia, appState.remoteMedia, appState.aliases) {
+        selectedPlaylist?.let(resolvePlaylistItems).orEmpty()
+    }
+    val playlistItems = filterAndSort(resolvedPlaylist)
+    val webDavEntries = appState.webDavEntries
+    val webDavDirectories = remember(webDavEntries) {
+        webDavEntries.filter { it.isDirectory }.distinctBy { it.path }
+    }
+    val unfilteredRemote = remember(webDavEntries) { webDavEntries.mapNotNull { it.mediaItem }.distinctBy { it.uri } }
+    val webDavMedia = filterAndSort(unfilteredRemote)
+    val currentVisibleItems = when (appState.libraryTab) {
+        LibraryTab.ALL -> localItems
+        LibraryTab.AUDIO -> localAudio
+        LibraryTab.VIDEO -> localVideo
+        LibraryTab.FOLDERS -> if (selectedFolder != null) labeledFolderItems else emptyList()
+        LibraryTab.PLAYLISTS -> if (selectedPlaylist != null) playlistItems else emptyList()
+        LibraryTab.WEBDAV -> if (appState.activeWebDavSourceId != null) webDavMedia else emptyList()
+    }
+    val selectedItems = remember(currentVisibleItems, selectedUris) {
+        if (selectedUris.isEmpty()) emptyList()
+        else currentVisibleItems.filter { it.uri in selectedUris }
+    }
+    LaunchedEffect(currentVisibleItems, selectedUris) {
+        if (selectedUris.isNotEmpty()) {
+            val valid = currentVisibleItems.mapTo(hashSetOf()) { it.uri }
+            val pruned = selectedUris.filterTo(linkedSetOf()) { it in valid }
+            if (pruned.size != selectedUris.size) selectedUris = pruned
+        }
+    }
+    fun toggleSelectUri(uri: String) {
+        selectedUris = if (uri in selectedUris) selectedUris - uri else selectedUris + uri
+    }
+    fun startMultiSelect(uri: String) {
+        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+        selectedUris = selectedUris + uri
+    }
+    val recommendationEnabled = appState.libraryTab != LibraryTab.WEBDAV ||
+        (!appState.isWebDavLoading && appState.webDavError == null && appState.activeWebDavSourceId != null)
+    fun recommend() {
+        val (pool, label) = when (appState.libraryTab) {
+            LibraryTab.VIDEO -> localVideo to "视频"
+            LibraryTab.AUDIO -> localAudio to "音频"
+            LibraryTab.FOLDERS -> if (selectedFolder != null) labeledFolderItems to selectedFolder.name else localItems to "全部本地媒体"
+            LibraryTab.PLAYLISTS -> if (selectedPlaylist != null) playlistItems to "歌单：${selectedPlaylist.name}" else localItems to "全部本地媒体"
+            LibraryTab.WEBDAV -> webDavMedia to "当前网盘目录"
+            LibraryTab.ALL -> localItems to "全部本地媒体"
+        }
+        if (recommendationEnabled) onTriggerRecommendation(pool, label, appState.libraryTab !in listOf(LibraryTab.VIDEO, LibraryTab.AUDIO))
+    }
+
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .background(colors.background)
+    ) {
+        if (selectionMode) {
+            val allSelected = currentVisibleItems.isNotEmpty() && selectedItems.size == currentVisibleItems.size
+            val totalSelectedMs = remember(selectedItems) { selectedItems.sumOf { it.durationMs.coerceAtLeast(0L) } }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 6.dp, end = 8.dp, top = 8.dp, bottom = 4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                MinimalIconButton(
+                    icon = Icons.Rounded.Close,
+                    contentDescription = "退出多选",
+                    onClick = { selectedUris = emptySet() }
+                )
+                Column(modifier = Modifier.weight(1f).padding(horizontal = 4.dp)) {
+                    Text(
+                        text = "已选 ${selectedItems.size} / ${currentVisibleItems.size} 项",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = colors.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.semantics { heading() }
+                    )
+                    if (totalSelectedMs > 0L) {
+                        Text(
+                            text = "总时长 ${formatDurationMs(totalSelectedMs)}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.textSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+                MinimalTextControl(
+                    label = if (allSelected) "取消全选" else "全选",
+                    emphasized = true,
+                    onClick = {
+                        selectedUris = if (allSelected) emptySet()
+                        else currentVisibleItems.mapTo(linkedSetOf()) { it.uri }
+                    }
+                )
+            }
+        } else {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 20.dp, end = 12.dp, top = 12.dp, bottom = 4.dp)
+            ) {
+                Text(
+                    text = "曲库",
+                    style = MaterialTheme.typography.headlineMedium,
+                    color = colors.textPrimary,
+                    modifier = Modifier.semantics { heading() }
+                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    MinimalIconButton(
+                        icon = Icons.Rounded.Casino,
+                        contentDescription = "少听随机推荐",
+                        tint = colors.textPrimary,
+                        enabled = recommendationEnabled,
+                        onClick = ::recommend
+                    )
+                    MinimalIconButton(
+                        icon = Icons.Rounded.BarChart,
+                        contentDescription = "收听统计概览",
+                        onClick = { showStatsDialog = true }
+                    )
+                    MinimalIconButton(
+                        icon = if (showSearchBar) Icons.Rounded.Close else Icons.Rounded.Search,
+                        contentDescription = if (showSearchBar) "关闭搜索" else "搜索音视频或标签",
+                        onClick = { if (showSearchBar) closeSearch() else showSearchBar = true }
+                    )
+                    MinimalIconButton(
+                        icon = Icons.Rounded.CreateNewFolder,
+                        contentDescription = "导入本地文件夹",
+                        onClick = onImportSafFolder
+                    )
+                    MinimalIconButton(
+                        icon = Icons.Rounded.Settings,
+                        contentDescription = "打开设置",
+                        onClick = onOpenSettings
+                    )
+                }
+            }
+        }
+
+        if (showSearchBar) {
+            OutlinedTextField(
+                value = appState.searchQuery,
+                onValueChange = onSearchQueryChange,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 6.dp),
+                placeholder = { Text("搜索文件名、文件夹、格式或标签") },
+                singleLine = true,
+                shape = RoundedCornerShape(12.dp)
+            )
+        }
+
+        // Underlined Clean Tabs (including 网盘 WebDAV)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp).selectableGroup(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            LibraryTab.entries.forEach { tab ->
+                val isSelected = appState.libraryTab == tab
+                Column(
+                    modifier = Modifier
+                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                        .selectable(selected = isSelected, role = Role.Tab) { onSelectTab(tab) }
+                        .padding(top = 8.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Text(
+                        text = tab.label,
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                        color = if (isSelected) colors.textPrimary else colors.textSecondary
+                    )
+                    Spacer(modifier = Modifier.height(7.dp))
+                    Box(
+                        modifier = Modifier
+                            .width(22.dp)
+                            .height(2.dp)
+                            .background(if (isSelected) colors.accent else colors.background)
+                    )
+                }
+            }
+        }
+        HairlineDivider()
+
+        val hasMediaScope = appState.libraryTab in listOf(LibraryTab.ALL, LibraryTab.AUDIO, LibraryTab.VIDEO) ||
+            selectedFolder != null || selectedPlaylist != null || appState.activeWebDavSourceId != null
+        val hasActiveFacet = appState.favoritesOnly || appState.selectedTag != null
+        if (hasMediaScope || hasActiveFacet) {
+            val activeTag = appState.selectedTag
+            val unselectedTags = remember(allTags, activeTag) {
+                allTags.filterNot { it == activeTag }
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                if (hasActiveFacet) {
+                    MinimalTextControl("清除", accessibilityLabel = "清除筛选", onClick = onClearFacets)
+                }
+                MinimalActionChip(
+                    label = "收藏",
+                    selected = appState.favoritesOnly,
+                    compact = true,
+                    toggled = appState.favoritesOnly,
+                    onClick = onToggleFavoritesOnly
+                )
+                if (activeTag != null) {
+                    MinimalActionChip(
+                        label = "#$activeTag",
+                        selected = true,
+                        compact = true,
+                        toggled = true,
+                        onClick = { onSelectTag(activeTag) }
+                    )
+                }
+                if (hasMediaScope) {
+                    Box(
+                        modifier = Modifier
+                            .padding(horizontal = 2.dp)
+                            .width(1.dp)
+                            .height(14.dp)
+                            .background(colors.divider)
+                    )
+                    Row(
+                        modifier = Modifier.selectableGroup(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        LibrarySortMode.entries.forEach { mode ->
+                            MinimalActionChip(
+                                label = mode.label,
+                                selected = appState.sortMode == mode,
+                                compact = true,
+                                selectionRole = Role.RadioButton,
+                                onClick = { onSelectSortMode(mode) }
+                            )
+                        }
+                    }
+                    unselectedTags.forEach { tag ->
+                        MinimalActionChip(
+                            label = "#$tag",
+                            selected = false,
+                            compact = true,
+                            toggled = false,
+                            onClick = { onSelectTag(tag) }
+                        )
+                    }
+                }
+            }
+            HairlineDivider()
+        }
+
+        if (appState.isScanning || appState.isWebDavLoading) {
+            LinearProgressIndicator(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(2.dp),
+                color = colors.accent,
+                trackColor = colors.divider
+            )
+        }
+
+        // Permission reminder (non-blocking)
+        if (appState.libraryTab != LibraryTab.WEBDAV && (!appState.hasAudioPermission || !appState.hasVideoPermission)) {
+            val missing = when {
+                !appState.hasAudioPermission && !appState.hasVideoPermission -> "音频和视频"
+                !appState.hasAudioPermission -> "音频"
+                else -> "视频"
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(colors.surface)
+                    .padding(horizontal = 20.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(if (appState.hasSelectedVideoAccess) "已授权部分视频" else "授权扫描本地$missing", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold, color = colors.textPrimary)
+                    Text("也可通过右上角导入本地目录，或切到「网盘」挂载 WebDAV。", style = MaterialTheme.typography.bodySmall, color = colors.textSecondary)
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                MinimalActionChip(label = if (appState.hasSelectedVideoAccess) "重选视频" else "去授权", selected = true, compact = true, onClick = onRequestPermission)
+            }
+            HairlineDivider()
+        }
+
+        val revoked = appState.importedFolders.filter { it.treeUri in appState.revokedSafFolders }
+        val incomplete = appState.sourceStatus.values.any { it == SourceStatus.PARTIAL || it == SourceStatus.UNAVAILABLE }
+        if (appState.libraryTab != LibraryTab.WEBDAV && (revoked.isNotEmpty() || incomplete)) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = if (revoked.isNotEmpty()) "${revoked.size} 个目录需要重新授权。" else "部分来源未扫描完整。",
+                    color = colors.textSecondary,
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.weight(1f).semantics { liveRegion = LiveRegionMode.Polite }
+                )
+                MinimalActionChip(
+                    label = if (revoked.isNotEmpty()) "去设置" else "重扫",
+                    compact = true,
+                    onClick = if (revoked.isNotEmpty()) onOpenSettings else onRescan
+                )
+            }
+        }
+
+        // Body Content by Tab
+        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+        when (appState.libraryTab) {
+            LibraryTab.ALL -> {
+                val items = localItems
+                MediaListContent(
+                    items = items,
+                    primaryUri = primaryUri,
+                    overlayUris = overlayUris,
+                    playingUris = playback.playingUris,
+                    selectionMode = selectionMode,
+                    selectedUris = selectedUris,
+                    appState = appState,
+                    getStatFor = getStatFor,
+                    emptyTitle = "暂无匹配的音视频",
+                    emptySubtitle = "可导入本地文件夹，或切换到「网盘」通过 WebDAV 挂载夸克网盘。",
+                    emptyAction = "导入文件夹",
+                    onEmptyAction = onImportSafFolder,
+                    onMediaClick = { if (selectionMode) toggleSelectUri(it.uri) else onMediaClick(it, items) },
+                    onMediaLongClick = { if (selectionMode) toggleSelectUri(it.uri) else startMultiSelect(it.uri) },
+                    onPlayAsAudioPrimary = { onPlayAsAudioPrimary(it, items) },
+                    onAddOverlay = { onAddOverlay(it, items) },
+                    onAddToPlaylistRequest = { playlistPickerUris = listOf(it.uri) },
+                    onToggleFavorite = onToggleFavorite,
+                    onOpenTagEditor = { tagEditorMedia = it },
+                    onToggleExcludeMedia = onToggleExcludeMedia
+                )
+            }
+
+            LibraryTab.AUDIO -> {
+                val items = localAudio
+                MediaListContent(
+                    items = items,
+                    primaryUri = primaryUri,
+                    overlayUris = overlayUris,
+                    playingUris = playback.playingUris,
+                    selectionMode = selectionMode,
+                    selectedUris = selectedUris,
+                    appState = appState,
+                    getStatFor = getStatFor,
+                    emptyTitle = "暂无本地音频",
+                    emptySubtitle = "支持 mp3、m4a、ogg、flac、wav，也支持将 mp4/mov 当纯音频加入音轨。",
+                    onMediaClick = { if (selectionMode) toggleSelectUri(it.uri) else onMediaClick(it, items) },
+                    onMediaLongClick = { if (selectionMode) toggleSelectUri(it.uri) else startMultiSelect(it.uri) },
+                    onPlayAsAudioPrimary = { onPlayAsAudioPrimary(it, items) },
+                    onAddOverlay = { onAddOverlay(it, items) },
+                    onAddToPlaylistRequest = { playlistPickerUris = listOf(it.uri) },
+                    onToggleFavorite = onToggleFavorite,
+                    onOpenTagEditor = { tagEditorMedia = it },
+                    onToggleExcludeMedia = onToggleExcludeMedia
+                )
+            }
+
+            LibraryTab.VIDEO -> {
+                val items = localVideo
+                MediaListContent(
+                    items = items,
+                    primaryUri = primaryUri,
+                    overlayUris = overlayUris,
+                    playingUris = playback.playingUris,
+                    selectionMode = selectionMode,
+                    selectedUris = selectedUris,
+                    appState = appState,
+                    getStatFor = getStatFor,
+                    emptyTitle = "暂无本地视频",
+                    emptySubtitle = "点视频可与后台音频同步播放，或点“+ 纯音”直接叠音。",
+                    onMediaClick = { if (selectionMode) toggleSelectUri(it.uri) else onMediaClick(it, items) },
+                    onMediaLongClick = { if (selectionMode) toggleSelectUri(it.uri) else startMultiSelect(it.uri) },
+                    onPlayAsAudioPrimary = { onPlayAsAudioPrimary(it, items) },
+                    onAddOverlay = { onAddOverlay(it, items) },
+                    onAddToPlaylistRequest = { playlistPickerUris = listOf(it.uri) },
+                    onToggleFavorite = onToggleFavorite,
+                    onOpenTagEditor = { tagEditorMedia = it },
+                    onToggleExcludeMedia = onToggleExcludeMedia
+                )
+            }
+
+            LibraryTab.FOLDERS -> {
+                val activeFolder = appState.selectedFolderPath
+                if (activeFolder == null) {
+                    if (appState.folders.isEmpty()) {
+                        MinimalEmptyState(
+                            title = "暂无可浏览的文件夹",
+                            subtitle = "点击导入手机里的任意音频/视频文件夹。",
+                            actionLabel = "导入文件夹",
+                            onAction = onImportSafFolder
+                        )
+                    } else {
+                        val folderStats = remember(appState.allMedia, appState.remoteMedia, appState.mediaStats, appState.folderMembers, appState.folders) {
+                            statsOverview().folders.associateBy { it.folderPath }
+                        }
+                        LazyColumn(
+                            modifier = Modifier.fillMaxSize(),
+                            contentPadding = PaddingValues(horizontal = 20.dp, vertical = 6.dp)
+                        ) {
+                            items(appState.folders, key = { it.path }) { folder ->
+                                val st = folderStats[folder.path]
+                                val isExcluded = folder.path in appState.excludedRecommendFolders
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable(role = Role.Button) { onOpenFolder(folder.path) }
+                                        .padding(vertical = 12.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(40.dp)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(colors.surface),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(Icons.Rounded.Folder, null, tint = colors.textSecondary, modifier = Modifier.size(20.dp))
+                                    }
+                                    Spacer(modifier = Modifier.width(12.dp))
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(folder.name, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium, color = colors.textPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        val listenedInfo = if (st != null) " · 已听 ${st.listenedFiles}/${st.totalFiles}" else ""
+                                        val exInfo = if (isExcluded) " · 不参与推荐" else ""
+                                        Text("${folder.itemCount} 个文件$listenedInfo$exInfo", style = MaterialTheme.typography.bodySmall, color = colors.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    }
+                                    MinimalTextControl(
+                                        label = if (isExcluded) "恢复推荐" else "不推荐",
+                                        textColor = colors.textSecondary,
+                                        onClick = { onToggleExcludeFolder(folder.path) }
+                                    )
+                                }
+                                HairlineDivider()
+                            }
+                        }
+                    }
+                } else {
+                    val folderItems = labeledFolderItems
+                    Column(modifier = Modifier.fillMaxSize()) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            MinimalIconButton(Icons.AutoMirrored.Rounded.ArrowBack, "返回文件夹列表", onClick = { onOpenFolder(null) })
+                            Text(
+                                text = appState.folders.firstOrNull { it.path == activeFolder }?.name ?: "文件夹",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = colors.textPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            if (folderItems.isNotEmpty()) {
+                                MinimalTextControl(
+                                    label = "少听推荐",
+                                    emphasized = true,
+                                    onClick = {
+                                        onTriggerRecommendation(
+                                            folderItems,
+                                            appState.folders.firstOrNull { it.path == activeFolder }?.name ?: "当前文件夹",
+                                            true
+                                        )
+                                    }
+                                )
+                            }
+                        }
+                        HairlineDivider()
+                        MediaListContent(
+                            items = folderItems,
+                            primaryUri = primaryUri,
+                            overlayUris = overlayUris,
+                            playingUris = playback.playingUris,
+                            selectionMode = selectionMode,
+                            selectedUris = selectedUris,
+                            appState = appState,
+                            getStatFor = getStatFor,
+                            emptyTitle = "该文件夹下暂无匹配文件",
+                            emptySubtitle = "可尝试清空搜索词或筛选条件。",
+                            onMediaClick = { if (selectionMode) toggleSelectUri(it.uri) else onMediaClick(it, folderItems) },
+                            onMediaLongClick = { if (selectionMode) toggleSelectUri(it.uri) else startMultiSelect(it.uri) },
+                            onPlayAsAudioPrimary = { onPlayAsAudioPrimary(it, folderItems) },
+                            onAddOverlay = { onAddOverlay(it, folderItems) },
+                            onAddToPlaylistRequest = { playlistPickerUris = listOf(it.uri) },
+                            onToggleFavorite = onToggleFavorite,
+                            onOpenTagEditor = { tagEditorMedia = it },
+                            onToggleExcludeMedia = onToggleExcludeMedia
+                        )
+                    }
+                }
+            }
+
+            LibraryTab.PLAYLISTS -> {
+                val selectedId = appState.selectedPlaylistId
+                val selectedPlaylist = appState.playlists.firstOrNull { it.id == selectedId }
+                if (selectedPlaylist == null) {
+                    Column(modifier = Modifier.fillMaxSize()) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("${appState.playlists.size} 个自建播放列表", style = MaterialTheme.typography.bodySmall, color = colors.textSecondary)
+                            MinimalActionChip(label = "+ 新建歌单", selected = true, compact = true, onClick = { showCreatePlaylistDialog = true })
+                        }
+                        HairlineDivider()
+                        if (appState.playlists.isEmpty()) {
+                            MinimalEmptyState(
+                                title = "还没有自定义歌单",
+                                subtitle = "创建歌单后，可将本地或网盘音声加入列表方便切换。",
+                                actionLabel = "创建第一个歌单",
+                                onAction = { showCreatePlaylistDialog = true }
+                            )
+                        } else {
+                            LazyColumn(modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(horizontal = 20.dp, vertical = 4.dp)) {
+                                items(appState.playlists, key = { it.id }) { pl ->
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth().clickable(role = Role.Button) { onOpenPlaylist(pl.id) }.padding(vertical = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Box(
+                                            modifier = Modifier.size(40.dp).clip(RoundedCornerShape(10.dp)).background(colors.surface),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Icon(Icons.AutoMirrored.Rounded.QueueMusic, null, tint = colors.textSecondary, modifier = Modifier.size(20.dp))
+                                        }
+                                        Spacer(modifier = Modifier.width(12.dp))
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(pl.name, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium, color = colors.textPrimary)
+                                            Text("${pl.mediaUris.size} 首曲目", style = MaterialTheme.typography.bodySmall, color = colors.textSecondary)
+                                        }
+                                        MinimalIconButton(Icons.Rounded.Edit, "重命名歌单 ${pl.name}", onClick = { renamePlaylistId = pl.id })
+                                        MinimalIconButton(Icons.Rounded.DeleteOutline, "删除歌单 ${pl.name}", onClick = { onDeletePlaylist(pl.id) })
+                                    }
+                                    HairlineDivider()
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    val plItems = playlistItems
+                    Column(modifier = Modifier.fillMaxSize()) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(start = 8.dp, end = 16.dp, top = 4.dp, bottom = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            MinimalIconButton(Icons.AutoMirrored.Rounded.ArrowBack, "返回歌单列表", onClick = { onOpenPlaylist(null) })
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(selectedPlaylist.name, style = MaterialTheme.typography.titleMedium, color = colors.textPrimary)
+                                Text("${plItems.size} 个匹配文件" + (selectedPlaylist.mediaUris.size - resolvedPlaylist.size).coerceAtLeast(0).let { missing ->
+                                    if (missing > 0) " · $missing 个文件或来源不可用" else ""
+                                }, style = MaterialTheme.typography.bodySmall, color = colors.textSecondary)
+                            }
+                            if (plItems.isNotEmpty()) {
+                                MinimalActionChip(label = "主轨全播", selected = true, compact = true, onClick = { onPlayAsAudioPrimary(plItems.first(), plItems) })
+                            }
+                        }
+                        HairlineDivider()
+                        MediaListContent(
+                            items = plItems,
+                            primaryUri = primaryUri,
+                            overlayUris = overlayUris,
+                            playingUris = playback.playingUris,
+                            selectionMode = selectionMode,
+                            selectedUris = selectedUris,
+                            appState = appState,
+                            getStatFor = getStatFor,
+                            emptyTitle = "歌单里暂无曲目",
+                            emptySubtitle = "在文件右侧更多菜单即可加入此歌单。",
+                            onMediaClick = { if (selectionMode) toggleSelectUri(it.uri) else onMediaClick(it, plItems) },
+                            onMediaLongClick = { if (selectionMode) toggleSelectUri(it.uri) else startMultiSelect(it.uri) },
+                            onPlayAsAudioPrimary = { onPlayAsAudioPrimary(it, plItems) },
+                            onAddOverlay = { onAddOverlay(it, plItems) },
+                            onAddToPlaylistRequest = { playlistPickerUris = listOf(it.uri) },
+                            onToggleFavorite = onToggleFavorite,
+                            onOpenTagEditor = { tagEditorMedia = it },
+                            onToggleExcludeMedia = onToggleExcludeMedia,
+                            onRemoveFromCurrentPlaylist = { onRemoveMediaFromPlaylist(selectedPlaylist.id, it.uri) }
+                        )
+                    }
+                }
+            }
+
+            LibraryTab.WEBDAV -> {
+                val activeSource = appState.webDavSources.firstOrNull { it.id == appState.activeWebDavSourceId }
+                if (activeSource == null) {
+                    Column(modifier = Modifier.fillMaxSize()) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text("WebDAV 网盘挂载", style = MaterialTheme.typography.titleMedium, color = colors.textPrimary)
+                                Text("配合 OpenList / AList 映射夸克网盘、115、阿里或 NAS", style = MaterialTheme.typography.bodySmall, color = colors.textSecondary)
+                            }
+                            MinimalActionChip(label = "+ 添加", selected = true, compact = true, onClick = { webDavToEdit = null; showWebDavEditor = true })
+                        }
+                        HairlineDivider()
+                        if (appState.webDavSources.isEmpty()) {
+                            MinimalEmptyState(
+                                title = "尚未配置 WebDAV 网盘",
+                                subtitle = "在电脑、NAS、云服务器或 Termux 上用 OpenList / AList 挂载夸克网盘后，填入 WebDAV 地址（如 https://nas.example/dav）即可直接在线多轨流播。",
+                                actionLabel = "添加 WebDAV 服务器",
+                                onAction = { webDavToEdit = null; showWebDavEditor = true }
+                            )
+                        } else {
+                            LazyColumn(modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(horizontal = 20.dp, vertical = 6.dp)) {
+                                items(appState.webDavSources, key = { it.id }) { src ->
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth().clickable(role = Role.Button) { onOpenWebDavSource(src.id) }.padding(vertical = 12.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Box(
+                                            modifier = Modifier.size(40.dp).clip(RoundedCornerShape(10.dp)).background(colors.surface),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Icon(Icons.Rounded.Cloud, null, tint = colors.textSecondary, modifier = Modifier.size(20.dp))
+                                        }
+                                        Spacer(Modifier.width(12.dp))
+                                        Column(Modifier.weight(1f)) {
+                                            Text(src.name, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium, color = colors.textPrimary)
+                                            Text("${src.baseUrl} · ${src.rootPath}", style = MaterialTheme.typography.bodySmall, color = colors.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        }
+                                        MinimalIconButton(Icons.Rounded.Edit, "编辑 ${src.name}", onClick = { webDavToEdit = src; showWebDavEditor = true })
+                                        MinimalIconButton(Icons.Rounded.DeleteOutline, "删除 ${src.name}", onClick = { webDavToDelete = src })
+                                    }
+                                    HairlineDivider()
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    val currentPath = appState.webDavPathStack.lastOrNull() ?: activeSource.rootPath
+                    val decodedPath = remember(currentPath) { currentPath.split('/').joinToString("/") { Uri.decode(it) } }
+                    Column(modifier = Modifier.fillMaxSize()) {
+                        Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            MinimalIconButton(Icons.AutoMirrored.Rounded.ArrowBack, "返回上一级网盘目录", onClick = { onNavigateWebDavUp() })
+                            Text(activeSource.name, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+                            MinimalIconButton(Icons.Rounded.Edit, "编辑服务器", onClick = { webDavToEdit = activeSource; showWebDavEditor = true })
+                            MinimalIconButton(Icons.Rounded.Refresh, "刷新当前网盘目录", onClick = onRefreshWebDav)
+                        }
+                        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp)) {
+                            appState.webDavPathStack.forEachIndexed { index, path ->
+                                val label = if (index == 0) "根目录" else Uri.decode(path.trimEnd('/').substringAfterLast('/'))
+                                MinimalTextControl(label, accessibilityLabel = "祖先目录：$label",
+                                    emphasized = index == appState.webDavPathStack.lastIndex,
+                                    onClick = { onNavigateWebDavAncestor(index) })
+                            }
+                        }
+                        Text(decodedPath.ifEmpty { "/" }, style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.fillMaxWidth().heightIn(max = 68.dp).verticalScroll(rememberScrollState())
+                                .padding(horizontal = 16.dp, vertical = 4.dp))
+                        HairlineDivider()
+                        when {
+                            appState.isWebDavLoading -> Text("正在读取目录…", modifier = Modifier.padding(16.dp))
+                            appState.webDavError != null -> MinimalEmptyState(
+                                title = "无法读取网盘目录",
+                                subtitle = appState.webDavError.orEmpty(),
+                                actionLabel = "重试",
+                                onAction = onRefreshWebDav
+                            )
+                            webDavDirectories.isEmpty() && webDavMedia.isEmpty() -> MinimalEmptyState(
+                                title = if (unfilteredRemote.isEmpty()) "当前目录为空" else "暂无匹配文件",
+                                subtitle = "可调整搜索或筛选，或返回上一级目录。"
+                            )
+                            else -> LazyColumn(
+                                modifier = Modifier.fillMaxSize(),
+                                contentPadding = PaddingValues(start = 20.dp, end = 8.dp, bottom = 16.dp)
+                            ) {
+                                items(webDavDirectories, key = { "directory:${activeSource.id}:${it.path}" }) { entry ->
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth().clickable(role = Role.Button) {
+                                            onOpenWebDavDirectory(entry.path)
+                                        }.padding(vertical = 12.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Icon(Icons.Rounded.Folder, null, tint = colors.textSecondary, modifier = Modifier.size(24.dp))
+                                        Spacer(Modifier.width(12.dp))
+                                        Text(entry.name, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+                                    }
+                                    HairlineDivider()
+                                }
+                                items(webDavMedia, key = { "media:${activeSource.id}:${it.uri}" }) { item ->
+                                    val id = appState.aliases[item.uri] ?: item.uri
+                                    MediaListRow(
+                                        item = item,
+                                        isPrimary = item.uri == primaryUri,
+                                        isInOverlay = item.uri in overlayUris,
+                                        isPlaying = item.uri in playback.playingUris,
+                                        selectionMode = selectionMode,
+                                        isSelected = item.uri in selectedUris,
+                                        stat = getStatFor(item.uri),
+                                        isFavorite = id in appState.favoriteUris,
+                                        isExcludedFromRecommend = id in appState.excludedRecommendUris,
+                                        tags = appState.tagsByUri[id].orEmpty(),
+                                        onClick = { if (selectionMode) toggleSelectUri(item.uri) else onMediaClick(item, webDavMedia) },
+                                        onLongClick = { if (selectionMode) toggleSelectUri(item.uri) else startMultiSelect(item.uri) },
+                                        onPlayAsAudioPrimary = { onPlayAsAudioPrimary(item, webDavMedia) },
+                                        onAddOverlay = { onAddOverlay(item, webDavMedia) },
+                                        onAddToPlaylist = { playlistPickerUris = listOf(item.uri) },
+                                        onToggleFavorite = { onToggleFavorite(item.uri) },
+                                        onOpenTagEditor = { tagEditorMedia = item },
+                                        onToggleExclude = { onToggleExcludeMedia(item.uri) },
+                                        onRemoveFromPlaylist = null
+                                    )
+                                    HairlineDivider()
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        }
+
+        if (selectionMode && selectedItems.isNotEmpty()) {
+            val selectedCanonicals = remember(selectedItems, appState.aliases) {
+                selectedItems.map { appState.aliases[it.uri] ?: it.uri }
+            }
+            val allFavorited = selectedCanonicals.all { it in appState.favoriteUris }
+            val allExcluded = selectedCanonicals.all { it in appState.excludedRecommendUris }
+            val batchUris = remember(selectedItems) { selectedItems.map { it.uri } }
+            val activePlaylist = if (appState.libraryTab == LibraryTab.PLAYLISTS) selectedPlaylist else null
+
+            HairlineDivider()
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(colors.background)
+                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                BatchBarAction(
+                    icon = Icons.Rounded.PlayArrow,
+                    label = "队列播放",
+                    modifier = Modifier.weight(1f),
+                    onClick = {
+                        onPlayAsAudioPrimary(selectedItems.first(), selectedItems)
+                        selectedUris = emptySet()
+                    }
+                )
+                BatchBarAction(
+                    icon = Icons.Rounded.LibraryAdd,
+                    label = "同步混播",
+                    modifier = Modifier.weight(1f),
+                    onClick = {
+                        onAddOverlaysBatch(selectedItems)
+                        selectedUris = emptySet()
+                    }
+                )
+                BatchBarAction(
+                    icon = Icons.AutoMirrored.Rounded.PlaylistAdd,
+                    label = "加入歌单",
+                    modifier = Modifier.weight(1f),
+                    onClick = { playlistPickerUris = batchUris }
+                )
+                Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.Center) {
+                    BatchBarAction(
+                        icon = Icons.Rounded.MoreVert,
+                        label = "更多",
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = { batchMoreMenuExpanded = true }
+                    )
+                    DropdownMenu(
+                        expanded = batchMoreMenuExpanded,
+                        onDismissRequest = { batchMoreMenuExpanded = false },
+                        containerColor = colors.background
+                    ) {
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    if (allFavorited) "批量取消收藏（${selectedItems.size}）" else "批量加入收藏（${selectedItems.size}）",
+                                    color = colors.textPrimary
+                                )
+                            },
+                            onClick = {
+                                batchMoreMenuExpanded = false
+                                onSetFavoritesBatch(batchUris, !allFavorited)
+                                selectedUris = emptySet()
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("批量添加标签（${selectedItems.size}）", color = colors.textPrimary) },
+                            onClick = {
+                                batchMoreMenuExpanded = false
+                                batchTagUris = batchUris
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    if (allExcluded) "批量恢复参与推荐（${selectedItems.size}）" else "批量排除在推荐外（${selectedItems.size}）",
+                                    color = colors.textPrimary
+                                )
+                            },
+                            onClick = {
+                                batchMoreMenuExpanded = false
+                                onSetExcludeMediaBatch(batchUris, !allExcluded)
+                                selectedUris = emptySet()
+                            }
+                        )
+                        if (activePlaylist != null) {
+                            DropdownMenuItem(
+                                text = { Text("从当前歌单移出（${selectedItems.size}）", color = colors.boostWarning) },
+                                onClick = {
+                                    batchMoreMenuExpanded = false
+                                    onRemoveMediaBatchFromPlaylist(activePlaylist.id, batchUris)
+                                    selectedUris = emptySet()
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Under-listened Random Recommendation Card Dialog
+    appState.activeRecommendation?.let { rec ->
+        val st = getStatFor(rec.item.uri)
+        val playHint = if (st == null || st.playCount == 0) "从未听过" else "仅听过 ${st.playCount} 次 · 累计 ${formatDurationMs(st.totalListenMs)}"
+        AlertDialog(
+            onDismissRequest = onDismissRecommendation,
+            containerColor = colors.background,
+            title = { Text("为你推荐 · ${rec.scopeLabel}", style = MaterialTheme.typography.titleMedium, color = colors.textPrimary) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(rec.item.title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = colors.textPrimary)
+                    Text(
+                        text = listOfNotNull(
+                            rec.item.formatLabel.takeIf { it.isNotBlank() },
+                            rec.item.folderName.takeIf { it.isNotBlank() },
+                            rec.item.durationMs.takeIf { it > 0L }?.let(::formatDurationMs),
+                            playHint
+                        ).joinToString(" · "),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.textSecondary
+                    )
+                    (playbackError ?: appState.recommendationStatus)?.let {
+                        Text(it, color = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+                    }
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        MinimalActionChip(
+                            label = if (rec.item.kind == MediaKind.VIDEO) "播放视频" else "主轨播放",
+                            selected = true,
+                            compact = true,
+                            onClick = {
+                                onPlayRecommendation(false)
+                            }
+                        )
+                        MinimalActionChip(
+                            label = "+ 叠加播放",
+                            compact = true,
+                            onClick = {
+                                onPlayRecommendation(true)
+                            }
+                        )
+                        MinimalActionChip(
+                            label = "换一首",
+                            compact = true,
+                            onClick = onRerollRecommendation
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = onDismissRecommendation) {
+                    Text("关闭", color = colors.textSecondary)
+                }
+            }
+        )
+    }
+
+    if (showStatsDialog) {
+        val overview = remember(appState.allMedia, appState.remoteMedia, appState.mediaStats, appState.folderMembers, appState.folders) {
+            statsOverview()
+        }
+        var statsTab by remember { mutableStateOf(0) }
+        AlertDialog(
+            onDismissRequest = { showStatsDialog = false },
+            containerColor = colors.background,
+            title = { Text("收听统计概览") },
+            text = {
+                LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    item {
+                        Text("范围：当前可访问的本地文件和已收录的网盘文件")
+                        Text("${overview.totalFiles} 个文件 · ${overview.listenedFiles} 个曾计次")
+                        Text("累计收听 ${formatDurationMs(overview.totalListenMs)} · 有效播放 ${overview.totalPlays} 次")
+                        Text("有声音输出时累计收听时长。每次播放累计可听满 30 秒后计一次。")
+                        FlowRow(Modifier.selectableGroup()) {
+                            MinimalActionChip("单文件", selected = statsTab == 0, selectionRole = Role.Tab, onClick = { statsTab = 0 })
+                            MinimalActionChip("文件夹", selected = statsTab == 1, selectionRole = Role.Tab, onClick = { statsTab = 1 })
+                        }
+                        HairlineDivider()
+                    }
+                    if (statsTab == 0) {
+                        item { Text("按收听时长排名 · 前 15 个") }
+                        if (overview.topMedia.isEmpty()) item { Text("暂无收听记录。") }
+                        items(overview.topMedia.take(15), key = { it.uri }) { media ->
+                            val stat = getStatFor(media.uri)
+                            Text(media.title, fontWeight = FontWeight.Medium)
+                            Text("有效播放 ${stat?.playCount ?: 0} 次 · ${formatDurationMs(stat?.totalListenMs ?: 0L)}")
+                            HairlineDivider()
+                        }
+                    } else {
+                        if (overview.folders.isEmpty()) item { Text("暂无可统计的文件夹。") }
+                        items(overview.folders, key = { it.folderPath }) { folder ->
+                            Text(folder.folderName, fontWeight = FontWeight.Medium)
+                            Text("已计次文件 ${folder.listenedFiles}/${folder.totalFiles} · ${folder.totalPlays} 次 · ${formatDurationMs(folder.totalListenMs)}")
+                            HairlineDivider()
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { showStatsDialog = false }) { Text("关闭") } }
+        )
+    }
+
+    if (showWebDavEditor) {
+        WebDavSourceDialog(webDavToEdit, webDavCredentialNeedsEntry, onSaveWebDavSource, onTestWebDavSource) {
+            showWebDavEditor = false
+            webDavToEdit = null
+        }
+    }
+    webDavToDelete?.let { source ->
+        AlertDialog(
+            onDismissRequest = { webDavToDelete = null },
+            title = { Text("删除服务器？") },
+            text = { Text("将移除「${source.name}」及其保存的凭据。引用此服务器的曲目将不可用。") },
+            confirmButton = { TextButton(onClick = { webDavToDelete = null; onDeleteWebDavSource(source.id) }) { Text("删除") } },
+            dismissButton = { TextButton(onClick = { webDavToDelete = null }) { Text("取消") } }
+        )
+    }
+
+    val liveMediaUris = remember(appState.allMedia, appState.remoteMedia) {
+        appState.allMedia.mapTo(hashSetOf()) { it.uri }.apply { addAll(appState.remoteMedia.keys) }
+    }
+    LaunchedEffect(liveMediaUris) {
+        if (tagEditorMedia?.uri?.let { it !in liveMediaUris } == true) tagEditorMedia = null
+        playlistPickerUris?.let { uris ->
+            val kept = uris.filter { it in liveMediaUris }
+            if (kept.isEmpty()) playlistPickerUris = null else if (kept.size != uris.size) playlistPickerUris = kept
+        }
+        batchTagUris?.let { uris ->
+            val kept = uris.filter { it in liveMediaUris }
+            if (kept.isEmpty()) batchTagUris = null else if (kept.size != uris.size) batchTagUris = kept
+        }
+    }
+    tagEditorMedia?.takeIf { it.uri in liveMediaUris }?.let { media ->
+        val canonical = appState.aliases[media.uri] ?: media.uri
+        val currentTags = appState.tagsByUri[canonical].orEmpty()
+        var newTag by remember(media.uri) { mutableStateOf("") }
+        var renameTag by remember(media.uri) { mutableStateOf<String?>(null) }
+
+        AlertDialog(
+            modifier = Modifier.imePadding(),
+            onDismissRequest = { tagEditorMedia = null },
+            containerColor = colors.background,
+            title = { Text("标签管理 · ${media.title}", style = MaterialTheme.typography.titleMedium, color = colors.textPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        OutlinedTextField(
+                            value = newTag,
+                            onValueChange = { newTag = it },
+                            placeholder = { Text("如：声优名 / 耳语 / 助眠") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                        MinimalActionChip(
+                            label = if (renameTag == null) "添加" else "重命名",
+                            selected = true,
+                            compact = true,
+                            onClick = {
+                                if (newTag.isNotBlank()) {
+                                    val old = renameTag
+                                    if (old == null) onAddTag(media.uri, newTag) else onRenameTag(old, newTag)
+                                    renameTag = null
+                                    newTag = ""
+                                }
+                            }
+                        )
+                    }
+                    if (currentTags.isNotEmpty()) {
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            currentTags.forEach { tag ->
+                                MinimalTextControl("#$tag", accessibilityLabel = "重命名标签 $tag", onClick = {
+                                    renameTag = tag
+                                    newTag = tag
+                                })
+                                MinimalIconButton(Icons.Rounded.Close, "从当前文件移除标签 $tag", onClick = {
+                                    if (renameTag == tag) { renameTag = null; newTag = "" }
+                                    onRemoveTag(media.uri, tag)
+                                })
+                            }
+                        }
+                    } else {
+                        Text("暂无标签，添加后可在曲库顶部一键按标签筛选。", style = MaterialTheme.typography.bodySmall, color = colors.textSecondary)
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { tagEditorMedia = null }) {
+                    Text("完成", color = colors.textPrimary)
+                }
+            }
+        )
+    }
+
+    batchTagUris?.let { targetUris ->
+        var tagInput by remember(targetUris) { mutableStateOf("") }
+        AlertDialog(
+            modifier = Modifier.imePadding(),
+            onDismissRequest = { batchTagUris = null },
+            containerColor = colors.background,
+            title = { Text("批量添加标签（${targetUris.size} 项）", style = MaterialTheme.typography.titleMedium, color = colors.textPrimary) },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(
+                        value = tagInput,
+                        onValueChange = { tagInput = it },
+                        placeholder = { Text("输入新标签，如：声优名 / 耳语 / 助眠") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    if (allTags.isNotEmpty()) {
+                        Text("或点击已有标签快速添加", style = MaterialTheme.typography.bodySmall, color = colors.textSecondary)
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            allTags.forEach { existing ->
+                                MinimalActionChip(
+                                    label = "#$existing",
+                                    compact = true,
+                                    onClick = {
+                                        onAddTagBatch(targetUris, existing)
+                                        batchTagUris = null
+                                        selectedUris = emptySet()
+                                    }
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = tagInput.isNotBlank(),
+                    onClick = {
+                        onAddTagBatch(targetUris, tagInput)
+                        batchTagUris = null
+                        selectedUris = emptySet()
+                    }
+                ) {
+                    Text("确定添加", color = colors.textPrimary)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { batchTagUris = null }) {
+                    Text("取消", color = colors.textSecondary)
+                }
+            }
+        )
+    }
+
+    val playlistToRename = appState.playlists.firstOrNull { it.id == renamePlaylistId }
+    if (playlistToRename != null) {
+        PlaylistNameDialog(
+            originalName = playlistToRename.name,
+            onDismiss = { renamePlaylistId = null },
+            onSave = { name -> onRenamePlaylist(playlistToRename.id, name) }
+        )
+    }
+
+    if (showCreatePlaylistDialog) {
+        PlaylistNameDialog(
+            onDismiss = {
+                showCreatePlaylistDialog = false
+                pendingPlaylistMediaUris = emptyList()
+            },
+            onSave = { name ->
+                val err = onCreatePlaylist(name, pendingPlaylistMediaUris)
+                if (err == null) selectedUris = emptySet()
+                err
+            }
+        )
+    }
+
+    playlistPickerUris?.takeIf { it.isNotEmpty() }?.let { targetUris ->
+        AlertDialog(
+            onDismissRequest = { playlistPickerUris = null },
+            containerColor = colors.background,
+            title = {
+                Text(
+                    if (targetUris.size > 1) "添加到歌单（已选 ${targetUris.size} 项）" else "添加到歌单",
+                    color = colors.textPrimary
+                )
+            },
+            text = {
+                LazyColumn(modifier = Modifier.heightIn(max = 320.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    if (appState.playlists.isEmpty()) item {
+                        Text("暂无歌单，请先创建一个新歌单。", style = MaterialTheme.typography.bodySmall, color = colors.textSecondary)
+                    } else items(appState.playlists, key = { it.id }) { pl ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .sizeIn(minHeight = 48.dp)
+                                .clickable(role = Role.Button) {
+                                    onAddMediaToPlaylist(pl.id, targetUris)
+                                    playlistPickerUris = null
+                                    selectedUris = emptySet()
+                                }
+                                .padding(horizontal = 10.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(Icons.Rounded.Add, null, tint = colors.textSecondary, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Text(pl.name, style = MaterialTheme.typography.bodyMedium, color = colors.textPrimary)
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    pendingPlaylistMediaUris = targetUris
+                    playlistPickerUris = null
+                    showCreatePlaylistDialog = true
+                }) {
+                    Text("新建歌单", color = colors.textPrimary)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { playlistPickerUris = null }) {
+                    Text("关闭", color = colors.textSecondary)
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun WebDavSourceDialog(
+    original: WebDavSource?,
+    credentialNeedsEntry: suspend (WebDavSource) -> Boolean,
+    onSave: suspend (WebDavSource) -> String?,
+    onTest: suspend (WebDavSource) -> String,
+    onDismiss: () -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    val draftId = remember(original?.id) { original?.id ?: java.util.UUID.randomUUID().toString() }
+    var name by remember { mutableStateOf(original?.name.orEmpty()) }
+    var baseUrl by remember { mutableStateOf(original?.baseUrl ?: "https://") }
+    var username by remember { mutableStateOf(original?.username.orEmpty()) }
+    var password by remember { mutableStateOf("") }
+    var rootPath by remember { mutableStateOf(original?.rootPath ?: "/") }
+    var allowInsecure by remember { mutableStateOf(original?.allowInsecureHttp == true) }
+    var missingPassword by remember { mutableStateOf(false) }
+    var busy by remember { mutableStateOf(false) }
+    var addressError by remember { mutableStateOf<String?>(null) }
+    var pathError by remember { mutableStateOf<String?>(null) }
+    var message by remember { mutableStateOf<String?>(null) }
+    val usesHttp = baseUrl.trim().startsWith("http://", ignoreCase = true)
+
+    LaunchedEffect(original) { missingPassword = original?.let { credentialNeedsEntry(it) } == true }
+
+    fun validate(): WebDavSource? {
+        val draft = WebDavSource(draftId, name.trim().ifBlank { "WebDAV" }, baseUrl.trim().trimEnd('/'),
+            username.trim(), password, rootPath.trim().ifBlank { "/" },
+            allowInsecureHttp = usesHttp && allowInsecure, credentialRef = original?.credentialRef)
+        addressError = if (usesHttp && !allowInsecure) "请明确允许 HTTP 后再继续"
+            else runCatching { WebDavClient.validateSource(draft.copy(rootPath = "/")) }.exceptionOrNull()
+                ?.let { "请输入有效的 WebDAV 地址（协议、主机、端口与路径）" }
+        pathError = if (addressError == null) runCatching { WebDavClient.validateSource(draft) }.exceptionOrNull()
+            ?.let { "请输入服务器根目录内的子目录路径" } else null
+        message = null
+        if (draft.password.isEmpty() && original?.credentialRef != null &&
+            (missingPassword || draft.baseUrl != original.baseUrl || draft.username != original.username ||
+                draft.rootPath != original.rootPath)
+        ) message = "请重新输入 WebDAV 密码"
+        return draft.takeIf { addressError == null && pathError == null && message == null }
+    }
+
+    fun submit(save: Boolean) {
+        val draft = validate() ?: return
+        busy = true
+        scope.launch {
+            try {
+                if (save) {
+                    message = onSave(draft)
+                    if (message == null) { password = ""; onDismiss() }
+                } else message = onTest(draft)
+            } finally { busy = false }
+        }
+    }
+
+    AlertDialog(
+        modifier = Modifier.imePadding(),
+        onDismissRequest = { if (!busy) { password = ""; onDismiss() } },
+        title = { Text(if (original == null) "添加 WebDAV 服务器" else "编辑 WebDAV 服务器") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(name, { name = it }, label = { Text("名称") }, singleLine = true, enabled = !busy, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(baseUrl, { baseUrl = it; addressError = null }, label = { Text("WebDAV 地址") },
+                    isError = addressError != null, supportingText = addressError?.let { error -> { Text(error) } },
+                    singleLine = true, enabled = !busy, modifier = Modifier.fillMaxWidth())
+                if (usesHttp) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(allowInsecure, { allowInsecure = it; addressError = null }, enabled = !busy)
+                        Text("允许此服务器使用 HTTP")
+                    }
+                    Text("HTTP 会以明文传输账号、密码和文件。仅在信任的局域网启用。")
+                }
+                OutlinedTextField(username, { username = it }, label = { Text("账号（可选）") }, singleLine = true, enabled = !busy, modifier = Modifier.fillMaxWidth())
+                SecureInput(password, { password = it; message = null }, when {
+                    missingPassword -> "重新输入密码"
+                    original?.credentialRef != null -> "密码（留空保留）"
+                    else -> "密码（可选）"
+                }, enabled = !busy)
+                OutlinedTextField(rootPath, { rootPath = it; pathError = null }, label = { Text("子目录路径") },
+                    isError = pathError != null, supportingText = pathError?.let { error -> { Text(error) } },
+                    singleLine = true, enabled = !busy, modifier = Modifier.fillMaxWidth())
+                if (busy) Text("正在处理…")
+                message?.let { Text(it, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }) }
+                TextButton(enabled = !busy, onClick = { submit(false) }) { Text("测试连接") }
+            }
+        },
+        confirmButton = { TextButton(enabled = !busy, onClick = { submit(true) }) { Text("保存并连接") } },
+        dismissButton = { TextButton(enabled = !busy, onClick = { password = ""; onDismiss() }) { Text("取消") } }
+    )
+}
+
+@Composable
+private fun PlaylistNameDialog(
+    originalName: String? = null,
+    onDismiss: () -> Unit,
+    onSave: suspend (String) -> String?
+) {
+    val scope = rememberCoroutineScope()
+    var name by remember(originalName) { mutableStateOf(originalName.orEmpty()) }
+    var saving by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    AlertDialog(
+        modifier = Modifier.imePadding(),
+        onDismissRequest = { if (!saving) onDismiss() },
+        title = { Text(if (originalName == null) "新建歌单" else "重命名歌单") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                OutlinedTextField(name, { name = it; error = null },
+                    label = { Text("歌单名称") }, singleLine = true, enabled = !saving, modifier = Modifier.fillMaxWidth())
+                (if (saving) "正在保存…" else error)?.let {
+                    Text(it, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(enabled = !saving && name.isNotBlank(), onClick = {
+                saving = true
+                scope.launch {
+                    try {
+                        error = onSave(name)
+                        if (error == null) onDismiss()
+                    } finally { saving = false }
+                }
+            }) { Text("保存") }
+        },
+        dismissButton = { TextButton(enabled = !saving, onClick = onDismiss) { Text("取消") } }
+    )
+}
+
+@Composable
+private fun BatchBarAction(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val colors = AnMusicColors.current
+    Column(
+        modifier = modifier
+            .sizeIn(minHeight = 52.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(role = Role.Button, onClick = onClick)
+            .padding(vertical = 6.dp, horizontal = 4.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = colors.textPrimary,
+            modifier = Modifier.size(20.dp)
+        )
+        Spacer(modifier = Modifier.height(2.dp))
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = colors.textPrimary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@Composable
+private fun MediaListContent(
+    items: List<LocalMediaItem>,
+    primaryUri: String?,
+    overlayUris: Set<String>,
+    playingUris: Set<String>,
+    selectionMode: Boolean,
+    selectedUris: Set<String>,
+    appState: AppUiState,
+    getStatFor: (String) -> MediaStat?,
+    emptyTitle: String,
+    emptySubtitle: String,
+    emptyAction: String? = null,
+    onEmptyAction: (() -> Unit)? = null,
+    onMediaClick: (LocalMediaItem) -> Unit,
+    onMediaLongClick: (LocalMediaItem) -> Unit,
+    onPlayAsAudioPrimary: (LocalMediaItem) -> Unit,
+    onAddOverlay: (LocalMediaItem) -> Unit,
+    onAddToPlaylistRequest: (LocalMediaItem) -> Unit,
+    onToggleFavorite: (String) -> Unit,
+    onOpenTagEditor: (LocalMediaItem) -> Unit,
+    onToggleExcludeMedia: (String) -> Unit,
+    onRemoveFromCurrentPlaylist: ((LocalMediaItem) -> Unit)? = null
+) {
+    if (items.isEmpty()) {
+        MinimalEmptyState(
+            title = emptyTitle,
+            subtitle = emptySubtitle,
+            actionLabel = emptyAction,
+            onAction = onEmptyAction
+        )
+        return
+    }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(start = 20.dp, end = 8.dp, top = 4.dp, bottom = 16.dp)
+    ) {
+        items(items, key = { it.id + "_" + it.uri }) { item ->
+            val canonical = appState.aliases[item.uri] ?: item.uri
+            MediaListRow(
+                item = item,
+                isPrimary = item.uri == primaryUri,
+                isInOverlay = item.uri in overlayUris,
+                isPlaying = item.uri in playingUris,
+                selectionMode = selectionMode,
+                isSelected = item.uri in selectedUris,
+                stat = getStatFor(item.uri),
+                isFavorite = canonical in appState.favoriteUris,
+                isExcludedFromRecommend = canonical in appState.excludedRecommendUris,
+                tags = appState.tagsByUri[canonical].orEmpty(),
+                onClick = { onMediaClick(item) },
+                onLongClick = { onMediaLongClick(item) },
+                onPlayAsAudioPrimary = { onPlayAsAudioPrimary(item) },
+                onAddOverlay = { onAddOverlay(item) },
+                onAddToPlaylist = { onAddToPlaylistRequest(item) },
+                onToggleFavorite = { onToggleFavorite(item.uri) },
+                onOpenTagEditor = { onOpenTagEditor(item) },
+                onToggleExclude = { onToggleExcludeMedia(item.uri) },
+                onRemoveFromPlaylist = onRemoveFromCurrentPlaylist?.let { cb -> { cb(item) } }
+            )
+            HairlineDivider(modifier = Modifier.padding(end = 12.dp))
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun MediaListRow(
+    item: LocalMediaItem,
+    isPrimary: Boolean,
+    isInOverlay: Boolean,
+    isPlaying: Boolean,
+    selectionMode: Boolean,
+    isSelected: Boolean,
+    stat: MediaStat?,
+    isFavorite: Boolean,
+    isExcludedFromRecommend: Boolean,
+    tags: List<String>,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit,
+    onPlayAsAudioPrimary: () -> Unit,
+    onAddOverlay: () -> Unit,
+    onAddToPlaylist: () -> Unit,
+    onToggleFavorite: () -> Unit,
+    onOpenTagEditor: () -> Unit,
+    onToggleExclude: () -> Unit,
+    onRemoveFromPlaylist: (() -> Unit)?
+) {
+    val colors = AnMusicColors.current
+    var menuExpanded by remember { mutableStateOf(false) }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(if (selectionMode && isSelected) colors.surface else colors.background)
+            .semantics {
+                if (selectionMode) {
+                    stateDescription = if (isSelected) "已选中" else "未选中"
+                } else if (isPlaying) {
+                    stateDescription = "播放中"
+                }
+            }
+            .combinedClickable(
+                role = if (selectionMode) Role.Checkbox else Role.Button,
+                onClickLabel = when {
+                    selectionMode -> if (isSelected) "取消选中 ${item.title}" else "选中 ${item.title}"
+                    item.kind == MediaKind.VIDEO -> "播放视频 ${item.title}"
+                    else -> "在主播放器播放 ${item.title}"
+                },
+                onLongClickLabel = "多选 ${item.title}",
+                onClick = onClick,
+                onLongClick = onLongClick
+            )
+            .padding(vertical = 8.dp, horizontal = if (selectionMode) 4.dp else 0.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        if (selectionMode) {
+            Box(
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(if (isSelected) colors.accent else colors.background)
+                    .then(
+                        if (!isSelected) Modifier.border(BorderStroke(1.5.dp, colors.divider), RoundedCornerShape(10.dp))
+                        else Modifier
+                    ),
+                contentAlignment = Alignment.Center
+            ) {
+                if (isSelected) {
+                    Icon(
+                        imageVector = Icons.Rounded.Check,
+                        contentDescription = null,
+                        tint = colors.onAccent,
+                        modifier = Modifier.size(19.dp)
+                    )
+                }
+            }
+        } else {
+            Box(
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(if (isPrimary) colors.accent else colors.surface),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = if (item.kind == MediaKind.VIDEO) Icons.Rounded.PlayArrow else Icons.Rounded.MusicNote,
+                    contentDescription = null,
+                    tint = if (isPrimary) colors.onAccent else colors.textSecondary,
+                    modifier = Modifier.size(19.dp)
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.width(12.dp))
+
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .semantics(mergeDescendants = true) {}
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (isFavorite) {
+                    Icon(
+                        imageVector = Icons.Rounded.Star,
+                        contentDescription = "已收藏",
+                        tint = colors.accent,
+                        modifier = Modifier.size(13.dp).padding(end = 3.dp)
+                    )
+                }
+                Text(
+                    text = item.title,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = if (isPrimary) FontWeight.SemiBold else FontWeight.Medium,
+                    color = colors.textPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Spacer(modifier = Modifier.height(2.dp))
+            val playBadge = when (val c = stat?.playCount ?: 0) {
+                0 -> "未听"
+                else -> "${c}次"
+            }
+            val parts = buildList {
+                if (item.formatLabel.isNotBlank()) add(item.formatLabel)
+                if (item.durationMs > 0L) add(formatDurationMs(item.durationMs))
+                add(playBadge)
+                if (tags.isNotEmpty()) add("#${tags.first()}")
+            }
+            Text(
+                text = parts.joinToString(" · "),
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.textSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+
+        if (!selectionMode) {
+            MinimalIconButton(
+                icon = Icons.Rounded.Add,
+                contentDescription = if (item.kind == MediaKind.VIDEO) {
+                    "仅提取声音加入混音台同步播放：${item.title}"
+                } else {
+                    "加入混音台同步播放：${item.title}"
+                },
+                tint = if (isInOverlay) colors.accent else colors.textSecondary,
+                containerColor = if (isInOverlay) colors.accentSubtle else androidx.compose.ui.graphics.Color.Transparent,
+                stateDescriptionText = if (isInOverlay) "已在混音台" else null,
+                onClick = onAddOverlay
+            )
+
+            Box {
+                MinimalIconButton(
+                    icon = Icons.Rounded.MoreVert,
+                    contentDescription = "更多操作：${item.title}",
+                    onClick = { menuExpanded = true }
+                )
+                DropdownMenu(
+                    expanded = menuExpanded,
+                    onDismissRequest = { menuExpanded = false },
+                    containerColor = colors.background
+                ) {
+                    if (item.kind == MediaKind.VIDEO) {
+                        DropdownMenuItem(
+                            text = { Text("播放视频（后台音频不停）", color = colors.textPrimary) },
+                            onClick = { menuExpanded = false; onClick() }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("以纯音频加入主播放器", color = colors.textPrimary) },
+                            onClick = { menuExpanded = false; onPlayAsAudioPrimary() }
+                        )
+                    } else {
+                        DropdownMenuItem(
+                            text = { Text("在主播放器播放", color = colors.textPrimary) },
+                            onClick = { menuExpanded = false; onPlayAsAudioPrimary() }
+                        )
+                    }
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                if (item.kind == MediaKind.VIDEO) "仅取声音加入混音台同步播放" else "加入混音台同步播放",
+                                color = colors.textPrimary
+                            )
+                        },
+                        onClick = { menuExpanded = false; onAddOverlay() }
+                    )
+                    DropdownMenuItem(
+                        text = { Text(if (isFavorite) "取消收藏" else "加入收藏", color = colors.textPrimary) },
+                        onClick = { menuExpanded = false; onToggleFavorite() }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("管理标签", color = colors.textPrimary) },
+                        onClick = { menuExpanded = false; onOpenTagEditor() }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("添加到歌单", color = colors.textPrimary) },
+                        onClick = { menuExpanded = false; onAddToPlaylist() }
+                    )
+                    DropdownMenuItem(
+                        text = { Text(if (isExcludedFromRecommend) "恢复参与少听推荐" else "不参与少听推荐", color = colors.textPrimary) },
+                        onClick = { menuExpanded = false; onToggleExclude() }
+                    )
+                    if (onRemoveFromPlaylist != null) {
+                        DropdownMenuItem(
+                            text = { Text("从当前歌单移除", color = colors.boostWarning) },
+                            onClick = { menuExpanded = false; onRemoveFromPlaylist() }
+                        )
+                    }
+                }
+            }
+        }
+    }
+}

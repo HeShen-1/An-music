@@ -1,0 +1,113 @@
+package com.anmusic.player.data
+
+import com.anmusic.player.model.WebDavSource
+import okhttp3.Call
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import java.io.IOException
+import java.util.concurrent.TimeUnit
+
+internal object DavTransport {
+    internal val client = OkHttpClient.Builder()
+        .followRedirects(false).followSslRedirects(false)
+        .retryOnConnectionFailure(false)
+        .connectTimeout(10, TimeUnit.SECONDS).readTimeout(20, TimeUnit.SECONDS)
+        .addInterceptor { chain ->
+            var request = chain.request()
+            val policy = requireNotNull(request.tag(Policy::class.java))
+            var mayAuthorize = true
+            var hops = 0
+            while (true) {
+                val response = chain.proceed(request)
+                if (response.code !in redirectCodes) return@addInterceptor response
+                response.use {
+                    if (++hops > 5) throw IOException("重定向次数过多")
+                    val location = it.header("Location") ?: throw IOException("缺少重定向地址")
+                    val next = request.url.resolve(location) ?: throw IOException("无效的重定向地址")
+                    requireSafeUrl(next)
+                    checkRedirect(request.url, next)
+                    mayAuthorize = mayAuthorize && inScope(policy.source, next)
+                    if (policy.listing && !inScope(policy.source, next)) throw IOException("目录重定向超出范围")
+                    val builder = request.newBuilder().url(next).removeHeader("Authorization")
+                    request = (if (mayAuthorize) authorized(builder, policy.source, next) else builder).build()
+                }
+            }
+            @Suppress("UNREACHABLE_CODE")
+            error("redirect loop")
+        }.build()
+    private val redirectCodes = setOf(301, 302, 303, 307, 308)
+    private data class Policy(val source: WebDavSource, val listing: Boolean)
+
+    internal fun checkRedirect(from: HttpUrl, to: HttpUrl) {
+        if (from.isHttps && !to.isHttps) throw IOException("禁止 HTTPS 降级")
+    }
+
+    private fun requireSafeUrl(url: HttpUrl) {
+        require(url.encodedUsername.isEmpty() && url.encodedPassword.isEmpty() && url.fragment == null)
+        require(url.pathSegments.none { '/' in it || '\\' in it || it.any(Char::isISOControl) || it == "." || it == ".." })
+    }
+
+    fun collection(base: String, path: String): HttpUrl {
+        val url = base.trim().toHttpUrl()
+        requireSafeUrl(url)
+        require(url.query == null)
+        val b = url.newBuilder()
+        if (path.trim('/').isNotEmpty()) b.addEncodedPathSegments(path.trim('/'))
+        val result = b.build()
+        requireSafeUrl(result)
+        return if (result.encodedPath.endsWith('/')) result else result.newBuilder().addPathSegment("").build()
+    }
+
+    fun validate(source: WebDavSource) {
+        require(source.id.isNotBlank() && source.id != "." && source.id != ".." && '/' !in source.id)
+        val root = collection(source.baseUrl, source.rootPath)
+        require(root.isHttps || source.allowInsecureHttp) { "HTTP 需要明确授权" }
+        require(within(collection(source.baseUrl, "/"), root))
+    }
+
+    private fun within(root: HttpUrl, url: HttpUrl): Boolean {
+        val segments = root.pathSegments.dropLastWhile(String::isEmpty)
+        return root.scheme == url.scheme && root.host == url.host && root.port == url.port &&
+            url.pathSegments.take(segments.size) == segments
+    }
+
+    fun inScope(source: WebDavSource, url: HttpUrl): Boolean = runCatching {
+        requireSafeUrl(url)
+        validate(source)
+        within(collection(source.baseUrl, source.rootPath), url)
+    }.getOrDefault(false)
+
+    private fun authorized(builder: Request.Builder, source: WebDavSource, url: HttpUrl): Request.Builder {
+        builder.removeHeader("Authorization")
+        if (inScope(source, url)) {
+            require(source.credentialRef == null || source.password.isNotEmpty()) { "请重新输入 WebDAV 凭据" }
+            WebDavClient.basicAuthHeader(source.username, source.password)?.let { builder.header("Authorization", it) }
+        }
+        return builder
+    }
+
+    fun call(builder: Request.Builder, source: WebDavSource, url: HttpUrl, listing: Boolean): Call {
+        require(inScope(source, url)) { "WebDAV 地址超出范围或需要 HTTPS" }
+        val request = authorized(builder.url(url), source, url).tag(Policy::class.java, Policy(source, listing)).build()
+        return client.newCall(request).apply { if (listing) timeout().timeout(25, TimeUnit.SECONDS) }
+    }
+
+    fun mediaUri(sourceId: String, encodedPath: String): String =
+        "anmusic-dav://media/" + okhttp3.HttpUrl.Builder().scheme("https").host("media")
+            .addPathSegment(sourceId).addEncodedPathSegments(encodedPath.trimStart('/')).build().encodedPath.trimStart('/')
+
+    fun resolveMedia(uri: String, sources: List<WebDavSource>): Pair<WebDavSource, HttpUrl> {
+        if (uri.startsWith("anmusic-dav://media/")) {
+            val ref = uri.replaceFirst("anmusic-dav://", "https://").toHttpUrl()
+            val source = sources.singleOrNull { it.id == ref.pathSegments.first() } ?: throw IOException("网盘不可用")
+            val path = ref.encodedPathSegments.drop(1).joinToString("/")
+            val url = collection(source.baseUrl, "/").resolve("./" + path) ?: throw IOException("无效路径")
+            require(inScope(source, url))
+            return source to url
+        }
+        val url = uri.toHttpUrl()
+        return (sources.singleOrNull { inScope(it, url) } ?: throw IOException("无法确定网盘来源")) to url
+    }
+}

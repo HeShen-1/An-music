@@ -1,0 +1,146 @@
+package com.anmusic.player
+
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
+import com.anmusic.player.audio.*
+import com.anmusic.player.data.AppPersistenceRepository
+import com.anmusic.player.model.*
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.*
+import org.junit.Assert.*
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+
+class PlaybackBackendTest {
+    @get:Rule val temp = TemporaryFolder()
+
+    @Test fun transientFocusAndAmbiguousRoutesNeverPermitDuckOrPrivatePlayback() {
+        assertFalse(AppAudioFocusCoordinator.shouldDuck(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,ExternalAudioFocusPolicy.DUCK))
+        assertTrue(AppAudioFocusCoordinator.shouldDuck(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK,ExternalAudioFocusPolicy.DUCK))
+        val headphones = AudioDeviceInfo.TYPE_WIRED_HEADPHONES
+        assertEquals(OutputRoute.PRIVATE_HEADSET,AudioOutputGuard.classify(listOf(headphones)))
+        assertEquals(OutputRoute.SPEAKER,AudioOutputGuard.classify(listOf(headphones,AudioDeviceInfo.TYPE_BLE_SPEAKER)))
+        assertEquals(OutputRoute.AMBIGUOUS_EXTERNAL,AudioOutputGuard.classify(listOf(AudioDeviceInfo.TYPE_BLUETOOTH_A2DP)))
+        val request = SpeakerRequest(42,setOf("overlay"))
+        for (route in listOf(OutputRoute.SPEAKER,OutputRoute.AMBIGUOUS_EXTERNAL)) {
+            assertEquals(PlaybackGate.BlockedHeadphonesOnly,AudioOutputGuard.gate(route,SpeakerGuardMode.HEADPHONES_ONLY,request,true))
+            assertEquals(PlaybackGate.RequiresSpeakerConfirmation(request),AudioOutputGuard.gate(route,SpeakerGuardMode.CONFIRM,request))
+            assertEquals(PlaybackGate.Allowed,AudioOutputGuard.gate(route,SpeakerGuardMode.CONFIRM,request,true))
+        }
+    }
+
+    @Test fun pausedServiceMaskSettingsPublishWithoutMixerChanges() = runBlocking {
+        val repo = AppPersistenceRepository(temp.newFolder())
+        repo.load()
+        val paused = MixerUiState()
+        val seen = async(start = CoroutineStart.UNDISPATCHED) { repo.privacyMask.drop(1).first() }
+        repo.update { it.copy(settings = it.settings.copy(privacyMaskTitle = "Private")) }
+        assertEquals("Private",withTimeout(1000) { seen.await() }.title)
+        assertFalse(paused.hasPlayIntent)
+        val main = TrackState("1",true,"",LocalMediaItem("a","a","Paused"))
+        val overlay = main.copy(trackId="2",media=LocalMediaItem("b","b","Audible"),isPrimary=false,isAudible=true,isPlaying=true)
+        assertEquals("Audible",representativeTitle(paused.copy(primaryTrack=main,overlayTracks=listOf(overlay))))
+    }
+
+    @Test fun ledgerUnionsOverlappingChannelsAndCountsNewOccurrences() {
+        val ledger = ListeningLedger()
+        val a = ListeningLedger.Occurrence("main",1,"u")
+        val b = a.copy(trackId="overlay")
+        val next = a.copy(serial=2)
+        ledger.observe(0,0,setOf(a,b),setOf(a,b))
+        ledger.observe(30_250,30_250,setOf(a,b),emptySet())
+        ledger.observe(40_000,40_000,setOf(next),setOf(next))
+        ledger.observe(70_100,70_100,emptySet(),emptySet())
+        val result = ledger.drain().getValue("u")
+        assertEquals(2,result.playCountDelta)
+        assertEquals(60_350L,result.listenMsDelta)
+        assertTrue(ledger.drain().isEmpty())
+    }
+
+    @Test fun shortTransitionsPauseAndSilentIntervals() {
+        val ledger = ListeningLedger()
+        val a = ListeningLedger.Occurrence("p",1,"a")
+        val b = a.copy(serial=2,uri="b")
+        val silent = a.copy(trackId="video",uri="silent")
+        ledger.observe(0,0,setOf(a,silent),setOf(a))
+        assertTrue(ledger.observe(122,122,setOf(b,silent),setOf(b)))
+        ledger.observe(234,234,setOf(b,silent),emptySet())
+        ledger.observe(555,555,emptySet(),emptySet())
+        val delta = ledger.drain()
+        assertEquals(122L,delta["a"]?.listenMsDelta)
+        assertEquals(112L,delta["b"]?.listenMsDelta)
+        assertNull(delta["silent"])
+    }
+
+    @Test fun retriesFailedStatsAndCoalescesPositionsExactlyOnce() = runBlocking {
+        val dir = temp.newFolder()
+        val repo = AppPersistenceRepository(dir)
+        repo.load()
+        val obstacle = File(dir,"anmusic_state_v1.tmp")
+        assertTrue(obstacle.mkdir())
+        val ack = CompletableDeferred<Unit>()
+        repo.enqueuePlayback(mapOf("u" to 4000L),mapOf("u" to AppPersistenceRepository.StatDelta(1,31_000,80))) { ack.complete(Unit) }
+        delay(400)
+        assertTrue(repo.load().mediaStats.isEmpty())
+        repo.enqueuePlayback(mapOf("u" to 5000L),mapOf("u" to AppPersistenceRepository.StatDelta(0,99,81)))
+        obstacle.delete()
+        withTimeout(6000) { ack.await() }
+        val state = AppPersistenceRepository(dir).load()
+        assertEquals(1,state.mediaStats["u"]?.playCount)
+        assertEquals(31_099L,state.mediaStats["u"]?.totalListenMs)
+        assertEquals(5000L,state.resumePositionsMs["u"])
+    }
+
+    @Test fun periodicStatsAndPositionsUseOneRevisionBoundCheckpoint() = runBlocking {
+        val dir = temp.newFolder()
+        val repo = AppPersistenceRepository(dir)
+        repo.saveResumePosition("a",2000)
+        val main = File(dir,"anmusic_state_v1.json")
+        val before = main.readText()
+        val ack = CompletableDeferred<Unit>()
+        repo.enqueuePlayback(mapOf("a" to 4000L),mapOf("a" to AppPersistenceRepository.StatDelta(1,30000,1))) { ack.complete(Unit) }
+        withTimeout(1000) { ack.await() }
+        assertEquals(before,main.readText())
+        val reopened = AppPersistenceRepository(dir)
+        assertEquals(4000L,reopened.load().resumePositionsMs["a"])
+        assertEquals(1,reopened.load().mediaStats["a"]?.playCount)
+        reopened.update { it.copy(mediaStats=emptyMap()) }
+        assertTrue(AppPersistenceRepository(dir).load().mediaStats.isEmpty())
+    }
+
+    @Test fun abBoundsAndPresetRoundTrip() {
+        assertEquals(LoopResult.APPLIED,validateLoop(AbLoopRange(700,1000),1000))
+        assertEquals(LoopResult.SPAN_TOO_SHORT,validateLoop(AbLoopRange(700,999),1000))
+        assertEquals(LoopResult.OUTSIDE_DURATION,validateLoop(AbLoopRange(600,1100),1000))
+        assertEquals(LoopResult.OUTSIDE_DURATION,validateLoop(AbLoopRange(-1,400),1000))
+        val tr = MixTrackSnapshot("u","t",false,100,1f,LoopMode.ONE,false,false,abLoop=AbLoopRange(10,400),inPauseSnapshot=true)
+        val state = AppPersistenceRepository.PersistedState(mixPresets=listOf(MixPreset(name="p",tracks=listOf(tr))))
+        assertEquals(tr,AppPersistenceRepository.fromJson(AppPersistenceRepository.toJson(state)).mixPresets.single().tracks.single())
+    }
+
+    @Test fun pcmMonoBalanceSurroundAndSplitFrames() {
+        fun buffer(n: Int) = ByteBuffer.allocate(n).order(ByteOrder.nativeOrder())
+        val mono = PcmFrames(1,false)
+        val data = buffer(2).putShort(16384).array()
+        val out = buffer(8)
+        mono.process(ByteBuffer.wrap(data,0,1),out,1f,StereoConfig(false,1f))
+        assertEquals(0,out.position())
+        mono.process(ByteBuffer.wrap(data,1,1),out,1f,StereoConfig(false,1f))
+        assertEquals(0,out.getShort(0).toInt())
+        assertEquals(16384,out.getShort(2).toInt())
+        mono.process(ByteBuffer.wrap(data,0,1),out,1f,StereoConfig(false,0f))
+        mono.clear()
+        assertEquals(0,mono.outputBytes(1))
+        val surround = PcmFrames(6,true)
+        val frame = buffer(24)
+        repeat(6) { frame.putFloat(if (it < 3) 1f else 0f) }
+        frame.flip()
+        val mixed = buffer(24)
+        surround.process(frame,mixed,1f,StereoConfig(true,0f))
+        repeat(6) { assertEquals(0.5f,mixed.getFloat(it*4),0.00001f) }
+    }
+}

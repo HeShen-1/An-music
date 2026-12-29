@@ -1,0 +1,137 @@
+package com.anmusic.player
+
+import com.anmusic.player.data.AppPersistenceRepository
+import com.anmusic.player.model.AppSettings
+import com.anmusic.player.model.ExternalAudioFocusPolicy
+import com.anmusic.player.model.ImportedFolder
+import com.anmusic.player.model.LoopMode
+import com.anmusic.player.model.MixPreset
+import com.anmusic.player.model.MixTrackSnapshot
+import com.anmusic.player.model.Playlist
+import com.anmusic.player.model.ThemeMode
+import org.junit.Assert.assertEquals
+import kotlinx.coroutines.runBlocking
+import java.io.File
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+
+class PersistenceRepositoryTest {
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
+
+    @Test
+    fun roundTripPersistence_preservesSettingsPlaylistsPresetsFoldersAndResumePositions() = runBlocking {
+        val dir = tempFolder.newFolder("state")
+        val repo1 = AppPersistenceRepository(dir)
+
+        val playlist = Playlist(
+            id = "pl_1",
+            name = "专注学习",
+            mediaUris = listOf("content://media/1", "content://media/2")
+        )
+        val preset = MixPreset(
+            id = "pr_1",
+            name = "雨声 + 钢琴",
+            tracks = listOf(
+                MixTrackSnapshot(
+                    mediaUri = "content://media/1",
+                    fallbackTitle = "夜曲",
+                    isPrimary = true,
+                    volumePercent = 90,
+                    speed = 1.0f,
+                    loopMode = LoopMode.LIST,
+                    muted = false,
+                    solo = false,
+                    queueUris = listOf("other", "content://media/1"),
+                    queueIndex = 1,
+                    wasPlaying = false,
+                    positionMs = 45_000L
+                ),
+                MixTrackSnapshot(
+                    mediaUri = "content://media/2",
+                    fallbackTitle = "雨声",
+                    isPrimary = false,
+                    volumePercent = 150,
+                    speed = 1.25f,
+                    loopMode = LoopMode.ONE,
+                    muted = false,
+                    solo = false,
+                    positionMs = 12_000L
+                )
+            )
+        )
+
+        repo1.update {
+            it.copy(
+                settings = AppSettings(
+                    themeMode = ThemeMode.DARK,
+                    audioFocusPolicy = ExternalAudioFocusPolicy.IGNORE,
+                    keepVideoAudioInBackground = false,
+                    minAudioDurationSec = 30
+                ),
+                playlists = listOf(playlist),
+                mixPresets = listOf(preset),
+                importedFolders = listOf(ImportedFolder("content://tree/abc", "Courses"))
+            )
+        }
+        repo1.saveResumePosition("content://media/1", 98_500L)
+
+        // Load from a fresh repository instance reading disk
+        val repo2 = AppPersistenceRepository(dir)
+        val loaded = repo2.load()
+
+        assertEquals(preset, loaded.mixPresets.single())
+        assertEquals(ThemeMode.DARK, loaded.settings.themeMode)
+        assertEquals(ExternalAudioFocusPolicy.IGNORE, loaded.settings.audioFocusPolicy)
+        assertEquals(false, loaded.settings.keepVideoAudioInBackground)
+        assertEquals(30, loaded.settings.minAudioDurationSec)
+        assertEquals(1, loaded.playlists.size)
+        assertEquals("专注学习", loaded.playlists.first().name)
+        assertEquals(2, loaded.playlists.first().mediaUris.size)
+        assertEquals(1, loaded.mixPresets.size)
+        assertEquals(150, loaded.mixPresets.first().tracks[1].volumePercent)
+        assertEquals(1.25f, loaded.mixPresets.first().tracks[1].speed, 0.001f)
+        assertEquals("Courses", loaded.importedFolders.first().displayName)
+        assertEquals(98_500L, repo2.getResumePosition("content://media/1"))
+    }
+
+    @Test
+    fun failedWriteLeavesCacheAndDiskAtPreviousCommit() = runBlocking {
+        val dir = tempFolder.newFolder()
+        val repo = AppPersistenceRepository(dir)
+        repo.saveResumePosition("a", 10)
+        check(File(dir, "anmusic_state_v1.tmp").mkdir())
+        val error = runCatching { repo.saveResumePosition("a", 80) }.exceptionOrNull()
+        org.junit.Assert.assertTrue(error is java.io.IOException)
+        assertEquals(10, repo.getResumePosition("a"))
+        assertEquals(10, AppPersistenceRepository(dir).getResumePosition("a"))
+    }
+
+    @Test
+    fun corruptMainRecoversBackupAndPreservesOriginalBytesPrivately() = runBlocking {
+        val dir = tempFolder.newFolder()
+        val repo = AppPersistenceRepository(dir)
+        repo.saveResumePosition("a", 10)
+        repo.saveResumePosition("a", 20)
+        File(dir, "anmusic_state_v1.json").writeText("damaged")
+        val secrets = TestCredentials()
+        val recovered = AppPersistenceRepository(dir, credentials = secrets)
+        assertEquals(10, recovered.getResumePosition("a"))
+        recovered.saveResumePosition("b", 30)
+        org.junit.Assert.assertFalse(dir.listFiles()!!.any { ".corrupt-" in it.name })
+        val archived = secrets.values.filterKeys { it.startsWith("recovery-") }.values.single()
+        assertEquals("damaged", java.util.Base64.getDecoder().decode(archived).decodeToString())
+        assertEquals(10, AppPersistenceRepository(dir).getResumePosition("a"))
+    }
+
+    @Test
+    fun olderPresetsRestoreAsSinglePlayingItems() {
+        val legacy = org.json.JSONObject("""{"mixPresets":[{"tracks":[{"mediaUri":"old"}]}]}""")
+        val track = AppPersistenceRepository.fromJson(legacy).mixPresets.single().tracks.single()
+        assertEquals(listOf("old"), track.queueUris)
+        assertEquals(0, track.queueIndex)
+        assertEquals(true, track.wasPlaying)
+    }
+}

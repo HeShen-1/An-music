@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">AnMusic</string>
+    <string name="notif_channel_name">多轨媒体播放</string>
+    <string name="notif_channel_desc">保持多轨音频与视频后台播放及锁屏控制</string>
+</resources>

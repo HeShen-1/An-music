@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Minimalist monochrome 3-layer stacked audio bars forming play triangle silhouette -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M30,35 H53 L64,41.5 C65,42.1 64.6,43.5 63.4,43.5 H30 C28.9,43.5 28,42.6 28,41.5 V37 C28,35.9 28.9,35 30,35 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M30,49.5 H71 L79.5,53.2 C80.5,53.6 80.5,54.4 79.5,54.8 L71,58.5 H30 C28.9,58.5 28,57.6 28,56.5 V51.5 C28,50.4 28.9,49.5 30,49.5 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M30,64.5 H63.4 C64.6,64.5 65,65.9 64,66.5 L53,73 H30 C28.9,73 28,72.1 28,71 V66.5 C28,65.4 28.9,64.5 30,64.5 Z" />
+</vector>
