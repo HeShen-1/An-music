@@ -1,14 +1,24 @@
 package com.anmusic.player
 
+import android.graphics.Bitmap
 import com.anmusic.player.data.AppPersistenceRepository
 import com.anmusic.player.data.LanPairing
 import com.anmusic.player.data.RemoteImageLoader
 import com.anmusic.player.data.WebDavClient
+import com.anmusic.player.data.useForProbe
 import com.anmusic.player.model.MediaKind
 import com.anmusic.player.model.WebDavSource
 import com.anmusic.player.security.EncryptedCredentialStore
 import com.sun.net.httpserver.HttpServer
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.json.JSONObject
 import org.junit.Assert.*
@@ -16,7 +26,11 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.SocketException
 import javax.crypto.KeyGenerator
 
 class V4LanShareTest {
@@ -81,6 +95,37 @@ class V4LanShareTest {
             json.replace("9836", "0"), json.replace("9836", "65536"), json.replace("9836", "1.5"),
             json.replace("music", "../escape"))) {
             assertNull(invalid, LanPairing.parseDiscoveryReply(invalid, "10.0.0.1"))
+        }
+    }
+
+    @Test fun discoveryRejectsScopedIpv6ButAcceptsUnscopedIpv6() {
+        val json = """{"magic":"ANMUSIC_PEER_V1","version":1,"port":9836}"""
+        for (host in listOf("fe80::1%wlan0", "[fe80::1%3]", "fe80::1%25wlan0")) {
+            assertNull(host, LanPairing.parseDiscoveryReply(json, host))
+        }
+        assertEquals("http://[2001:db8::1]:9836", LanPairing.parseDiscoveryReply(json, "2001:db8::1")?.baseUrl)
+    }
+
+    @Test fun cancellingProbeClosesSocketAndInterruptsReceive() = runBlocking {
+        DatagramSocket(0, InetAddress.getLoopbackAddress()).use { socket ->
+            socket.soTimeout = 5000
+            val ready = CompletableDeferred<Unit>()
+            val receiver = launch(Dispatchers.IO) {
+                try {
+                    socket.useForProbe {
+                        ready.complete(Unit)
+                        it.receive(DatagramPacket(ByteArray(1), 1))
+                    }
+                } catch (e: SocketException) {
+                    ensureActive()
+                    throw e
+                }
+            }
+            withTimeout(2000) {
+                ready.await()
+                receiver.cancelAndJoin()
+            }
+            assertTrue(socket.isClosed)
         }
     }
 
@@ -162,12 +207,39 @@ class V4LanShareTest {
         assertEquals("synthetic-new", reopened.sourceForAccess(second).password)
     }
 
+    @Test fun imageEvictionReturnsNullToAllActiveWaiters() = runBlocking {
+        val task = CompletableDeferred<Bitmap?>()
+        val waiters = List(2) {
+            async(start = CoroutineStart.UNDISPATCHED) { RemoteImageLoader.awaitImage(task) }
+        }
+        task.cancel() // The same shared task cancellation used by evictSource.
+        waiters.forEach { assertNull(it.await()) }
+    }
+
+    @Test fun imageWaitDoesNotSwallowCallerCancellation() = runBlocking {
+        val task = CompletableDeferred<Bitmap?>()
+        val caller = launch(start = CoroutineStart.UNDISPATCHED) {
+            RemoteImageLoader.awaitImage(task)
+            fail("A cancelled caller must not continue loading images")
+        }
+        caller.cancelAndJoin()
+        assertTrue(task.isActive)
+        task.cancel()
+    }
+
     @Test fun imageScopeRejectsOtherHostsPortsAndEscapes() {
         val base = source.baseUrl
         assertNotNull(RemoteImageLoader.scopedUrl(source, "$base/share/album/art%20work.jpg"))
         listOf("file:///share/image.jpg", "$base/share2/a.jpg", "$base/share/../x.jpg", "$base/share/a%2Fb.jpg",
             "http://user@pc.local:9836/share/a.jpg", "http://pc.local/share/a.jpg", "http://elsewhere:9836/share/a.jpg",
             "https://pc.local:9836/share/a.jpg").forEach { assertNull(it, RemoteImageLoader.scopedUrl(source, it)) }
+    }
+
+    @Test fun imageBucketClampsBeforeRounding() {
+        assertEquals(96, RemoteImageLoader.imageBucket(96))
+        assertEquals(320, RemoteImageLoader.imageBucket(383))
+        assertEquals(4096, RemoteImageLoader.imageBucket(4096))
+        assertEquals(4096, RemoteImageLoader.imageBucket(Int.MAX_VALUE))
     }
 
     @Test fun sampleSizesRoundUpWithoutOverflow() {

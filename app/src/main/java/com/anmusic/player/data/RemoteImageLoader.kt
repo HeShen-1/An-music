@@ -36,7 +36,7 @@ internal class RemoteImageLoader(
 
     suspend fun load(sourceId: String, fullUrl: String, maxDimensionPx: Int): Bitmap? {
         if (maxDimensionPx <= 0) return null
-        val bucketPx = if (maxDimensionPx < 256) maxDimensionPx else maxDimensionPx / 64 * 64
+        val bucketPx = imageBucket(maxDimensionPx)
         val key = "$sourceId|$fullUrl|$bucketPx"
         val flight = synchronized(flights) {
             val source = sources().singleOrNull { it.id == sourceId } ?: return null
@@ -63,7 +63,7 @@ internal class RemoteImageLoader(
             }.also { it.callers++ }
         }
         try {
-            val bitmap = flight.task.await() ?: return null
+            val bitmap = awaitImage(flight.task) ?: return null
             synchronized(flights) {
                 if (flights[key] !== flight) return null
                 cache.put(key, bitmap)
@@ -116,6 +116,7 @@ internal class RemoteImageLoader(
         if (Build.VERSION.SDK_INT >= 28) {
             val source = ImageDecoder.createSource(ByteBuffer.wrap(bytes))
             return ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
                 decoder.setTargetSampleSize(sampleSize(info.size.width, info.size.height, limit))
             }
         }
@@ -130,6 +131,18 @@ internal class RemoteImageLoader(
 
     companion object {
         internal const val MAX_IMAGE_BYTES = 20L * 1024 * 1024
+
+        internal suspend fun awaitImage(task: Deferred<Bitmap?>): Bitmap? = try {
+            task.await()
+        } catch (_: CancellationException) {
+            currentCoroutineContext().ensureActive()
+            null // The shared task was evicted, but this caller is still active.
+        }
+
+        internal fun imageBucket(maxDimensionPx: Int): Int {
+            val clamped = maxDimensionPx.coerceAtMost(4096)
+            return if (clamped < 256) clamped else clamped / 64 * 64
+        }
 
         internal fun scopedUrl(source: WebDavSource, fullUrl: String): HttpUrl? =
             fullUrl.toHttpUrlOrNull()?.takeIf { DavTransport.inScope(source, it) }

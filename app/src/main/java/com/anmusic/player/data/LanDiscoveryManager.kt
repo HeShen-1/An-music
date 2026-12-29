@@ -30,8 +30,14 @@ internal class LanDiscoveryManager(private val context: Context, private val sco
     private val resolver = Mutex()
 
     fun start() {
-        if (scan?.isActive == true) return
+        val previous = scan
+        if (previous?.isActive == true) return
         scan = scope.launch {
+            // A second refresh must not interrupt the first refresh's wait for teardown.
+            if (previous != null) {
+                withContext(NonCancellable) { previous.cancelAndJoin() }
+                ensureActive()
+            }
             val lock = runCatching {
                 context.getSystemService(WifiManager::class.java)?.createMulticastLock("AnMusic:discovery")?.apply {
                     setReferenceCounted(false)
@@ -42,15 +48,19 @@ internal class LanDiscoveryManager(private val context: Context, private val sco
                 val results = mutableMapOf<String, LanDiscoveredPeer>()
                 fun update(id: String, peer: LanDiscoveredPeer?) {
                     if (!isActive) return
-                    if (peer == null) results.remove(id) else results[id] = peer
+                    if (peer == null) {
+                        results.remove(id)?.let { results.remove("udp:${it.addressKey}") }
+                    } else {
+                        results[id] = peer
+                    }
                     found.value = results.values.distinctBy { it.addressKey }
                         .sortedWith(compareBy({ it.name }, { it.addressKey }))
                 }
                 scanning.value = true
-                launch { discoverServices(::update) }
+                launch { discoverServices { name, peer -> update("mdns:$name", peer) } }
                 launch {
                     try {
-                        probe { peer -> launch { update("udp:" + peer.addressKey, peer) } }
+                        probe { peer -> launch { update("udp:${peer.addressKey}", peer) } }
                     } catch (_: Exception) {
                         ensureActive() // UDP may be unavailable while DNS-SD still works.
                     }
@@ -65,7 +75,6 @@ internal class LanDiscoveryManager(private val context: Context, private val sco
 
     fun stop() {
         scan?.cancel()
-        scan = null
         scanning.value = false
         found.value = emptyList()
     }
@@ -130,7 +139,7 @@ internal class LanDiscoveryManager(private val context: Context, private val sco
             override fun onServiceInfoCallbackUnregistered() = job.cancel()
             override fun onServiceLost() { if (job.isActive) update(null) }
             override fun onServiceUpdated(serviceInfo: NsdServiceInfo) {
-                if (job.isActive) update(peer(serviceInfo))
+                if (job.isActive) peer(serviceInfo)?.let(update)
             }
         }
         manager.registerServiceInfoCallback(info, context.mainExecutor, callback)
@@ -144,7 +153,8 @@ internal class LanDiscoveryManager(private val context: Context, private val sco
     @Suppress("DEPRECATION")
     private suspend fun resolve(manager: NsdManager, info: NsdServiceInfo): NsdServiceInfo? {
         // Older systems may still be finishing the previous scan's non-cancellable resolution.
-        repeat(4) {
+        val retries = if (Build.VERSION.SDK_INT < 33) 20 else 3
+        for (attempt in 0..retries) {
             val result = withTimeoutOrNull(5000) {
                 suspendCancellableCoroutine<Pair<NsdServiceInfo?, Int>> { cont ->
                     val listener = object : NsdManager.ResolveListener {
@@ -159,7 +169,7 @@ internal class LanDiscoveryManager(private val context: Context, private val sco
                 }
             } ?: return null
             if (result.second != NsdManager.FAILURE_ALREADY_ACTIVE) return result.first
-            delay(250)
+            if (attempt < retries) delay(250)
         }
         return null
     }
@@ -167,7 +177,8 @@ internal class LanDiscoveryManager(private val context: Context, private val sco
     @Suppress("DEPRECATION")
     private fun peer(info: NsdServiceInfo): LanDiscoveredPeer? = runCatching {
         val address = if (Build.VERSION.SDK_INT >= 34) {
-            info.hostAddresses.firstOrNull { it is Inet4Address } ?: info.hostAddresses.firstOrNull()
+            info.hostAddresses.firstOrNull { it is Inet4Address }
+                ?: info.hostAddresses.firstOrNull { ip -> ip.hostAddress?.let { '%' !in it } == true }
         } else info.host
         val ip = requireNotNull(address?.hostAddress)
         val host = if (':' in ip) "[$ip]" else ip
@@ -184,7 +195,7 @@ internal class LanDiscoveryManager(private val context: Context, private val sco
                 }
             }
         }
-        DatagramSocket().use { socket ->
+        DatagramSocket().useForProbe { socket ->
             socket.broadcast = true
             socket.soTimeout = 200
             val payload = LanPairing.DISCOVERY_PROBE_PAYLOAD.toByteArray()
@@ -207,5 +218,17 @@ internal class LanDiscoveryManager(private val context: Context, private val sco
                 LanPairing.parseDiscoveryReply(json, packet.address.hostAddress ?: continue)?.let(onPeer)
             }
         }
+    }
+}
+
+// The blocked receiver cannot complete until receive returns. A child job with no work
+// completes immediately on parent cancellation, closing the socket from the cancelling thread.
+internal suspend fun DatagramSocket.useForProbe(block: (DatagramSocket) -> Unit) {
+    val closer = Job(currentCoroutineContext().job)
+    closer.invokeOnCompletion { runCatching { close() } }
+    try {
+        block(this)
+    } finally {
+        closer.complete()
     }
 }

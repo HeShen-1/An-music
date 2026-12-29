@@ -261,6 +261,7 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
     private val remoteImageLoader by lazy {
         RemoteImageLoader(viewModelScope, { persistence.load().webDavSources }, persistence::sourceForAccess)
     }
+    private var discoveryRequested = false
     private val discovery = lazy {
         LanDiscoveryManager(app, viewModelScope).also { manager ->
             viewModelScope.launch {
@@ -477,9 +478,11 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
         if (SystemClock.elapsedRealtime() - bgAt >= _uiState.value.settings.relockTimeoutSec * 1000L) relock()
         backgroundedAtElapsedMs = null
         relockJob?.cancel()
+        if (discoveryRequested) discovery.value.start()
     }
 
     fun onActivityStopped(inPip: Boolean) {
+        if (discovery.isInitialized()) discovery.value.stop()
         if (backgroundedAtElapsedMs == null) {
             backgroundedAtElapsedMs = SystemClock.elapsedRealtime()
             relockedDuringDeparture = false
@@ -1001,13 +1004,19 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
 
     // ==================== LAN PC DISCOVERY, PAIRING & REMOTE IMAGES (v4 CONTRACT) ====================
 
-    fun startLanDiscovery() = discovery.value.start()
+    fun startLanDiscovery() {
+        discoveryRequested = true
+        if (backgroundedAtElapsedMs == null) discovery.value.start()
+    }
 
     fun stopLanDiscovery() {
+        discoveryRequested = false
         if (discovery.isInitialized()) discovery.value.stop()
     }
 
-    fun refreshLanDiscovery() = discovery.value.refresh()
+    fun refreshLanDiscovery() {
+        if (discoveryRequested && backgroundedAtElapsedMs == null) discovery.value.refresh()
+    }
 
     private fun connectionError(error: Throwable): String =
         error.message?.takeIf { it.contains("HTTP 401") || it.contains("HTTP 429") }

@@ -74,6 +74,7 @@ object LanPairing {
         val port = (reply.get("port") as Number).toString().toInt()
         require(version >= 1 && port in 1..65535 && senderHost.isNotBlank())
         val host = if (':' in senderHost && !senderHost.startsWith('[')) "[$senderHost]" else senderHost
+        require('%' !in host)
         require(URI("http://$host:$port").host == host)
         LanDiscoveredPeer(
             name = cleanName(reply.opt("name") as? String, host),
