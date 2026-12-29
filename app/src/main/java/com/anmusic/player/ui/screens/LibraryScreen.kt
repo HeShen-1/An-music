@@ -279,6 +279,7 @@ fun LibraryScreen(
         LibraryTab.ALL -> localItems
         LibraryTab.AUDIO -> localAudio
         LibraryTab.VIDEO -> localVideo
+        LibraryTab.CATEGORIES -> emptyList()
         LibraryTab.FOLDERS -> if (selectedFolder != null) labeledFolderItems else emptyList()
         LibraryTab.PLAYLISTS -> if (selectedPlaylist != null) playlistItems else emptyList()
         LibraryTab.WEBDAV -> if (appState.activeWebDavSourceId != null) webDavMedia else emptyList()
@@ -307,6 +308,7 @@ fun LibraryScreen(
         val (pool, label) = when (appState.libraryTab) {
             LibraryTab.VIDEO -> localVideo to "视频"
             LibraryTab.AUDIO -> localAudio to "音频"
+            LibraryTab.CATEGORIES -> localItems to "自动分类"
             LibraryTab.FOLDERS -> if (selectedFolder != null) labeledFolderItems to selectedFolder.name else localItems to "全部本地媒体"
             LibraryTab.PLAYLISTS -> if (selectedPlaylist != null) playlistItems to "歌单：${selectedPlaylist.name}" else localItems to "全部本地媒体"
             LibraryTab.WEBDAV -> webDavMedia to "当前网盘目录"
@@ -658,6 +660,10 @@ fun LibraryScreen(
                     onOpenTagEditor = { tagEditorMedia = it },
                     onToggleExcludeMedia = onToggleExcludeMedia
                 )
+            }
+
+            LibraryTab.CATEGORIES -> {
+                MinimalEmptyState("正在载入自动分类", "按时长、规格与来源、作者系列自动归类。")
             }
 
             LibraryTab.FOLDERS -> {

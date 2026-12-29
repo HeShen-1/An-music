@@ -13,6 +13,7 @@ internal data class RouteSelection(val route: OutputRoute, val deviceIds: Set<In
 data class SpeakerRequest(val id: Long, val trackIds: Set<String>)
 sealed interface PlaybackGate {
     data object Allowed : PlaybackGate
+    data class AllowedAutoMuted(val trackIds: Set<String>) : PlaybackGate
     data object BlockedHeadphonesOnly : PlaybackGate
     data class RequiresSpeakerConfirmation(val request: SpeakerRequest) : PlaybackGate
     data object ForegroundUnavailable : PlaybackGate
@@ -58,6 +59,6 @@ object AudioOutputGuard {
         route == OutputRoute.PRIVATE_HEADSET || mode == SpeakerGuardMode.OFF -> PlaybackGate.Allowed
         mode == SpeakerGuardMode.HEADPHONES_ONLY -> PlaybackGate.BlockedHeadphonesOnly
         confirmed -> PlaybackGate.Allowed
-        else -> PlaybackGate.RequiresSpeakerConfirmation(request)
+        else -> PlaybackGate.AllowedAutoMuted(request.trackIds)
     }
 }

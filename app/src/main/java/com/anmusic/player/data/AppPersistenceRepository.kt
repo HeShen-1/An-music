@@ -571,10 +571,9 @@ class AppPersistenceRepository(private val storageDir: File, privateDir: File = 
                     securityAnswerSalt = sObj.optString("securityAnswerSalt", ""),
                     relockTimeoutSec = sObj.optInt("relockTimeoutSec", 0).coerceAtLeast(0),
                     speakerGuardMode = runCatching {
-                        SpeakerGuardMode.valueOf(
-                            sObj.optString("speakerGuardMode", SpeakerGuardMode.CONFIRM.name)
-                        )
-                    }.getOrDefault(SpeakerGuardMode.CONFIRM),
+                        val raw = sObj.optString("speakerGuardMode", SpeakerGuardMode.AUTO_MUTE.name)
+                        if (raw == "CONFIRM") SpeakerGuardMode.AUTO_MUTE else SpeakerGuardMode.valueOf(raw)
+                    }.getOrDefault(SpeakerGuardMode.AUTO_MUTE),
                     privacyMaskNotification = sObj.optBoolean("privacyMaskNotification", true),
                     privacyMaskTitle = sObj.optString("privacyMaskTitle", "专注白噪音"),
                     flagSecureEnabled = sObj.optBoolean("flagSecureEnabled", false),

@@ -28,8 +28,8 @@ class PlaybackBackendTest {
         val request = SpeakerRequest(42,setOf("overlay"))
         for (route in listOf(OutputRoute.SPEAKER,OutputRoute.AMBIGUOUS_EXTERNAL)) {
             assertEquals(PlaybackGate.BlockedHeadphonesOnly,AudioOutputGuard.gate(route,SpeakerGuardMode.HEADPHONES_ONLY,request,true))
-            assertEquals(PlaybackGate.RequiresSpeakerConfirmation(request),AudioOutputGuard.gate(route,SpeakerGuardMode.CONFIRM,request))
-            assertEquals(PlaybackGate.Allowed,AudioOutputGuard.gate(route,SpeakerGuardMode.CONFIRM,request,true))
+            assertEquals(PlaybackGate.AllowedAutoMuted(request.trackIds),AudioOutputGuard.gate(route,SpeakerGuardMode.AUTO_MUTE,request))
+            assertEquals(PlaybackGate.Allowed,AudioOutputGuard.gate(route,SpeakerGuardMode.AUTO_MUTE,request,true))
         }
     }
 

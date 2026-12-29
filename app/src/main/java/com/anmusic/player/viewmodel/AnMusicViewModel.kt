@@ -21,7 +21,9 @@ import com.anmusic.player.data.reconcileScan
 import com.anmusic.player.data.StatsRecommender
 import com.anmusic.player.data.WebDavClient
 import com.anmusic.player.model.AppSettings
+import com.anmusic.player.model.AutoCategoryGroup
 import com.anmusic.player.model.ExternalAudioFocusPolicy
+import com.anmusic.player.model.HiddenItemEntry
 import com.anmusic.player.model.ImportedFolder
 import com.anmusic.player.model.LibrarySortMode
 import com.anmusic.player.model.LocalMediaItem
@@ -56,6 +58,7 @@ enum class LibraryTab(val label: String) {
     ALL("全部"),
     AUDIO("音频"),
     VIDEO("视频"),
+    CATEGORIES("分类"),
     FOLDERS("文件夹"),
     PLAYLISTS("歌单"),
     WEBDAV("网盘")
@@ -82,7 +85,8 @@ data class LibraryPlayback(
     val primaryUri: String? = null,
     val overlayUris: Set<String> = emptySet(),
     val playingUris: Set<String> = emptySet(),
-    val activeTrackCount: Int = 0
+    val activeTrackCount: Int = 0,
+    val audioTrackCount: Int = 0
 )
 
 fun PlaybackGate.failureMessage(): String? = when (this) {
@@ -108,6 +112,7 @@ data class AppUiState(
     val favoritesOnly: Boolean = false,
     val selectedTag: String? = null,
     val selectedFolderPath: String? = null,
+    val selectedCategoryId: String? = null,
     val selectedPlaylistId: String? = null,
     val isScanning: Boolean = false,
     val hasAudioPermission: Boolean = false,
@@ -117,6 +122,10 @@ data class AppUiState(
     val aliases: Map<String, String> = emptyMap(),
     val folderMembers: Map<String, Set<String>> = emptyMap(),
     val allMedia: List<LocalMediaItem> = emptyList(),
+    val autoCategories: List<AutoCategoryGroup> = emptyList(),
+    val hiddenMediaUris: Set<String> = emptySet(),
+    val hiddenFolderPaths: Set<String> = emptySet(),
+    val hiddenEntries: List<HiddenItemEntry> = emptyList(),
     val folders: List<MediaFolder> = emptyList(),
     val playlists: List<Playlist> = emptyList(),
     val mixPresets: List<MixPreset> = emptyList(),
@@ -175,7 +184,8 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
             playingUris = audio.filter { it.isPlaying }.mapTo(hashSetOf()) { it.media.uri }.apply {
                 if (mixer.videoTrack.isPlaying) mixer.videoTrack.media?.let { add(it.uri) }
             },
-            activeTrackCount = mixer.activeTrackCount
+            activeTrackCount = mixer.activeTrackCount,
+            audioTrackCount = mixer.audioTrackCount
         )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), LibraryPlayback()) }
     private val _uiState = MutableStateFlow(AppUiState())
@@ -1053,6 +1063,47 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
     fun reportPipFailure() = emitFeedback("无法进入画中画，请检查系统的画中画权限。")
     fun reportSafPickerFailure() = emitFeedback("设备上没有可用的文件夹选择器")
     fun closeVideo() = engine.closeVideo()
+
+    // ==================== V3 CONTRACT STUBS (IMPLEMENTED BY BACKEND WORKER) ====================
+
+    fun openVideo(item: LocalMediaItem, contextQueue: List<LocalMediaItem> = listOf(item)) {
+        onMediaItemClicked(item, contextQueue)
+    }
+
+    fun videoNext() {}
+
+    fun videoPrevious() {}
+
+    fun cycleVideoLoopMode() {}
+
+    fun setVideoTemporarySpeed(speed: Float?) {
+        if (speed != null) engine.setVideoSpeed(speed)
+    }
+
+    fun openCategory(categoryId: String?) {
+        _uiState.update { it.copy(selectedCategoryId = categoryId) }
+    }
+
+    fun hideMediaItems(uris: List<String>) {}
+
+    fun hideFolders(folderPaths: List<String>) {}
+
+    fun unhideMediaItem(uri: String) {}
+
+    fun unhideFolder(folderPath: String) {}
+
+    fun restoreAllHidden() {}
+
+    fun playFoldersAsQueue(folderPaths: List<String>) {}
+
+    fun addFoldersAsOverlayTracks(folderPaths: List<String>) {}
+
+    fun addFoldersToPlaylist(playlistId: String, folderPaths: List<String>) {}
+
+    suspend fun createPlaylistWithFolders(name: String, folderPaths: List<String>): String? =
+        createPlaylistWithMedia(name, emptyList())
+
+    fun setExcludeFoldersBatch(folderPaths: List<String>, excluded: Boolean) {}
 
     // ==================== PLAYLISTS ====================
 
