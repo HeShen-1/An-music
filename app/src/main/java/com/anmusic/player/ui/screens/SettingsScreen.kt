@@ -14,6 +14,9 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
@@ -43,10 +46,12 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.anmusic.player.data.LocalMediaScanner.SourceStatus
 import com.anmusic.player.model.AppSettings
 import com.anmusic.player.model.ExternalAudioFocusPolicy
+import com.anmusic.player.model.HiddenItemEntry
 import com.anmusic.player.model.ImportedFolder
 import com.anmusic.player.model.SpeakerGuardMode
 import com.anmusic.player.model.ThemeMode
@@ -69,6 +74,7 @@ fun SettingsScreen(
     revokedSafFolders: Set<String>,
     sourceStatus: Map<String, SourceStatus>,
     excludedRecommendFolders: Set<String>,
+    hiddenEntries: List<HiddenItemEntry>,
     canUseSystemAuth: Boolean,
     lockStatus: LockStatus,
     systemAuthPending: Boolean,
@@ -92,11 +98,15 @@ fun SettingsScreen(
     onSelectMinDuration: (Int) -> Unit,
     onImportSafFolder: () -> Unit,
     onRemoveImportedFolder: (String) -> Unit,
+    onUnhideFolder: (String) -> Unit,
+    onUnhideMediaItem: (String) -> Unit,
+    onRestoreAllHidden: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val colors = AnMusicColors.current
     var showChangePinDialog by rememberSaveable { mutableStateOf(false) }
     var showPrivacyTitleDialog by remember { mutableStateOf(false) }
+    var showHiddenItemsDialog by rememberSaveable { mutableStateOf(false) }
 
     Column(
         modifier = modifier
@@ -176,7 +186,12 @@ fun SettingsScreen(
                 }
 
                 // Speaker Guard Mode
-                Text("未连耳机外放保护", style = MaterialTheme.typography.bodySmall, color = colors.textSecondary)
+                Text("未连耳机外放保护", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium, color = colors.textPrimary)
+                Text(
+                    text = speakerGuardDescription(settings.speakerGuardMode),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.textSecondary
+                )
                 Column(Modifier.selectableGroup()) {
                     SpeakerGuardMode.entries.forEach { mode ->
                         val selected = settings.speakerGuardMode == mode
@@ -501,8 +516,185 @@ fun SettingsScreen(
                 }
             }
 
+            HairlineDivider()
+
+            // 8. Hidden Items Management
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "已隐藏项目（${hiddenEntries.size}）",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = colors.textPrimary,
+                            modifier = Modifier.semantics { heading() }
+                        )
+                        Text(
+                            text = "仅从应用列表隐藏，不会删除设备上的本地物理文件。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.textSecondary
+                        )
+                    }
+                    if (hiddenEntries.isNotEmpty()) {
+                        MinimalActionChip(
+                            label = "管理恢复",
+                            selected = true,
+                            compact = true,
+                            onClick = { showHiddenItemsDialog = true }
+                        )
+                    }
+                }
+                if (hiddenEntries.isEmpty()) {
+                    Text(
+                        text = "当前没有已隐藏的文件夹或媒体文件。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.textTertiary
+                    )
+                } else {
+                    val hiddenFolderCount = hiddenEntries.count { it.isFolder }
+                    val hiddenFileCount = hiddenEntries.size - hiddenFolderCount
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = "包含 $hiddenFolderCount 个文件夹、$hiddenFileCount 个文件",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.textSecondary,
+                            modifier = Modifier.weight(1f)
+                        )
+                        MinimalActionChip(
+                            label = "全部恢复",
+                            compact = true,
+                            onClick = onRestoreAllHidden
+                        )
+                    }
+                }
+            }
+
             Spacer(modifier = Modifier.height(24.dp))
         }
+    }
+
+    if (showHiddenItemsDialog) {
+        val hiddenFolders = remember(hiddenEntries) { hiddenEntries.filter { it.isFolder } }
+        val hiddenFiles = remember(hiddenEntries) { hiddenEntries.filter { !it.isFolder } }
+        AlertDialog(
+            onDismissRequest = { showHiddenItemsDialog = false },
+            containerColor = colors.background,
+            title = {
+                Text(
+                    text = "已隐藏项目（${hiddenEntries.size}）",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = colors.textPrimary
+                )
+            },
+            text = {
+                if (hiddenEntries.isEmpty()) {
+                    Text(
+                        text = "所有项目均已恢复显示。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.textSecondary
+                    )
+                } else {
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 360.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        if (hiddenFolders.isNotEmpty()) {
+                            item(key = "header_folders") {
+                                Text(
+                                    text = "已隐藏文件夹（${hiddenFolders.size}）",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = colors.textSecondary
+                                )
+                            }
+                            items(hiddenFolders, key = { "folder:${it.id}" }) { entry ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 2.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = entry.displayName,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = colors.textPrimary,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    MinimalActionChip(
+                                        label = "恢复",
+                                        compact = true,
+                                        accessibilityLabel = "恢复隐藏文件夹 ${entry.displayName}",
+                                        onClick = { onUnhideFolder(entry.id) }
+                                    )
+                                }
+                                HairlineDivider()
+                            }
+                        }
+                        if (hiddenFiles.isNotEmpty()) {
+                            item(key = "header_files") {
+                                Text(
+                                    text = "已隐藏文件（${hiddenFiles.size}）",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = colors.textSecondary,
+                                    modifier = Modifier.padding(top = if (hiddenFolders.isNotEmpty()) 6.dp else 0.dp)
+                                )
+                            }
+                            items(hiddenFiles, key = { "file:${it.id}" }) { entry ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 2.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = entry.displayName,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = colors.textPrimary,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    MinimalActionChip(
+                                        label = "恢复",
+                                        compact = true,
+                                        accessibilityLabel = "恢复隐藏文件 ${entry.displayName}",
+                                        onClick = { onUnhideMediaItem(entry.id) }
+                                    )
+                                }
+                                HairlineDivider()
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showHiddenItemsDialog = false }) {
+                    Text("完成", color = colors.textPrimary, fontWeight = FontWeight.SemiBold)
+                }
+            },
+            dismissButton = {
+                if (hiddenEntries.isNotEmpty()) {
+                    TextButton(onClick = {
+                        onRestoreAllHidden()
+                        showHiddenItemsDialog = false
+                    }) {
+                        Text("全部恢复", color = colors.textSecondary)
+                    }
+                }
+            }
+        )
     }
 
     if (showPrivacyTitleDialog) {
@@ -661,4 +853,13 @@ fun SettingsScreen(
             dismissButton = { TextButton(enabled = idle, onClick = ::cancel) { Text("取消") } }
         )
     }
+}
+
+internal fun speakerGuardDescription(mode: SpeakerGuardMode): String = when (mode) {
+    SpeakerGuardMode.AUTO_MUTE ->
+        "未连耳机起播时默认静音，播放中插上耳机将自动解除该自动静音恢复声音；有声播放中途拔出耳机将立即暂停（需手动恢复）。"
+    SpeakerGuardMode.HEADPHONES_ONLY ->
+        "仅允许连接有线或蓝牙耳机时播放，未连耳机将阻止起播；播放中途拔出耳机将立即暂停（需手动恢复）。"
+    SpeakerGuardMode.OFF ->
+        "允许直接使用扬声器外放；来电或播放中途拔出耳机时仍按系统媒体习惯自动暂停。"
 }

@@ -19,7 +19,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.LibraryMusic
 import androidx.compose.material.icons.rounded.PlayCircleOutline
 import androidx.compose.material.icons.rounded.Tune
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
@@ -49,7 +48,6 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
-import com.anmusic.player.audio.PlaybackGate
 import com.anmusic.player.ui.components.HairlineDivider
 import com.anmusic.player.ui.screens.AppLockScreen
 import com.anmusic.player.ui.screens.LibraryScreen
@@ -67,10 +65,12 @@ import kotlinx.coroutines.flow.first
 fun AnMusicRoot(
     viewModel: AnMusicViewModel,
     isFullscreenVideo: Boolean,
+    isFullscreenLandscape: Boolean,
     canUseSystemAuth: Boolean,
     onAuthenticateSystem: (SystemAuthPurpose, Boolean) -> Unit,
     onToggleFlagSecure: (Boolean) -> Unit,
     onToggleFullscreenVideo: () -> Unit,
+    onRotateFullscreenOrientation: () -> Unit,
     onEnterPip: (() -> Unit)?,
     onRequestMediaPermissions: () -> Unit,
     onLaunchSafFolderPicker: () -> Unit
@@ -120,8 +120,7 @@ fun AnMusicRoot(
     }
 
     val windowFocused = LocalWindowInfo.current.isWindowFocused
-    val canShowFeedback = windowFocused && !pip && appState.activeRecommendation == null &&
-        gate !is PlaybackGate.RequiresSpeakerConfirmation
+    val canShowFeedback = windowFocused && !pip && appState.activeRecommendation == null
     if (canShowFeedback) {
         LaunchedEffect(viewModel, lifecycle, snackbarHostState) {
             lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
@@ -181,8 +180,8 @@ fun AnMusicRoot(
                                 MainDestination.MIXER -> Icons.Rounded.Tune
                                 MainDestination.VIDEO -> Icons.Rounded.PlayCircleOutline
                             }
-                            val label = if (dest == MainDestination.MIXER && playback.activeTrackCount > 0) {
-                                "${dest.label} (${playback.activeTrackCount})"
+                            val label = if (dest == MainDestination.MIXER && playback.audioTrackCount > 0) {
+                                "${dest.label} (${playback.audioTrackCount})"
                             } else {
                                 dest.label
                             }
@@ -228,6 +227,7 @@ fun AnMusicRoot(
                     revokedSafFolders = appState.revokedSafFolders,
                     sourceStatus = appState.sourceStatus,
                     excludedRecommendFolders = appState.excludedRecommendFolders,
+                    hiddenEntries = appState.hiddenEntries,
                     canUseSystemAuth = canUseSystemAuth,
                     onAuthenticateSystem = onAuthenticateSystem,
                     lockStatus = lockStatus,
@@ -250,7 +250,10 @@ fun AnMusicRoot(
                     onToggleVideoBgAudio = viewModel::setDefaultVideoBackgroundAudio,
                     onSelectMinDuration = viewModel::setMinAudioDurationSec,
                     onImportSafFolder = onLaunchSafFolderPicker,
-                    onRemoveImportedFolder = viewModel::removeImportedFolder
+                    onRemoveImportedFolder = viewModel::removeImportedFolder,
+                    onUnhideFolder = viewModel::unhideFolder,
+                    onUnhideMediaItem = viewModel::unhideMediaItem,
+                    onRestoreAllHidden = viewModel::restoreAllHidden
                 )
 
                 !pip && appState.destination == MainDestination.LIBRARY -> LibraryScreen(
@@ -268,15 +271,18 @@ fun AnMusicRoot(
                     onSelectTag = viewModel::setSelectedTag,
                     onClearFacets = viewModel::clearFacets,
                     onOpenFolder = viewModel::openFolder,
+                    onOpenCategory = viewModel::openCategory,
                     onOpenPlaylist = viewModel::openPlaylist,
                     onMediaClick = viewModel::onMediaItemClicked,
                     onPlayAsAudioPrimary = viewModel::playAsAudioPrimary,
                     onAddOverlay = viewModel::addAsOverlayTrack,
                     onAddOverlaysBatch = viewModel::addMultipleOverlayTracks,
                     onCreatePlaylist = viewModel::createPlaylistWithMedia,
+                    onCreatePlaylistWithFolders = viewModel::createPlaylistWithFolders,
                     onRenamePlaylist = viewModel::renamePlaylist,
                     onDeletePlaylist = viewModel::deletePlaylist,
                     onAddMediaToPlaylist = viewModel::addMediaBatchToPlaylist,
+                    onAddFoldersToPlaylist = viewModel::addFoldersToPlaylist,
                     onRemoveMediaFromPlaylist = viewModel::removeMediaFromPlaylist,
                     onRemoveMediaBatchFromPlaylist = viewModel::removeMediaBatchFromPlaylist,
                     resolvePlaylistItems = viewModel::resolvePlaylistItems,
@@ -295,6 +301,11 @@ fun AnMusicRoot(
                     onToggleExcludeMedia = viewModel::toggleExcludeMediaFromRecommend,
                     onSetExcludeMediaBatch = viewModel::setExcludeMediaBatch,
                     onToggleExcludeFolder = viewModel::toggleExcludeFolderFromRecommend,
+                    onSetExcludeFoldersBatch = viewModel::setExcludeFoldersBatch,
+                    onHideMediaItems = viewModel::hideMediaItems,
+                    onHideFolders = viewModel::hideFolders,
+                    onPlayFoldersAsQueue = viewModel::playFoldersAsQueue,
+                    onAddFoldersAsOverlay = viewModel::addFoldersAsOverlayTracks,
                     onSaveWebDavSource = viewModel::saveWebDavSource,
                     webDavCredentialNeedsEntry = viewModel::webDavCredentialNeedsEntry,
                     onTestWebDavSource = viewModel::testWebDavSource,
@@ -347,20 +358,29 @@ fun AnMusicRoot(
                 else -> VideoScreen(
                     mixerState = viewModel.mixerState.collectAsStateWithLifecycle().value,
                     allMedia = appState.allMedia,
+                    playlists = appState.playlists,
+                    mediaStats = appState.mediaStats,
+                    getStatFor = viewModel::getStatFor,
                     videoPlayer = viewModel.getVideoExoPlayer(),
                     isFullscreen = isFullscreenVideo,
+                    isFullscreenLandscape = isFullscreenLandscape,
                     isInPip = pip,
                     isTouchLocked = videoTouchLocked,
                     onTouchLockChanged = { videoTouchLocked = it },
                     onToggleFullscreen = onToggleFullscreenVideo,
+                    onRotateFullscreenOrientation = onRotateFullscreenOrientation,
                     onEnterPip = onEnterPip,
-                    onOpenVideo = { viewModel.onMediaItemClicked(it, appState.allMedia) },
+                    onOpenVideo = { item, queue -> viewModel.openVideo(item, queue) },
                     onToggleVideoPlay = viewModel::toggleVideoPlay,
+                    onVideoPrevious = viewModel::videoPrevious,
+                    onVideoNext = viewModel::videoNext,
+                    onCycleVideoLoopMode = viewModel::cycleVideoLoopMode,
                     onSeekVideo = viewModel::seekVideo,
                     onSeekVideoBackward15s = viewModel::seekVideoBackward15s,
                     onSeekVideoForward15s = viewModel::seekVideoForward15s,
                     onSetVideoVolume = viewModel::setVideoVolume,
                     onSetVideoSpeed = viewModel::setVideoSpeed,
+                    onSetVideoTemporarySpeed = viewModel::setVideoTemporarySpeed,
                     onToggleVideoMute = viewModel::toggleVideoMute,
                     onSetVideoBackgroundAudio = viewModel::setCurrentVideoBackgroundAudio,
                     onRetryVideo = viewModel::retryVideo,
@@ -372,6 +392,10 @@ fun AnMusicRoot(
                     onSetAudioTrackVolume = viewModel::setTrackVolume,
                     onToggleAudioTrackMute = viewModel::toggleTrackMute,
                     onToggleAudioTrackSolo = viewModel::toggleTrackSolo,
+                    onHideMediaItems = viewModel::hideMediaItems,
+                    onAddMediaToPlaylist = viewModel::addMediaBatchToPlaylist,
+                    onCreatePlaylist = viewModel::createPlaylistWithMedia,
+                    onAddOverlaysBatch = viewModel::addMultipleOverlayTracks,
                     onGoToMixer = {
                         if (isFullscreenVideo) onToggleFullscreenVideo()
                         viewModel.setDestination(MainDestination.MIXER)
@@ -379,32 +403,5 @@ fun AnMusicRoot(
                 )
             }
         }
-    }
-
-    // Speaker Output Anti-Embarrassment Confirmation Dialog
-    if (!pip && gate is PlaybackGate.RequiresSpeakerConfirmation) {
-        val request = (gate as PlaybackGate.RequiresSpeakerConfirmation).request
-        AlertDialog(
-            onDismissRequest = viewModel::dismissPendingSpeakerPlayback,
-            containerColor = colors.background,
-            title = { Text("当前未连接耳机", color = colors.textPrimary) },
-            text = {
-                Text(
-                    text = "当前输出可能外放。确认播放所选的 ${request.trackIds.size} 条音轨吗？",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = colors.textSecondary
-                )
-            },
-            confirmButton = {
-                TextButton(onClick = { viewModel.confirmPendingSpeakerPlayback(request.id) }) {
-                    Text("确认外放", color = colors.boostWarning, fontWeight = FontWeight.SemiBold)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = viewModel::dismissPendingSpeakerPlayback) {
-                    Text("取消", color = colors.textPrimary)
-                }
-            }
-        )
     }
 }
