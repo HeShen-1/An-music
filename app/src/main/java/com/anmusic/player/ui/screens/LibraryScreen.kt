@@ -1,5 +1,6 @@
 package com.anmusic.player.ui.screens
 
+import android.graphics.Bitmap
 import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
@@ -17,6 +18,7 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -29,25 +31,32 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
 import androidx.compose.material.icons.automirrored.rounded.QueueMusic
+import androidx.compose.material.icons.automirrored.rounded.ViewList
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.BarChart
 import androidx.compose.material.icons.rounded.Casino
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Cloud
+import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.CreateNewFolder
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Folder
+import androidx.compose.material.icons.rounded.GridView
+import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.LibraryAdd
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.MusicNote
@@ -56,6 +65,7 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Star
+import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
@@ -68,8 +78,10 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -89,18 +101,29 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.anmusic.player.data.LanPairing
 import com.anmusic.player.data.LocalMediaScanner.SourceStatus
 import com.anmusic.player.audio.PlaybackGate
 import com.anmusic.player.data.StatsRecommender
 import com.anmusic.player.data.WebDavClient
 import com.anmusic.player.model.AutoCategoryGroup
 import com.anmusic.player.model.AutoCategoryKind
+import com.anmusic.player.model.LanDiscoveredPeer
+import com.anmusic.player.model.LanPairingInput
 import com.anmusic.player.model.LibrarySortMode
 import com.anmusic.player.model.LocalMediaItem
 import com.anmusic.player.model.MediaKind
 import com.anmusic.player.model.MediaStat
+import com.anmusic.player.model.WebDavEntry
 import com.anmusic.player.model.WebDavSource
 import com.anmusic.player.model.Playlist
 import com.anmusic.player.ui.components.HairlineDivider
@@ -110,7 +133,10 @@ import com.anmusic.player.ui.components.MinimalEmptyState
 import com.anmusic.player.ui.components.MinimalIconButton
 import com.anmusic.player.ui.components.MinimalTextControl
 import com.anmusic.player.ui.components.OverlayCapacityDecision
+import com.anmusic.player.ui.components.RemoteImageThumbnail
+import com.anmusic.player.ui.components.RemoteImageViewer
 import com.anmusic.player.ui.components.formatDurationMs
+import com.anmusic.player.ui.components.isAuthErrorMessage
 import com.anmusic.player.ui.components.planOverlayBatch
 import com.anmusic.player.ui.theme.AnMusicColors
 import com.anmusic.player.viewmodel.AppUiState
@@ -136,6 +162,253 @@ internal fun filterAudioByQuickFilter(
     AudioQuickFilter.MEDIUM -> items.filter { it.durationMs in (5 * 60_000L)..(30 * 60_000L) }
     AudioQuickFilter.LONG -> items.filter { it.durationMs > 30 * 60_000L }
     AudioQuickFilter.LOSSLESS -> items.filter { it.isLosslessAudio }
+}
+
+enum class RemoteContentFilter(val label: String) {
+    ALL("全部"),
+    MEDIA("音视频"),
+    IMAGES("图片")
+}
+
+internal data class PartitionedRemoteSources(
+    val lanPcs: List<WebDavSource>,
+    val cloudDrives: List<WebDavSource>
+)
+
+internal fun partitionRemoteSources(sources: List<WebDavSource>): PartitionedRemoteSources {
+    val (lanPcs, cloudDrives) = sources.partition { it.isLanPc }
+    return PartitionedRemoteSources(lanPcs = lanPcs, cloudDrives = cloudDrives)
+}
+
+internal fun findMatchingLanSource(
+    peer: LanDiscoveredPeer,
+    sources: List<WebDavSource>
+): WebDavSource? {
+    val peerBase = peer.baseUrl.trimEnd('/').lowercase(Locale.ROOT)
+    return sources.firstOrNull { src ->
+        src.isLanPc && src.baseUrl.trimEnd('/').lowercase(Locale.ROOT) == peerBase
+    }
+}
+
+internal fun isLanSourceOnline(
+    source: WebDavSource,
+    discoveredPeers: List<LanDiscoveredPeer>
+): Boolean {
+    if (!source.isLanPc) return false
+    val srcBase = source.baseUrl.trimEnd('/').lowercase(Locale.ROOT)
+    return discoveredPeers.any { it.baseUrl.trimEnd('/').lowercase(Locale.ROOT) == srcBase }
+}
+
+internal fun filterRemoteImages(
+    entries: List<WebDavEntry>,
+    query: String
+): List<WebDavEntry> {
+    val q = query.trim().lowercase(Locale.getDefault())
+    return entries
+        .filter { it.isImage }
+        .distinctBy { it.fullUrl }
+        .filter { q.isEmpty() || it.name.lowercase(Locale.getDefault()).contains(q) }
+}
+
+internal data class RemoteDirectoryPartition(
+    val directories: List<WebDavEntry>,
+    val media: List<LocalMediaItem>,
+    val images: List<WebDavEntry>
+) {
+    val isEmpty: Boolean get() = directories.isEmpty() && media.isEmpty() && images.isEmpty()
+}
+
+internal fun filterRemoteDirectoryContent(
+    directories: List<WebDavEntry>,
+    media: List<LocalMediaItem>,
+    images: List<WebDavEntry>,
+    filter: RemoteContentFilter
+): RemoteDirectoryPartition = when (filter) {
+    RemoteContentFilter.ALL -> RemoteDirectoryPartition(directories, media, images)
+    RemoteContentFilter.MEDIA -> RemoteDirectoryPartition(emptyList(), media, emptyList())
+    RemoteContentFilter.IMAGES -> RemoteDirectoryPartition(emptyList(), emptyList(), images)
+}
+
+internal fun formatFileSizeBytes(bytes: Long): String = when {
+    bytes <= 0L -> ""
+    bytes < 1024L -> "$bytes B"
+    bytes < 1024L * 1024L -> String.format(Locale.US, "%.1f KB", bytes / 1024.0)
+    bytes < 1024L * 1024L * 1024L -> String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0))
+    else -> String.format(Locale.US, "%.2f GB", bytes / (1024.0 * 1024.0 * 1024.0))
+}
+
+private data class LanKeyConnectTarget(
+    val peerName: String,
+    val baseUrl: String,
+    val rootPath: String = "/",
+    val existingSourceId: String? = null
+)
+
+internal data class LanPairFormState(
+    val pairingCode: String = "",
+    val parsedFromCode: LanPairingInput? = null,
+    val parseError: String? = null,
+    val address: String = "",
+    val pcName: String = "",
+    val rootPath: String = "/",
+    val accessKey: String = "",
+    val derivedFromCode: Boolean = false,
+    val submitError: String? = null
+) {
+    val canSubmit: Boolean
+        get() = parseError == null && address.isNotBlank() && accessKey.isNotBlank()
+}
+
+internal data class LanPairSubmission(
+    val name: String,
+    val baseUrl: String,
+    val accessKey: String,
+    val rootPath: String
+)
+
+private fun canonicalLanEndpointKey(
+    raw: String,
+    parser: (String) -> Result<LanPairingInput>
+): String {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) return ""
+    val parsed = parser(trimmed).getOrNull()
+    if (parsed != null) return parsed.baseUrl.trimEnd('/').lowercase(Locale.ROOT)
+    return trimmed.trimEnd('/').lowercase(Locale.ROOT)
+}
+
+internal fun onLanPairingCodeChanged(
+    state: LanPairFormState,
+    raw: String,
+    parser: (String) -> Result<LanPairingInput> = LanPairing::parse
+): LanPairFormState {
+    if (raw.isBlank()) {
+        return if (state.derivedFromCode) {
+            state.copy(
+                pairingCode = raw,
+                parsedFromCode = null,
+                parseError = null,
+                address = "",
+                pcName = "",
+                rootPath = "/",
+                accessKey = "",
+                derivedFromCode = false,
+                submitError = null
+            )
+        } else {
+            state.copy(
+                pairingCode = raw,
+                parsedFromCode = null,
+                parseError = null,
+                submitError = null
+            )
+        }
+    }
+    return parser(raw).fold(
+        onSuccess = { parsed ->
+            state.copy(
+                pairingCode = raw,
+                parsedFromCode = parsed,
+                parseError = null,
+                address = parsed.baseUrl,
+                pcName = parsed.name,
+                rootPath = parsed.rootPath.ifBlank { "/" },
+                accessKey = parsed.key,
+                derivedFromCode = true,
+                submitError = null
+            )
+        },
+        onFailure = { ex ->
+            val msg = ex.message?.takeIf { it.isNotBlank() } ?: "配对码格式无效，请检查后重试"
+            if (state.derivedFromCode) {
+                state.copy(
+                    pairingCode = raw,
+                    parsedFromCode = null,
+                    parseError = msg,
+                    address = "",
+                    pcName = "",
+                    rootPath = "/",
+                    accessKey = "",
+                    derivedFromCode = false,
+                    submitError = null
+                )
+            } else {
+                state.copy(
+                    pairingCode = raw,
+                    parsedFromCode = null,
+                    parseError = msg,
+                    submitError = null
+                )
+            }
+        }
+    )
+}
+
+internal fun onLanManualAddressChanged(
+    state: LanPairFormState,
+    newAddress: String,
+    parser: (String) -> Result<LanPairingInput> = LanPairing::parse
+): LanPairFormState {
+    val prevEndpoint = canonicalLanEndpointKey(state.address, parser)
+    val nextEndpoint = canonicalLanEndpointKey(newAddress, parser)
+    val endpointChanged = prevEndpoint != nextEndpoint
+    val switchingFromCode = state.parsedFromCode != null || state.derivedFromCode
+    return state.copy(
+        pairingCode = if (switchingFromCode) "" else state.pairingCode,
+        parsedFromCode = null,
+        parseError = if (switchingFromCode) null else state.parseError,
+        address = newAddress,
+        pcName = if (switchingFromCode) "" else state.pcName,
+        rootPath = "/",
+        accessKey = if (endpointChanged) "" else state.accessKey,
+        derivedFromCode = false,
+        submitError = null
+    )
+}
+
+internal fun resolveLanPairSubmission(
+    state: LanPairFormState,
+    parser: (String) -> Result<LanPairingInput> = LanPairing::parse
+): Result<LanPairSubmission> {
+    state.parseError?.let { return Result.failure(IllegalArgumentException(it)) }
+    val rawAddr = state.address.trim()
+    if (rawAddr.isEmpty()) {
+        return Result.failure(IllegalArgumentException("请粘贴配对码或输入电脑地址（如 192.168.1.10:9836）"))
+    }
+    if (state.accessKey.isBlank()) {
+        return Result.failure(IllegalArgumentException("请输入访问密钥"))
+    }
+    val parsedFromCode = state.parsedFromCode
+    if (parsedFromCode != null && rawAddr == parsedFromCode.baseUrl) {
+        val resolvedName = state.pcName.trim().ifBlank { parsedFromCode.name }.ifBlank { "局域网电脑" }
+        val resolvedRoot = parsedFromCode.rootPath.ifBlank { "/" }
+        return Result.success(
+            LanPairSubmission(
+                name = resolvedName,
+                baseUrl = parsedFromCode.baseUrl,
+                accessKey = state.accessKey,
+                rootPath = resolvedRoot
+            )
+        )
+    }
+    return parser(rawAddr).fold(
+        onSuccess = { manual ->
+            val resolvedName = state.pcName.trim().ifBlank { manual.name }.ifBlank { "局域网电脑" }
+            val resolvedRoot = manual.rootPath.ifBlank { "/" }
+            Result.success(
+                LanPairSubmission(
+                    name = resolvedName,
+                    baseUrl = manual.baseUrl,
+                    accessKey = state.accessKey,
+                    rootPath = resolvedRoot
+                )
+            )
+        },
+        onFailure = { ex ->
+            val msg = ex.message?.takeIf { it.isNotBlank() } ?: "电脑地址格式无效，请输入如 192.168.1.10:9836"
+            Result.failure(IllegalArgumentException(msg))
+        }
+    )
 }
 
 @OptIn(ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
@@ -199,16 +472,28 @@ fun LibraryScreen(
     onOpenWebDavDirectory: (String) -> Unit,
     onNavigateWebDavUp: () -> Boolean,
     onRefreshWebDav: () -> Unit,
+    onStartLanDiscovery: () -> Unit,
+    onStopLanDiscovery: () -> Unit,
+    onRefreshLanDiscovery: () -> Unit,
+    onConnectLanPc: suspend (String, String, String, String, String?) -> String?,
+    onUpdateWebDavPassword: suspend (String, String) -> String?,
+    onLoadRemoteImage: suspend (String, String, Int) -> Bitmap?,
     modifier: Modifier = Modifier
 ) {
     val colors = AnMusicColors.current
     var showSearchBar by rememberSaveable { mutableStateOf(appState.searchQuery.isNotEmpty()) }
     var audioQuickFilter by rememberSaveable { mutableStateOf(AudioQuickFilter.ALL) }
+    var remoteContentFilter by rememberSaveable { mutableStateOf(RemoteContentFilter.ALL) }
+    var remoteImageGridMode by rememberSaveable { mutableStateOf(true) }
     var showCreatePlaylistDialog by rememberSaveable { mutableStateOf(false) }
     var showStatsDialog by rememberSaveable { mutableStateOf(false) }
     var showWebDavEditor by remember { mutableStateOf(false) }
     var webDavToEdit by remember { mutableStateOf<WebDavSource?>(null) }
     var webDavToDelete by remember { mutableStateOf<WebDavSource?>(null) }
+    var showLanPairDialog by remember { mutableStateOf(false) }
+    var lanKeyConnectTarget by remember { mutableStateOf<LanKeyConnectTarget?>(null) }
+    var updateKeySource by remember { mutableStateOf<WebDavSource?>(null) }
+    var viewingImageIndex by remember { mutableStateOf<Int?>(null) }
     var playlistPickerUris by remember { mutableStateOf<List<String>?>(null) }
     var playlistPickerFolderPaths by remember { mutableStateOf<List<String>?>(null) }
     var tagEditorMedia by remember { mutableStateOf<LocalMediaItem?>(null) }
@@ -245,6 +530,11 @@ fun LibraryScreen(
             selectedFolderPaths = emptySet()
             folderBatchMoreExpanded = false
         }
+    }
+
+    LaunchedEffect(appState.activeWebDavSourceId, appState.webDavPathStack) {
+        viewingImageIndex = null
+        remoteContentFilter = RemoteContentFilter.ALL
     }
 
     val folderSelectionMode = appState.libraryTab == LibraryTab.FOLDERS &&
@@ -354,6 +644,20 @@ fun LibraryScreen(
     }
     val unfilteredRemote = remember(webDavEntries) { webDavEntries.mapNotNull { it.mediaItem }.distinctBy { it.uri } }
     val webDavMedia = filterAndSort(unfilteredRemote)
+    val allUnfilteredImagesCount = remember(webDavEntries) { webDavEntries.count { it.isImage } }
+    val webDavImages = remember(webDavEntries, query) {
+        filterRemoteImages(webDavEntries, query)
+    }
+    LaunchedEffect(webDavImages.size) {
+        if (webDavImages.isEmpty()) {
+            viewingImageIndex = null
+        } else {
+            val currentIdx = viewingImageIndex
+            if (currentIdx != null && currentIdx >= webDavImages.size) {
+                viewingImageIndex = webDavImages.lastIndex
+            }
+        }
+    }
     val currentVisibleItems = when (appState.libraryTab) {
         LibraryTab.ALL -> localItems
         LibraryTab.AUDIO -> localAudio
@@ -397,7 +701,7 @@ fun LibraryScreen(
             LibraryTab.CATEGORIES -> if (selectedCategory != null) categoryItems to selectedCategory.title else localItems to "自动分类"
             LibraryTab.FOLDERS -> if (selectedFolder != null) labeledFolderItems to selectedFolder.name else localItems to "全部本地媒体"
             LibraryTab.PLAYLISTS -> if (selectedPlaylist != null) playlistItems to "歌单：${selectedPlaylist.name}" else localItems to "全部本地媒体"
-            LibraryTab.WEBDAV -> webDavMedia to "当前网盘目录"
+            LibraryTab.WEBDAV -> webDavMedia to "当前远程目录"
             LibraryTab.ALL -> localItems to "全部本地媒体"
         }
         if (recommendationEnabled) onTriggerRecommendation(pool, label, appState.libraryTab !in listOf(LibraryTab.VIDEO, LibraryTab.AUDIO))
@@ -1195,132 +1499,65 @@ fun LibraryScreen(
             LibraryTab.WEBDAV -> {
                 val activeSource = appState.webDavSources.firstOrNull { it.id == appState.activeWebDavSourceId }
                 if (activeSource == null) {
-                    Column(modifier = Modifier.fillMaxSize()) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Column(Modifier.weight(1f)) {
-                                Text("WebDAV 网盘挂载", style = MaterialTheme.typography.titleMedium, color = colors.textPrimary)
-                                Text("配合 OpenList / AList 映射夸克网盘、115、阿里或 NAS", style = MaterialTheme.typography.bodySmall, color = colors.textSecondary)
-                            }
-                            MinimalActionChip(label = "+ 添加", selected = true, compact = true, onClick = { webDavToEdit = null; showWebDavEditor = true })
-                        }
-                        HairlineDivider()
-                        if (appState.webDavSources.isEmpty()) {
-                            MinimalEmptyState(
-                                title = "尚未配置 WebDAV 网盘",
-                                subtitle = "在电脑、NAS、云服务器或 Termux 上用 OpenList / AList 挂载夸克网盘后，填入 WebDAV 地址（如 https://nas.example/dav）即可直接在线多轨流播。",
-                                actionLabel = "添加 WebDAV 服务器",
-                                onAction = { webDavToEdit = null; showWebDavEditor = true }
+                    RemoteSourceListContent(
+                        sources = appState.webDavSources,
+                        discoveredPeers = appState.discoveredLanPeers,
+                        isDiscoveringPeers = appState.isDiscoveringLanPeers,
+                        onStartLanDiscovery = onStartLanDiscovery,
+                        onStopLanDiscovery = onStopLanDiscovery,
+                        onRefreshLanDiscovery = onRefreshLanDiscovery,
+                        onOpenSource = onOpenWebDavSource,
+                        onOpenLanPair = { showLanPairDialog = true },
+                        onConnectDiscoveredPeer = { peer ->
+                            lanKeyConnectTarget = LanKeyConnectTarget(
+                                peerName = peer.name,
+                                baseUrl = peer.baseUrl,
+                                rootPath = peer.rootPath,
+                                existingSourceId = null
                             )
-                        } else {
-                            LazyColumn(modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(horizontal = 20.dp, vertical = 6.dp)) {
-                                items(appState.webDavSources, key = { it.id }) { src ->
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth().clickable(role = Role.Button) { onOpenWebDavSource(src.id) }.padding(vertical = 12.dp),
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Box(
-                                            modifier = Modifier.size(40.dp).clip(RoundedCornerShape(10.dp)).background(colors.surface),
-                                            contentAlignment = Alignment.Center
-                                        ) {
-                                            Icon(Icons.Rounded.Cloud, null, tint = colors.textSecondary, modifier = Modifier.size(20.dp))
-                                        }
-                                        Spacer(Modifier.width(12.dp))
-                                        Column(Modifier.weight(1f)) {
-                                            Text(src.name, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium, color = colors.textPrimary)
-                                            Text("${src.baseUrl} · ${src.rootPath}", style = MaterialTheme.typography.bodySmall, color = colors.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                        }
-                                        MinimalIconButton(Icons.Rounded.Edit, "编辑 ${src.name}", onClick = { webDavToEdit = src; showWebDavEditor = true })
-                                        MinimalIconButton(Icons.Rounded.DeleteOutline, "删除 ${src.name}", onClick = { webDavToDelete = src })
-                                    }
-                                    HairlineDivider()
-                                }
-                            }
-                        }
-                    }
+                        },
+                        onUpdateKey = { updateKeySource = it },
+                        onAddCloudSource = { webDavToEdit = null; showWebDavEditor = true },
+                        onEditSource = { webDavToEdit = it; showWebDavEditor = true },
+                        onDeleteSource = { webDavToDelete = it }
+                    )
                 } else {
-                    val currentPath = appState.webDavPathStack.lastOrNull() ?: activeSource.rootPath
-                    val decodedPath = remember(currentPath) { currentPath.split('/').joinToString("/") { Uri.decode(it) } }
-                    Column(modifier = Modifier.fillMaxSize()) {
-                        Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                            MinimalIconButton(Icons.AutoMirrored.Rounded.ArrowBack, "返回上一级网盘目录", onClick = { onNavigateWebDavUp() })
-                            Text(activeSource.name, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
-                            MinimalIconButton(Icons.Rounded.Edit, "编辑服务器", onClick = { webDavToEdit = activeSource; showWebDavEditor = true })
-                            MinimalIconButton(Icons.Rounded.Refresh, "刷新当前网盘目录", onClick = onRefreshWebDav)
-                        }
-                        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp)) {
-                            appState.webDavPathStack.forEachIndexed { index, path ->
-                                val label = if (index == 0) "根目录" else Uri.decode(path.trimEnd('/').substringAfterLast('/'))
-                                MinimalTextControl(label, accessibilityLabel = "祖先目录：$label",
-                                    emphasized = index == appState.webDavPathStack.lastIndex,
-                                    onClick = { onNavigateWebDavAncestor(index) })
-                            }
-                        }
-                        Text(decodedPath.ifEmpty { "/" }, style = MaterialTheme.typography.bodySmall,
-                            modifier = Modifier.fillMaxWidth().heightIn(max = 68.dp).verticalScroll(rememberScrollState())
-                                .padding(horizontal = 16.dp, vertical = 4.dp))
-                        HairlineDivider()
-                        when {
-                            appState.isWebDavLoading -> Text("正在读取目录…", modifier = Modifier.padding(16.dp))
-                            appState.webDavError != null -> MinimalEmptyState(
-                                title = "无法读取网盘目录",
-                                subtitle = appState.webDavError.orEmpty(),
-                                actionLabel = "重试",
-                                onAction = onRefreshWebDav
-                            )
-                            webDavDirectories.isEmpty() && webDavMedia.isEmpty() -> MinimalEmptyState(
-                                title = if (unfilteredRemote.isEmpty()) "当前目录为空" else "暂无匹配文件",
-                                subtitle = "可调整搜索或筛选，或返回上一级目录。"
-                            )
-                            else -> LazyColumn(
-                                modifier = Modifier.fillMaxSize(),
-                                contentPadding = PaddingValues(start = 20.dp, end = 8.dp, bottom = 16.dp)
-                            ) {
-                                items(webDavDirectories, key = { "directory:${activeSource.id}:${it.path}" }) { entry ->
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth().clickable(role = Role.Button) {
-                                            onOpenWebDavDirectory(entry.path)
-                                        }.padding(vertical = 12.dp),
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Icon(Icons.Rounded.Folder, null, tint = colors.textSecondary, modifier = Modifier.size(24.dp))
-                                        Spacer(Modifier.width(12.dp))
-                                        Text(entry.name, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
-                                    }
-                                    HairlineDivider()
-                                }
-                                items(webDavMedia, key = { "media:${activeSource.id}:${it.uri}" }) { item ->
-                                    val id = appState.aliases[item.uri] ?: item.uri
-                                    MediaListRow(
-                                        item = item,
-                                        isPrimary = item.uri == primaryUri,
-                                        isInOverlay = item.uri in overlayUris,
-                                        isPlaying = item.uri in playback.playingUris,
-                                        selectionMode = selectionMode,
-                                        isSelected = item.uri in selectedUris,
-                                        stat = getStatFor(item.uri),
-                                        isFavorite = id in appState.favoriteUris,
-                                        isExcludedFromRecommend = id in appState.excludedRecommendUris,
-                                        tags = appState.tagsByUri[id].orEmpty(),
-                                        onClick = { if (selectionMode) toggleSelectUri(item.uri) else onMediaClick(item, webDavMedia) },
-                                        onLongClick = { if (selectionMode) toggleSelectUri(item.uri) else startMultiSelect(item.uri) },
-                                        onPlayAsAudioPrimary = { onPlayAsAudioPrimary(item, webDavMedia) },
-                                        onAddOverlay = { onAddOverlay(item, webDavMedia) },
-                                        onAddToPlaylist = { playlistPickerUris = listOf(item.uri) },
-                                        onToggleFavorite = { onToggleFavorite(item.uri) },
-                                        onOpenTagEditor = { tagEditorMedia = item },
-                                        onToggleExclude = { onToggleExcludeMedia(item.uri) },
-                                        onHideMedia = null,
-                                        onRemoveFromPlaylist = null
-                                    )
-                                    HairlineDivider()
-                                }
-                            }
-                        }
-                    }
+                    RemoteDirectoryBrowserContent(
+                        activeSource = activeSource,
+                        appState = appState,
+                        playback = playback,
+                        primaryUri = primaryUri,
+                        overlayUris = overlayUris,
+                        selectionMode = selectionMode,
+                        selectedUris = selectedUris,
+                        webDavDirectories = webDavDirectories,
+                        unfilteredRemoteCount = unfilteredRemote.size,
+                        webDavMedia = webDavMedia,
+                        allUnfilteredImagesCount = allUnfilteredImagesCount,
+                        webDavImages = webDavImages,
+                        remoteContentFilter = remoteContentFilter,
+                        remoteImageGridMode = remoteImageGridMode,
+                        viewingImageIndex = viewingImageIndex,
+                        getStatFor = getStatFor,
+                        onSelectRemoteFilter = { remoteContentFilter = it },
+                        onToggleImageGridMode = { remoteImageGridMode = !remoteImageGridMode },
+                        onSetViewingImageIndex = { viewingImageIndex = it },
+                        onNavigateWebDavUp = { onNavigateWebDavUp() },
+                        onNavigateWebDavAncestor = onNavigateWebDavAncestor,
+                        onOpenWebDavDirectory = onOpenWebDavDirectory,
+                        onRefreshWebDav = onRefreshWebDav,
+                        onUpdateKey = { updateKeySource = activeSource },
+                        onEditSource = { webDavToEdit = activeSource; showWebDavEditor = true },
+                        onLoadRemoteImage = onLoadRemoteImage,
+                        onMediaClick = { item -> if (selectionMode) toggleSelectUri(item.uri) else onMediaClick(item, webDavMedia) },
+                        onMediaLongClick = { item -> if (selectionMode) toggleSelectUri(item.uri) else startMultiSelect(item.uri) },
+                        onPlayAsAudioPrimary = { item -> onPlayAsAudioPrimary(item, webDavMedia) },
+                        onAddOverlay = { item -> onAddOverlay(item, webDavMedia) },
+                        onAddToPlaylist = { item -> playlistPickerUris = listOf(item.uri) },
+                        onToggleFavorite = onToggleFavorite,
+                        onOpenTagEditor = { item -> tagEditorMedia = item },
+                        onToggleExclude = onToggleExcludeMedia
+                    )
                 }
             }
         }
@@ -1671,11 +1908,35 @@ fun LibraryScreen(
             webDavToEdit = null
         }
     }
+    if (showLanPairDialog) {
+        LanPairDialog(
+            onConnect = onConnectLanPc,
+            onDismiss = { showLanPairDialog = false }
+        )
+    }
+    lanKeyConnectTarget?.let { target ->
+        LanKeyConnectDialog(
+            peerName = target.peerName,
+            baseUrl = target.baseUrl,
+            rootPath = target.rootPath,
+            existingSourceId = target.existingSourceId,
+            onConnect = onConnectLanPc,
+            onDismiss = { lanKeyConnectTarget = null }
+        )
+    }
+    updateKeySource?.let { source ->
+        UpdateKeyDialog(
+            source = source,
+            onUpdatePassword = onUpdateWebDavPassword,
+            onDismiss = { updateKeySource = null }
+        )
+    }
     webDavToDelete?.let { source ->
         AlertDialog(
             onDismissRequest = { webDavToDelete = null },
-            title = { Text("删除服务器？") },
-            text = { Text("将移除「${source.name}」及其保存的凭据。引用此服务器的曲目将不可用。") },
+            containerColor = colors.background,
+            title = { Text(if (source.isLanPc) "删除局域网电脑？" else "删除服务器？") },
+            text = { Text("将移除「${source.name}」及其保存的凭据。引用此来源的曲目将不可用。") },
             confirmButton = { TextButton(onClick = { webDavToDelete = null; onDeleteWebDavSource(source.id) }) { Text("删除") } },
             dismissButton = { TextButton(onClick = { webDavToDelete = null }) { Text("取消") } }
         )
@@ -2043,7 +2304,8 @@ private fun WebDavSourceDialog(
     fun validate(): WebDavSource? {
         val draft = WebDavSource(draftId, name.trim().ifBlank { "WebDAV" }, baseUrl.trim().trimEnd('/'),
             username.trim(), password, rootPath.trim().ifBlank { "/" },
-            allowInsecureHttp = usesHttp && allowInsecure, credentialRef = original?.credentialRef)
+            allowInsecureHttp = usesHttp && allowInsecure, credentialRef = original?.credentialRef,
+            isLanPc = original?.isLanPc == true)
         addressError = if (usesHttp && !allowInsecure) "请明确允许 HTTP 后再继续"
             else runCatching { WebDavClient.validateSource(draft.copy(rootPath = "/")) }.exceptionOrNull()
                 ?.let { "请输入有效的 WebDAV 地址（协议、主机、端口与路径）" }
@@ -2103,6 +2365,1205 @@ private fun WebDavSourceDialog(
         },
         confirmButton = { TextButton(enabled = !busy, onClick = { submit(true) }) { Text("保存并连接") } },
         dismissButton = { TextButton(enabled = !busy, onClick = { password = ""; onDismiss() }) { Text("取消") } }
+    )
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun RemoteSourceListContent(
+    sources: List<WebDavSource>,
+    discoveredPeers: List<LanDiscoveredPeer>,
+    isDiscoveringPeers: Boolean,
+    onStartLanDiscovery: () -> Unit,
+    onStopLanDiscovery: () -> Unit,
+    onRefreshLanDiscovery: () -> Unit,
+    onOpenSource: (String) -> Unit,
+    onOpenLanPair: () -> Unit,
+    onConnectDiscoveredPeer: (LanDiscoveredPeer) -> Unit,
+    onUpdateKey: (WebDavSource) -> Unit,
+    onAddCloudSource: () -> Unit,
+    onEditSource: (WebDavSource) -> Unit,
+    onDeleteSource: (WebDavSource) -> Unit
+) {
+    val colors = AnMusicColors.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val latestStartDiscovery by rememberUpdatedState(onStartLanDiscovery)
+    val latestStopDiscovery by rememberUpdatedState(onStopLanDiscovery)
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_START -> latestStartDiscovery()
+                Lifecycle.Event.ON_STOP -> latestStopDiscovery()
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            latestStopDiscovery()
+        }
+    }
+
+    val partitionedSources = remember(sources) { partitionRemoteSources(sources) }
+    val largeFont = LocalDensity.current.fontScale >= 1.35f
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 10.dp)
+    ) {
+        // Section 1: 局域网电脑
+        item(key = "lan_section_header") {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "局域网电脑",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = colors.textPrimary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .weight(1f)
+                            .semantics { heading() }
+                    )
+                    MinimalIconButton(
+                        icon = Icons.Rounded.Refresh,
+                        contentDescription = "刷新局域网电脑列表",
+                        tint = colors.textSecondary,
+                        onClick = onRefreshLanDiscovery
+                    )
+                    if (!largeFont) {
+                        MinimalActionChip(
+                            label = "+ 配对连接",
+                            selected = true,
+                            compact = true,
+                            onClick = onOpenLanPair
+                        )
+                    }
+                }
+                if (largeFont) {
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        MinimalActionChip(
+                            label = "+ 配对连接",
+                            selected = true,
+                            compact = true,
+                            onClick = onOpenLanPair
+                        )
+                    }
+                }
+                if (isDiscoveringPeers) {
+                    Text(
+                        text = "正在自动发现同一 Wi-Fi 下的电脑…",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.textSecondary,
+                        modifier = Modifier.padding(top = 2.dp, bottom = 6.dp)
+                    )
+                    LinearProgressIndicator(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(2.dp),
+                        color = colors.accent,
+                        trackColor = colors.divider
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                } else {
+                    Spacer(modifier = Modifier.height(4.dp))
+                }
+            }
+        }
+
+        if (discoveredPeers.isNotEmpty()) {
+            items(discoveredPeers, key = { "lan_peer:${it.addressKey}" }) { peer ->
+                val savedMatch = findMatchingLanSource(peer, partitionedSources.lanPcs)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .sizeIn(minHeight = 56.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable(
+                            role = Role.Button,
+                            onClickLabel = if (savedMatch != null) "打开局域网电脑 ${peer.name}" else "连接局域网电脑 ${peer.name}"
+                        ) {
+                            if (savedMatch != null) onOpenSource(savedMatch.id)
+                            else onConnectDiscoveredPeer(peer)
+                        }
+                        .padding(vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(40.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(colors.surface),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Computer,
+                            contentDescription = null,
+                            tint = colors.accent,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = peer.name,
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium,
+                            color = colors.textPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = "${peer.host}:${peer.port}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.textSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = if (savedMatch != null) "已保存" else "连接",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = if (savedMatch != null) FontWeight.Normal else FontWeight.SemiBold,
+                        color = if (savedMatch != null) colors.textSecondary else colors.accent,
+                        maxLines = 1,
+                        modifier = Modifier.padding(horizontal = 6.dp)
+                    )
+                }
+                HairlineDivider()
+            }
+        } else if (!isDiscoveringPeers) {
+            item(key = "lan_empty_hint") {
+                Text(
+                    text = "同一 Wi-Fi 下在电脑运行 anmusic-share.exe 将自动显示，或点「+ 配对连接」粘贴配对码。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.textSecondary,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(colors.surface)
+                        .padding(horizontal = 12.dp, vertical = 10.dp)
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+            }
+        }
+
+        if (partitionedSources.lanPcs.isNotEmpty()) {
+            item(key = "lan_saved_subheader") {
+                Text(
+                    text = "已保存的电脑",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.textSecondary,
+                    modifier = Modifier
+                        .padding(top = 10.dp, bottom = 2.dp)
+                        .semantics { heading() }
+                )
+            }
+            items(partitionedSources.lanPcs, key = { "lan_saved:${it.id}" }) { src ->
+                val isOnline = isLanSourceOnline(src, discoveredPeers)
+                SavedLanPcRow(
+                    source = src,
+                    isOnline = isOnline,
+                    onOpen = { onOpenSource(src.id) },
+                    onUpdateKey = { onUpdateKey(src) },
+                    onEdit = { onEditSource(src) },
+                    onDelete = { onDeleteSource(src) }
+                )
+                HairlineDivider()
+            }
+        }
+
+        // Section 2: WebDAV 网盘
+        item(key = "cloud_section_divider") {
+            Spacer(modifier = Modifier.height(16.dp))
+            HairlineDivider()
+            Spacer(modifier = Modifier.height(12.dp))
+        }
+
+        item(key = "cloud_section_header") {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "WebDAV 网盘",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = colors.textPrimary,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.semantics { heading() }
+                        )
+                        Text(
+                            text = "配合 OpenList / AList、个人网盘或 NAS 浏览与流播",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.textSecondary,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    if (!largeFont) {
+                        Spacer(modifier = Modifier.width(8.dp))
+                        MinimalActionChip(
+                            label = "+ 添加",
+                            selected = true,
+                            compact = true,
+                            onClick = onAddCloudSource
+                        )
+                    }
+                }
+                if (largeFont) {
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        MinimalActionChip(
+                            label = "+ 添加",
+                            selected = true,
+                            compact = true,
+                            onClick = onAddCloudSource
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.height(6.dp))
+            }
+        }
+
+        if (partitionedSources.cloudDrives.isEmpty()) {
+            item(key = "cloud_empty") {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(colors.surface)
+                        .padding(horizontal = 14.dp, vertical = 14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "尚未配置 WebDAV 网盘",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Medium,
+                        color = colors.textPrimary
+                    )
+                    Text(
+                        text = "填入 OpenList / AList 或个人 NAS 的 WebDAV 地址（如 https://nas.example/dav），即可在线多轨流播与浏览图片。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.textSecondary
+                    )
+                    MinimalActionChip(
+                        label = "添加 WebDAV 服务器",
+                        selected = true,
+                        compact = true,
+                        onClick = onAddCloudSource
+                    )
+                }
+            }
+        } else {
+            items(partitionedSources.cloudDrives, key = { "cloud:${it.id}" }) { src ->
+                CloudWebDavRow(
+                    source = src,
+                    compactMenu = largeFont,
+                    onOpen = { onOpenSource(src.id) },
+                    onUpdatePassword = { onUpdateKey(src) },
+                    onEdit = { onEditSource(src) },
+                    onDelete = { onDeleteSource(src) }
+                )
+                HairlineDivider()
+            }
+        }
+
+        item(key = "remote_bottom_spacer") {
+            Spacer(modifier = Modifier.height(16.dp))
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun RemoteDirectoryBrowserContent(
+    activeSource: WebDavSource,
+    appState: AppUiState,
+    playback: LibraryPlayback,
+    primaryUri: String?,
+    overlayUris: Set<String>,
+    selectionMode: Boolean,
+    selectedUris: Set<String>,
+    webDavDirectories: List<WebDavEntry>,
+    unfilteredRemoteCount: Int,
+    webDavMedia: List<LocalMediaItem>,
+    allUnfilteredImagesCount: Int,
+    webDavImages: List<WebDavEntry>,
+    remoteContentFilter: RemoteContentFilter,
+    remoteImageGridMode: Boolean,
+    viewingImageIndex: Int?,
+    getStatFor: (String) -> MediaStat?,
+    onSelectRemoteFilter: (RemoteContentFilter) -> Unit,
+    onToggleImageGridMode: () -> Unit,
+    onSetViewingImageIndex: (Int?) -> Unit,
+    onNavigateWebDavUp: () -> Unit,
+    onNavigateWebDavAncestor: (Int) -> Unit,
+    onOpenWebDavDirectory: (String) -> Unit,
+    onRefreshWebDav: () -> Unit,
+    onUpdateKey: () -> Unit,
+    onEditSource: () -> Unit,
+    onLoadRemoteImage: suspend (String, String, Int) -> Bitmap?,
+    onMediaClick: (LocalMediaItem) -> Unit,
+    onMediaLongClick: (LocalMediaItem) -> Unit,
+    onPlayAsAudioPrimary: (LocalMediaItem) -> Unit,
+    onAddOverlay: (LocalMediaItem) -> Unit,
+    onAddToPlaylist: (LocalMediaItem) -> Unit,
+    onToggleFavorite: (String) -> Unit,
+    onOpenTagEditor: (LocalMediaItem) -> Unit,
+    onToggleExclude: (String) -> Unit
+) {
+    val colors = AnMusicColors.current
+    val currentPath = appState.webDavPathStack.lastOrNull() ?: activeSource.rootPath
+    val decodedPath = remember(currentPath) { currentPath.split('/').joinToString("/") { Uri.decode(it) } }
+    val effectiveRemoteFilter = if (allUnfilteredImagesCount == 0) RemoteContentFilter.ALL else remoteContentFilter
+    val remotePartition = remember(webDavDirectories, webDavMedia, webDavImages, effectiveRemoteFilter) {
+        filterRemoteDirectoryContent(webDavDirectories, webDavMedia, webDavImages, effectiveRemoteFilter)
+    }
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            MinimalIconButton(Icons.AutoMirrored.Rounded.ArrowBack, "返回上一级远程目录", onClick = onNavigateWebDavUp)
+            Text(
+                text = activeSource.name,
+                style = MaterialTheme.typography.titleMedium,
+                color = colors.textPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            if (activeSource.isLanPc) {
+                MinimalIconButton(
+                    icon = Icons.Rounded.Key,
+                    contentDescription = "更新访问密钥",
+                    onClick = onUpdateKey
+                )
+            } else {
+                MinimalIconButton(
+                    icon = Icons.Rounded.Edit,
+                    contentDescription = "编辑服务器",
+                    onClick = onEditSource
+                )
+            }
+            MinimalIconButton(Icons.Rounded.Refresh, "刷新当前远程目录", onClick = onRefreshWebDav)
+        }
+        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp)) {
+            appState.webDavPathStack.forEachIndexed { index, path ->
+                val label = if (index == 0) "根目录" else Uri.decode(path.trimEnd('/').substringAfterLast('/'))
+                MinimalTextControl(
+                    label = label,
+                    accessibilityLabel = "祖先目录：$label",
+                    emphasized = index == appState.webDavPathStack.lastIndex,
+                    onClick = { onNavigateWebDavAncestor(index) }
+                )
+            }
+        }
+        Text(
+            text = decodedPath.ifEmpty { "/" },
+            style = MaterialTheme.typography.bodySmall,
+            color = colors.textSecondary,
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = 68.dp)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 4.dp)
+        )
+        HairlineDivider()
+
+        if (!appState.isWebDavLoading && appState.webDavError == null && allUnfilteredImagesCount > 0) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Row(
+                    modifier = Modifier.selectableGroup(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    MinimalActionChip(
+                        label = RemoteContentFilter.ALL.label,
+                        selected = effectiveRemoteFilter == RemoteContentFilter.ALL,
+                        compact = true,
+                        selectionRole = Role.RadioButton,
+                        onClick = { onSelectRemoteFilter(RemoteContentFilter.ALL) }
+                    )
+                    MinimalActionChip(
+                        label = "${RemoteContentFilter.MEDIA.label} (${webDavMedia.size})",
+                        selected = effectiveRemoteFilter == RemoteContentFilter.MEDIA,
+                        compact = true,
+                        selectionRole = Role.RadioButton,
+                        onClick = { onSelectRemoteFilter(RemoteContentFilter.MEDIA) }
+                    )
+                    MinimalActionChip(
+                        label = "${RemoteContentFilter.IMAGES.label} (${webDavImages.size})",
+                        selected = effectiveRemoteFilter == RemoteContentFilter.IMAGES,
+                        compact = true,
+                        selectionRole = Role.RadioButton,
+                        onClick = { onSelectRemoteFilter(RemoteContentFilter.IMAGES) }
+                    )
+                }
+                if (effectiveRemoteFilter != RemoteContentFilter.MEDIA && webDavImages.isNotEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .padding(horizontal = 2.dp)
+                            .width(1.dp)
+                            .height(14.dp)
+                            .background(colors.divider)
+                    )
+                    MinimalIconButton(
+                        icon = if (remoteImageGridMode) Icons.AutoMirrored.Rounded.ViewList else Icons.Rounded.GridView,
+                        contentDescription = if (remoteImageGridMode) "切换图片为列表视图" else "切换图片为网格视图",
+                        onClick = onToggleImageGridMode
+                    )
+                }
+            }
+            HairlineDivider()
+        }
+
+        when {
+            appState.isWebDavLoading -> Text("正在读取目录…", modifier = Modifier.padding(16.dp))
+            appState.webDavError != null -> {
+                val errorText = appState.webDavError.orEmpty()
+                val isAuthErr = isAuthErrorMessage(errorText)
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 24.dp, vertical = 20.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center
+                ) {
+                    Text(
+                        text = when {
+                            isAuthErr && activeSource.isLanPc -> "访问密钥无效或已变更"
+                            isAuthErr -> "凭据校验失败"
+                            else -> "无法读取远程目录"
+                        },
+                        style = MaterialTheme.typography.titleMedium,
+                        color = colors.textPrimary
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = errorText,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.textSecondary
+                    )
+                    Spacer(modifier = Modifier.height(14.dp))
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        if (isAuthErr) {
+                            MinimalActionChip(
+                                label = if (activeSource.isLanPc) "更新密钥" else "更新密码",
+                                selected = true,
+                                onClick = onUpdateKey
+                            )
+                        }
+                        MinimalActionChip(
+                            label = "重试",
+                            selected = !isAuthErr,
+                            onClick = onRefreshWebDav
+                        )
+                    }
+                }
+            }
+            remotePartition.isEmpty -> MinimalEmptyState(
+                title = when {
+                    unfilteredRemoteCount == 0 && allUnfilteredImagesCount == 0 && webDavDirectories.isEmpty() -> "当前目录为空"
+                    effectiveRemoteFilter != RemoteContentFilter.ALL -> "暂无匹配的${effectiveRemoteFilter.label}"
+                    else -> "暂无匹配文件"
+                },
+                subtitle = "可调整搜索或筛选，或返回上一级目录。",
+                actionLabel = if (effectiveRemoteFilter != RemoteContentFilter.ALL) "查看全部" else null,
+                onAction = if (effectiveRemoteFilter != RemoteContentFilter.ALL) ({ onSelectRemoteFilter(RemoteContentFilter.ALL) }) else null
+            )
+            else -> LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(start = 20.dp, end = 8.dp, bottom = 16.dp)
+            ) {
+                items(remotePartition.directories, key = { "directory:${activeSource.id}:${it.path}" }) { entry ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(role = Role.Button) { onOpenWebDavDirectory(entry.path) }
+                            .padding(vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(Icons.Rounded.Folder, null, tint = colors.textSecondary, modifier = Modifier.size(24.dp))
+                        Spacer(Modifier.width(12.dp))
+                        Text(entry.name, style = MaterialTheme.typography.bodyMedium, color = colors.textPrimary, modifier = Modifier.weight(1f))
+                    }
+                    HairlineDivider()
+                }
+                items(remotePartition.media, key = { "media:${activeSource.id}:${it.uri}" }) { item ->
+                    val id = appState.aliases[item.uri] ?: item.uri
+                    MediaListRow(
+                        item = item,
+                        isPrimary = item.uri == primaryUri,
+                        isInOverlay = item.uri in overlayUris,
+                        isPlaying = item.uri in playback.playingUris,
+                        selectionMode = selectionMode,
+                        isSelected = item.uri in selectedUris,
+                        stat = getStatFor(item.uri),
+                        isFavorite = id in appState.favoriteUris,
+                        isExcludedFromRecommend = id in appState.excludedRecommendUris,
+                        tags = appState.tagsByUri[id].orEmpty(),
+                        onClick = { onMediaClick(item) },
+                        onLongClick = { onMediaLongClick(item) },
+                        onPlayAsAudioPrimary = { onPlayAsAudioPrimary(item) },
+                        onAddOverlay = { onAddOverlay(item) },
+                        onAddToPlaylist = { onAddToPlaylist(item) },
+                        onToggleFavorite = { onToggleFavorite(item.uri) },
+                        onOpenTagEditor = { onOpenTagEditor(item) },
+                        onToggleExclude = { onToggleExclude(item.uri) },
+                        onHideMedia = null,
+                        onRemoveFromPlaylist = null
+                    )
+                    HairlineDivider()
+                }
+                if (remotePartition.images.isNotEmpty()) {
+                    if (effectiveRemoteFilter == RemoteContentFilter.ALL) {
+                        item(key = "images_section_header:${activeSource.id}") {
+                            Text(
+                                text = "图片 (${remotePartition.images.size})",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = colors.textSecondary,
+                                modifier = Modifier
+                                    .padding(top = 12.dp, bottom = 8.dp)
+                                    .semantics { heading() }
+                            )
+                        }
+                    } else {
+                        item(key = "images_top_spacer:${activeSource.id}") {
+                            Spacer(modifier = Modifier.height(8.dp))
+                        }
+                    }
+
+                    if (remoteImageGridMode) {
+                        val imageRows = remotePartition.images.chunked(3)
+                        itemsIndexed(
+                            items = imageRows,
+                            key = { rowIdx, row ->
+                                "img_grid_row:${activeSource.id}:$rowIdx:${row.firstOrNull()?.fullUrl.orEmpty()}"
+                            }
+                        ) { rowIndex, rowEntries ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(end = 12.dp, bottom = 6.dp),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                for (colIndex in 0 until 3) {
+                                    if (colIndex < rowEntries.size) {
+                                        val entry = rowEntries[colIndex]
+                                        val flatIndex = rowIndex * 3 + colIndex
+                                        val tileShape = RoundedCornerShape(8.dp)
+                                        Box(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .aspectRatio(1f)
+                                                .clip(tileShape)
+                                                .border(BorderStroke(1.dp, colors.divider), tileShape)
+                                                .clickable(
+                                                    role = Role.Button,
+                                                    onClickLabel = "查看图片 ${entry.name}"
+                                                ) {
+                                                    onSetViewingImageIndex(flatIndex)
+                                                }
+                                        ) {
+                                            RemoteImageThumbnail(
+                                                sourceId = activeSource.id,
+                                                entry = entry,
+                                                loadImage = onLoadRemoteImage,
+                                                modifier = Modifier.fillMaxSize()
+                                            )
+                                        }
+                                    } else {
+                                        Spacer(modifier = Modifier.weight(1f))
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        itemsIndexed(
+                            items = remotePartition.images,
+                            key = { _, entry -> "img_list:${activeSource.id}:${entry.fullUrl}" }
+                        ) { idx, entry ->
+                            val thumbShape = RoundedCornerShape(8.dp)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .sizeIn(minHeight = 60.dp)
+                                    .clickable(
+                                        role = Role.Button,
+                                        onClickLabel = "查看图片 ${entry.name}"
+                                    ) {
+                                        onSetViewingImageIndex(idx)
+                                    }
+                                    .padding(top = 8.dp, bottom = 8.dp, end = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                RemoteImageThumbnail(
+                                    sourceId = activeSource.id,
+                                    entry = entry,
+                                    loadImage = onLoadRemoteImage,
+                                    modifier = Modifier
+                                        .size(48.dp)
+                                        .clip(thumbShape)
+                                        .border(BorderStroke(1.dp, colors.divider), thumbShape)
+                                )
+                                Spacer(modifier = Modifier.width(12.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = entry.name,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.Medium,
+                                        color = colors.textPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    val sizeLabel = formatFileSizeBytes(entry.sizeBytes)
+                                    Text(
+                                        text = if (sizeLabel.isNotEmpty()) "图片 · $sizeLabel" else "图片",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = colors.textSecondary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                            HairlineDivider(modifier = Modifier.padding(end = 12.dp))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (viewingImageIndex != null && webDavImages.isNotEmpty()) {
+        RemoteImageViewer(
+            sourceId = activeSource.id,
+            images = webDavImages,
+            initialIndex = viewingImageIndex.coerceIn(0, webDavImages.lastIndex),
+            loadImage = onLoadRemoteImage,
+            onDismiss = { onSetViewingImageIndex(null) }
+        )
+    }
+}
+
+@Composable
+private fun SavedLanPcRow(
+    source: WebDavSource,
+    isOnline: Boolean,
+    onOpen: () -> Unit,
+    onUpdateKey: () -> Unit,
+    onEdit: () -> Unit,
+    onDelete: () -> Unit
+) {
+    val colors = AnMusicColors.current
+    var menuExpanded by remember { mutableStateOf(false) }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .sizeIn(minHeight = 56.dp)
+            .clickable(role = Role.Button, onClickLabel = "打开局域网电脑 ${source.name}", onClick = onOpen)
+            .padding(vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            modifier = Modifier
+                .size(40.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(colors.surface),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Computer,
+                contentDescription = null,
+                tint = if (isOnline) colors.accent else colors.textSecondary,
+                modifier = Modifier.size(20.dp)
+            )
+        }
+        Spacer(modifier = Modifier.width(12.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = source.name,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium,
+                    color = colors.textPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false)
+                )
+                if (isOnline) {
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Box(
+                        modifier = Modifier
+                            .size(6.dp)
+                            .clip(CircleShape)
+                            .background(colors.accent)
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text(
+                        text = "在线",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.textPrimary,
+                        maxLines = 1
+                    )
+                }
+            }
+            Text(
+                text = source.baseUrl,
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.textSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        Box {
+            MinimalIconButton(
+                icon = Icons.Rounded.MoreVert,
+                contentDescription = "更多操作：${source.name}",
+                onClick = { menuExpanded = true }
+            )
+            DropdownMenu(
+                expanded = menuExpanded,
+                onDismissRequest = { menuExpanded = false },
+                containerColor = colors.background
+            ) {
+                DropdownMenuItem(
+                    text = { Text("更新密钥", color = colors.textPrimary) },
+                    onClick = { menuExpanded = false; onUpdateKey() }
+                )
+                DropdownMenuItem(
+                    text = { Text("编辑", color = colors.textPrimary) },
+                    onClick = { menuExpanded = false; onEdit() }
+                )
+                DropdownMenuItem(
+                    text = { Text("删除", color = colors.boostWarning) },
+                    onClick = { menuExpanded = false; onDelete() }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun CloudWebDavRow(
+    source: WebDavSource,
+    compactMenu: Boolean,
+    onOpen: () -> Unit,
+    onUpdatePassword: () -> Unit,
+    onEdit: () -> Unit,
+    onDelete: () -> Unit
+) {
+    val colors = AnMusicColors.current
+    var menuExpanded by remember { mutableStateOf(false) }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .sizeIn(minHeight = 56.dp)
+            .clickable(role = Role.Button, onClickLabel = "打开 WebDAV 服务器 ${source.name}", onClick = onOpen)
+            .padding(vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            modifier = Modifier
+                .size(40.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(colors.surface),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(Icons.Rounded.Cloud, null, tint = colors.textSecondary, modifier = Modifier.size(20.dp))
+        }
+        Spacer(modifier = Modifier.width(12.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = source.name,
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.Medium,
+                color = colors.textPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = "${source.baseUrl} · ${source.rootPath}",
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.textSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        if (compactMenu) {
+            Box {
+                MinimalIconButton(
+                    icon = Icons.Rounded.MoreVert,
+                    contentDescription = "更多操作：${source.name}",
+                    onClick = { menuExpanded = true }
+                )
+                DropdownMenu(
+                    expanded = menuExpanded,
+                    onDismissRequest = { menuExpanded = false },
+                    containerColor = colors.background
+                ) {
+                    DropdownMenuItem(
+                        text = { Text("更新密码", color = colors.textPrimary) },
+                        onClick = { menuExpanded = false; onUpdatePassword() }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("编辑", color = colors.textPrimary) },
+                        onClick = { menuExpanded = false; onEdit() }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("删除", color = colors.boostWarning) },
+                        onClick = { menuExpanded = false; onDelete() }
+                    )
+                }
+            }
+        } else {
+            MinimalIconButton(Icons.Rounded.Edit, "编辑 ${source.name}", onClick = onEdit)
+            MinimalIconButton(Icons.Rounded.DeleteOutline, "删除 ${source.name}", onClick = onDelete)
+        }
+    }
+}
+
+@Composable
+private fun AccessKeyField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    label: String,
+    enabled: Boolean = true,
+    placeholder: String? = null
+) {
+    val colors = AnMusicColors.current
+    var visible by remember { mutableStateOf(false) }
+
+    OutlinedTextField(
+        value = value,
+        onValueChange = onValueChange,
+        label = { Text(label) },
+        placeholder = placeholder?.let { hint -> { Text(hint) } },
+        singleLine = true,
+        enabled = enabled,
+        visualTransformation = if (visible) VisualTransformation.None else PasswordVisualTransformation(),
+        keyboardOptions = KeyboardOptions(
+            keyboardType = KeyboardType.Password,
+            imeAction = ImeAction.Done
+        ),
+        trailingIcon = {
+            MinimalIconButton(
+                icon = if (visible) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                contentDescription = if (visible) "隐藏密钥" else "显示密钥",
+                tint = colors.textSecondary,
+                enabled = enabled,
+                onClick = { visible = !visible }
+            )
+        },
+        modifier = Modifier.fillMaxWidth()
+    )
+}
+
+@Composable
+private fun LanKeyConnectDialog(
+    peerName: String,
+    baseUrl: String,
+    rootPath: String,
+    existingSourceId: String?,
+    onConnect: suspend (String, String, String, String, String?) -> String?,
+    onDismiss: () -> Unit
+) {
+    val colors = AnMusicColors.current
+    val scope = rememberCoroutineScope()
+    var accessKey by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+
+    AlertDialog(
+        modifier = Modifier.imePadding(),
+        onDismissRequest = { if (!busy) { accessKey = ""; onDismiss() } },
+        containerColor = colors.background,
+        title = { Text("连接局域网电脑", color = colors.textPrimary) },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = peerName,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = colors.textPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = baseUrl,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.textSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                AccessKeyField(
+                    value = accessKey,
+                    onValueChange = { accessKey = it; error = null },
+                    label = "访问密钥",
+                    placeholder = "输入电脑终端显示的访问密钥",
+                    enabled = !busy
+                )
+                if (busy) {
+                    Text("正在验证密钥并连接…", style = MaterialTheme.typography.bodySmall, color = colors.textSecondary)
+                }
+                error?.let { msg ->
+                    Text(
+                        text = msg,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = !busy && accessKey.isNotBlank(),
+                onClick = {
+                    busy = true
+                    error = null
+                    scope.launch {
+                        try {
+                            val err = onConnect(peerName, baseUrl, accessKey, rootPath, existingSourceId)
+                            if (err == null) {
+                                accessKey = ""
+                                onDismiss()
+                            } else {
+                                error = err
+                            }
+                        } finally {
+                            busy = false
+                        }
+                    }
+                }
+            ) {
+                Text("连接", color = colors.textPrimary, fontWeight = FontWeight.SemiBold)
+            }
+        },
+        dismissButton = {
+            TextButton(enabled = !busy, onClick = { accessKey = ""; onDismiss() }) {
+                Text("取消", color = colors.textSecondary)
+            }
+        }
+    )
+}
+
+@Composable
+private fun LanPairDialog(
+    onConnect: suspend (String, String, String, String, String?) -> String?,
+    onDismiss: () -> Unit
+) {
+    val colors = AnMusicColors.current
+    val scope = rememberCoroutineScope()
+    var form by remember { mutableStateOf(LanPairFormState()) }
+    var busy by remember { mutableStateOf(false) }
+
+    fun submit() {
+        val resolved = resolveLanPairSubmission(form).getOrElse { ex ->
+            form = form.copy(submitError = ex.message ?: "输入无效，请检查后重试")
+            return
+        }
+        busy = true
+        form = form.copy(submitError = null)
+        scope.launch {
+            try {
+                val err = onConnect(resolved.name, resolved.baseUrl, resolved.accessKey, resolved.rootPath, null)
+                if (err == null) {
+                    form = LanPairFormState()
+                    onDismiss()
+                } else {
+                    form = form.copy(submitError = err)
+                }
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    AlertDialog(
+        modifier = Modifier.imePadding(),
+        onDismissRequest = { if (!busy) { form = LanPairFormState(); onDismiss() } },
+        containerColor = colors.background,
+        title = { Text("配对连接局域网电脑", color = colors.textPrimary) },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedTextField(
+                    value = form.pairingCode,
+                    onValueChange = { form = onLanPairingCodeChanged(form, it) },
+                    label = { Text("配对码（粘贴自动填充）") },
+                    placeholder = { Text("anmusic-lan://192.168.1.10:9836?...") },
+                    isError = form.parseError != null,
+                    supportingText = form.parseError?.let { msg -> { Text(msg) } },
+                    singleLine = true,
+                    enabled = !busy,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = form.address,
+                    onValueChange = { form = onLanManualAddressChanged(form, it) },
+                    label = { Text("电脑地址（IP:端口）") },
+                    placeholder = { Text("192.168.1.10:9836") },
+                    singleLine = true,
+                    enabled = !busy,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = form.pcName,
+                    onValueChange = { form = form.copy(pcName = it, submitError = null) },
+                    label = { Text("电脑名称（可选）") },
+                    placeholder = { Text("如：书房电脑") },
+                    singleLine = true,
+                    enabled = !busy,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                AccessKeyField(
+                    value = form.accessKey,
+                    onValueChange = { form = form.copy(accessKey = it, submitError = null) },
+                    label = "访问密钥",
+                    placeholder = "输入或由配对码自动填入",
+                    enabled = !busy
+                )
+                if (busy) {
+                    Text("正在连接…", style = MaterialTheme.typography.bodySmall, color = colors.textSecondary)
+                }
+                form.submitError?.let { msg ->
+                    Text(
+                        text = msg,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(enabled = !busy && form.canSubmit, onClick = ::submit) {
+                Text("连接", color = colors.textPrimary, fontWeight = FontWeight.SemiBold)
+            }
+        },
+        dismissButton = {
+            TextButton(enabled = !busy, onClick = { form = LanPairFormState(); onDismiss() }) {
+                Text("取消", color = colors.textSecondary)
+            }
+        }
+    )
+}
+
+@Composable
+private fun UpdateKeyDialog(
+    source: WebDavSource,
+    onUpdatePassword: suspend (String, String) -> String?,
+    onDismiss: () -> Unit
+) {
+    val colors = AnMusicColors.current
+    val scope = rememberCoroutineScope()
+    var newKey by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+
+    AlertDialog(
+        modifier = Modifier.imePadding(),
+        onDismissRequest = { if (!busy) { newKey = ""; onDismiss() } },
+        containerColor = colors.background,
+        title = { Text(if (source.isLanPc) "更新访问密钥" else "更新服务器密码", color = colors.textPrimary) },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = source.name,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = colors.textPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = source.baseUrl,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.textSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                AccessKeyField(
+                    value = newKey,
+                    onValueChange = { newKey = it; error = null },
+                    label = if (source.isLanPc) "新访问密钥" else "新密码",
+                    enabled = !busy
+                )
+                if (busy) {
+                    Text("正在校验并保存…", style = MaterialTheme.typography.bodySmall, color = colors.textSecondary)
+                }
+                error?.let { msg ->
+                    Text(
+                        text = msg,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = !busy && newKey.isNotBlank(),
+                onClick = {
+                    busy = true
+                    error = null
+                    scope.launch {
+                        try {
+                            val err = onUpdatePassword(source.id, newKey)
+                            if (err == null) {
+                                newKey = ""
+                                onDismiss()
+                            } else {
+                                error = err
+                            }
+                        } finally {
+                            busy = false
+                        }
+                    }
+                }
+            ) {
+                Text("保存并重连", color = colors.textPrimary, fontWeight = FontWeight.SemiBold)
+            }
+        },
+        dismissButton = {
+            TextButton(enabled = !busy, onClick = { newKey = ""; onDismiss() }) {
+                Text("取消", color = colors.textSecondary)
+            }
+        }
     )
 }
 
