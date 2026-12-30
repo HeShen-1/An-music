@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -95,6 +96,19 @@ func run(opts options, gui bool) error {
 		return err
 	}
 	filename := filepath.Join(configDir, "AnMusicShare", "config.json")
+	if gui {
+		filename, err = filepath.Abs(filename)
+		if err != nil {
+			return err
+		}
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		release, err := acquireGUIInstance(filename, opts.dirs)
+		if err != nil || release == nil {
+			return err
+		}
+		defer release()
+	}
 	c, err := loadConfig(filename)
 	if err != nil {
 		return fmt.Errorf("读取配置失败 %s: %w", filename, err)
