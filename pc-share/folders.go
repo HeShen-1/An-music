@@ -9,10 +9,11 @@ import (
 )
 
 type shareStore struct {
-	mu       sync.RWMutex
-	filename string
-	cfg      config
-	roots    map[string]*sandbox // alias -> active root, excluding unavailable drives
+	mu             sync.RWMutex
+	filename       string
+	cfg            config
+	startupWarning error
+	roots          map[string]*sandbox // alias -> active root, excluding unavailable drives
 }
 
 // Explicit CLI paths replace the saved list. The GUI adds dropped paths
@@ -36,8 +37,11 @@ func openStore(filename string, c config, dirs []string) (*shareStore, error) {
 		}
 	}
 	if err := s.save(s.cfg); err != nil {
-		s.close()
-		return nil, err
+		if c.identityPending || !slices.Equal(c.Folders, s.cfg.Folders) || !configLockError(err) {
+			s.close()
+			return nil, err
+		}
+		s.startupWarning = fmt.Errorf("警告：无法更新上次共享目录，将继续使用已加载的配置。%w", err)
 	}
 	return s, nil
 }
@@ -51,6 +55,7 @@ func (s *shareStore) save(c config) error {
 	if err := c.save(s.filename); err != nil {
 		return fmt.Errorf("保存配置失败：%w", err)
 	}
+	c.identityPending = false
 	s.cfg = c
 	return nil
 }

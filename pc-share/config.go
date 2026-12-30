@@ -8,7 +8,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"syscall"
+	"time"
 	"unicode"
 	"unicode/utf8"
 )
@@ -23,6 +26,8 @@ type config struct {
 	Folders  []sharedFolder `json:"folders,omitempty"`
 	LastDir  string         `json:"lastDir,omitempty"`
 	FixedKey string         `json:"fixedKey,omitempty"`
+
+	identityPending bool // A generated device ID or changed fixed key must be saved before serving.
 }
 
 func loadConfig(filename string) (config, error) {
@@ -41,6 +46,7 @@ func loadConfig(filename string) (config, error) {
 		id[6] = (id[6] & 0x0f) | 0x40
 		id[8] = (id[8] & 0x3f) | 0x80
 		c.DeviceID = hex.EncodeToString(id[:])
+		c.identityPending = true
 	} else if b, err := hex.DecodeString(c.DeviceID); err != nil || len(b) != 16 ||
 		b[6]>>4 != 4 || b[8]>>6 != 2 || strings.ToLower(c.DeviceID) != c.DeviceID {
 		return c, errors.New("配置中的 deviceId 格式无效")
@@ -73,7 +79,9 @@ func (c config) save(filename string) error {
 		return err
 	}
 	defer os.Remove(tmp.Name())
-	err = json.NewEncoder(tmp).Encode(c)
+	if err = json.NewEncoder(tmp).Encode(c); err == nil {
+		err = tmp.Sync()
+	}
 	closeErr := tmp.Close()
 	if err != nil {
 		return err
@@ -81,7 +89,25 @@ func (c config) save(filename string) error {
 	if closeErr != nil {
 		return closeErr
 	}
-	return os.Rename(tmp.Name(), filename)
+	return renameWithRetry(func() error { return os.Rename(tmp.Name(), filename) })
+}
+
+func configLockError(err error) bool {
+	if errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.EBUSY) || errors.Is(err, syscall.EAGAIN) {
+		return true
+	}
+	// ERROR_SHARING_VIOLATION and ERROR_LOCK_VIOLATION have unrelated meanings on Unix.
+	return runtime.GOOS == "windows" && (errors.Is(err, syscall.Errno(32)) || errors.Is(err, syscall.Errno(33)))
+}
+
+func renameWithRetry(rename func() error) error {
+	for attempt := 1; ; attempt++ {
+		err := rename()
+		if err == nil || attempt == 5 || !configLockError(err) {
+			return err
+		}
+		time.Sleep(time.Duration(attempt) * 25 * time.Millisecond)
+	}
 }
 
 const alphabet = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
@@ -109,7 +135,8 @@ func (c *config) accessKey(custom string, ephemeral, reset bool) (string, error)
 	if !utf8.ValidString(key) || utf8.RuneCountInString(key) < 4 || strings.IndexFunc(key, unicode.IsControl) >= 0 {
 		return "", errors.New("密钥至少需要 4 个字符，不能含控制字符")
 	}
-	if !ephemeral {
+	if !ephemeral && key != c.FixedKey {
+		c.identityPending = true
 		c.FixedKey = key
 	}
 	return key, nil
