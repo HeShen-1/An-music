@@ -88,6 +88,16 @@ func sameDirectory(a, b string) bool {
 	return err == nil && os.SameFile(first, second)
 }
 
+func (s *shareStore) addDirs(paths []string) error {
+	var failures []error
+	for _, dir := range paths {
+		if err := s.add(dir); err != nil {
+			failures = append(failures, err)
+		}
+	}
+	return errors.Join(failures...)
+}
+
 func (s *shareStore) add(dir string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

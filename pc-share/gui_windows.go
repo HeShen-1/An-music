@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"runtime"
 	"slices"
 	"strings"
 	"syscall"
@@ -16,7 +15,7 @@ import (
 const (
 	windowsGUI    = true
 	title         = "AnMusic 局域网共享"
-	className     = "AnMusicShareWindow"
+	editorClass   = "AnMusicShareEditor"
 	wmDestroy     = 0x0002
 	wmClose       = 0x0010
 	wmEndSession  = 0x0016
@@ -91,6 +90,7 @@ type windowClass struct {
 
 type window struct {
 	*application
+	className                                                string
 	instance, hwnd, icon, font, dpi                          uintptr
 	status, toggle, list, keyBox, hostBox, codeBox, copyPair uintptr
 	editor, input                                            uintptr
@@ -134,8 +134,6 @@ func prepareConsole(args []string) {
 }
 
 func runGUI(a *application) error {
-	runtime.LockOSThread()
-	defer runtime.UnlockOSThread()
 	dpiAware := user32.NewProc("SetProcessDpiAwarenessContext")
 	var ok uintptr
 	if dpiAware.Find() == nil {
@@ -148,13 +146,18 @@ func runGUI(a *application) error {
 		return fmt.Errorf("无法初始化文件夹选择器 (0x%x)", uint32(hr))
 	}
 	defer ole32.NewProc("OleUninitialize").Call()
-	w := &window{application: a}
+	_, className := instanceNames(a.filename)
+	w := &window{application: a, className: className}
 	w.instance, _, _ = kernel32.NewProc("GetModuleHandleW").Call(0)
 	w.icon, _, _ = user32.NewProc("LoadIconW").Call(0, 32512)
 	cursor, _, _ := user32.NewProc("LoadCursorW").Call(0, 32512)
-	wc := windowClass{proc: syscall.NewCallback(w.proc), instance: w.instance, icon: w.icon, cursor: cursor, background: 16, name: wide(className)}
-	if atom, _, err := user32.NewProc("RegisterClassW").Call(uintptr(unsafe.Pointer(&wc))); atom == 0 {
-		return err
+	wc := windowClass{proc: syscall.NewCallback(w.proc), instance: w.instance, icon: w.icon, cursor: cursor, background: 16}
+	// Keep FindWindowW from matching the owned rename window.
+	for _, name := range []string{className, editorClass} {
+		wc.name = wide(name)
+		if atom, _, err := user32.NewProc("RegisterClassW").Call(uintptr(unsafe.Pointer(&wc))); atom == 0 {
+			return err
+		}
 	}
 	dc, _, _ := user32.NewProc("GetDC").Call(0)
 	w.dpi, _, _ = gdi32.NewProc("GetDeviceCaps").Call(dc, 90) // LOGPIXELSY
@@ -189,11 +192,13 @@ func runGUI(a *application) error {
 func (w *window) px(n int) uintptr { return (uintptr(n)*w.dpi + 48) / 96 }
 
 func (w *window) frame(caption string, owner uintptr, width, height int) (uintptr, error) {
+	className := w.className
 	style := uintptr(wsCaption | wsSysMenu)
 	x, y := uintptr(0x80000000), uintptr(0x80000000) // CW_USEDEFAULT
 	if owner == 0 {
 		style |= wsMinimizeBox
 	} else {
+		className = editorClass
 		var parent rect
 		user32.NewProc("GetWindowRect").Call(owner, uintptr(unsafe.Pointer(&parent)))
 		x, y = uintptr(parent.left)+w.px(140), uintptr(parent.top)+w.px(145)
@@ -303,12 +308,15 @@ func (w *window) proc(h uintptr, msg uint32, wp, lp uintptr) uintptr {
 				w.command(id)
 			}
 			return 0
+		case wmActivateShare:
+			w.restore()
+			return 0
+		case wmCopyData:
+			return w.receiveFolders(lp)
 		case wmDropFiles:
 			paths := droppedPaths(wp)
 			if w.editor == 0 {
-				err := w.addDirs(paths)
-				w.refresh(len(w.folders()) - 1)
-				w.report(err)
+				w.addAndRefresh(paths)
 			}
 			return 0
 		case wmTimer:
@@ -411,14 +419,10 @@ func (w *window) report(err error) {
 	}
 }
 
-func (w *window) addDirs(paths []string) error {
-	var failures []error
-	for _, dir := range paths {
-		if err := w.add(dir); err != nil {
-			failures = append(failures, err)
-		}
-	}
-	return errors.Join(failures...)
+func (w *window) addAndRefresh(paths []string) {
+	err := w.addDirs(paths)
+	w.refresh(len(w.folders()) - 1)
+	w.report(err)
 }
 
 func (w *window) command(id uintptr) {
