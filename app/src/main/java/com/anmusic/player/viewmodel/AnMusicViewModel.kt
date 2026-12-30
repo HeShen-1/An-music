@@ -199,6 +199,89 @@ internal fun libraryPlaybackOf(mixer: MixerUiState): LibraryPlayback {
     )
 }
 
+internal fun List<WebDavSource>.matchingLanSource(existingId: String?, deviceId: String?, baseUrl: String): WebDavSource? {
+    if (existingId != null) return find { it.id == existingId }
+    if (!deviceId.isNullOrBlank()) find { it.isLanPc && it.deviceId == deviceId }?.let { return it }
+    return find { it.isLanPc && it.baseUrl.trimEnd('/').equals(baseUrl, ignoreCase = true) }
+}
+
+internal class PlaybackNavigation(private val state: MutableStateFlow<AppUiState>) {
+    private data class VideoReturnOrigin(
+        val destination: MainDestination,
+        val tab: LibraryTab,
+        val folder: String?,
+        val category: String?,
+        val playlist: String?,
+        val sourceId: String?,
+        val stack: List<String>
+    )
+
+    private var videoReturnOrigin: VideoReturnOrigin? = null
+
+    fun openingVideo() {
+        val ui = state.value
+        videoReturnOrigin = if (ui.destination == MainDestination.VIDEO) null else VideoReturnOrigin(
+            ui.destination, ui.libraryTab, ui.selectedFolderPath, ui.selectedCategoryId,
+            ui.selectedPlaylistId, ui.activeWebDavSourceId, ui.webDavPathStack
+        )
+    }
+
+    fun setDestination(dest: MainDestination) {
+        if (dest != MainDestination.VIDEO) videoReturnOrigin = null
+        state.update { it.copy(destination = dest) }
+    }
+
+    fun setLibraryTab(tab: LibraryTab) {
+        state.update {
+            it.copy(
+                libraryTab = tab,
+                selectedCategoryId = it.selectedCategoryId.takeIf { tab == LibraryTab.CATEGORIES },
+                selectedFolderPath = it.selectedFolderPath.takeIf { tab == LibraryTab.FOLDERS },
+                selectedPlaylistId = it.selectedPlaylistId.takeIf { tab == LibraryTab.PLAYLISTS }
+            )
+        }
+    }
+
+    fun closeVideoAndReturn(close: () -> Unit, navigate: (WebDavSource, List<String>) -> Unit) {
+        val origin = videoReturnOrigin
+        videoReturnOrigin = null
+        close()
+        if (origin == null) return
+        if (origin.destination != MainDestination.LIBRARY) return setDestination(origin.destination)
+        state.update {
+            it.copy(destination = origin.destination, libraryTab = origin.tab, selectedFolderPath = origin.folder,
+                selectedCategoryId = origin.category, selectedPlaylistId = origin.playlist)
+        }
+        val ui = state.value
+        val source = ui.webDavSources.find { it.id == origin.sourceId } ?: return
+        // Keep the live listing (including in-flight results) unless the browser actually moved.
+        if (origin.stack.isNotEmpty() && (ui.activeWebDavSourceId != source.id || ui.webDavPathStack != origin.stack ||
+                ui.directoryListing.sourceId != source.id || ui.directoryListing.path != origin.stack.last())) {
+            navigate(source, origin.stack)
+        }
+    }
+}
+
+internal fun addSingleOverlay(
+    item: LocalMediaItem,
+    mixer: StateFlow<MixerUiState>,
+    add: (List<LocalMediaItem>, Int) -> PlaybackGate,
+    feedback: (String) -> Unit
+) {
+    val gate = add(listOf(item), 0)
+    val current = mixer.value
+    val total = current.audioTrackCount
+    val message = when (gate) {
+        PlaybackGate.Allowed -> {
+            val count = current.overlayTracks.count { it.media.uri == item.uri }
+            if (count > 1) "已加入混音台（${item.title} ×$count，共 $total 轨）" else "已加入混音台（共 $total 轨）"
+        }
+        is PlaybackGate.AllowedAutoMuted -> "已加入混音台（共 $total 轨，外放已自动静音，前往混音台可开声）"
+        else -> gate.failureMessage()
+    }
+    message?.let(feedback)
+}
+
 internal fun MixerUiState.addOverlayBatch(
     items: List<LocalMediaItem>,
     add: (LocalMediaItem) -> PlaybackGate,
@@ -262,6 +345,7 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), LibraryPlayback()) }
     private val _uiState = MutableStateFlow(AppUiState())
     val uiState: StateFlow<AppUiState> = _uiState.asStateFlow()
+    private val navigation = PlaybackNavigation(_uiState)
 
     private val remoteImageLoader by lazy {
         RemoteImageLoader(viewModelScope, { persistence.load().webDavSources }, persistence::sourceForAccess)
@@ -270,7 +354,31 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
     private val discovery = lazy {
         LanDiscoveryManager(app, viewModelScope).also { manager ->
             viewModelScope.launch {
-                manager.peers.collect { peers -> _uiState.update { it.copy(discoveredLanPeers = peers) } }
+                manager.peers.collect { peers ->
+                    _uiState.update { it.copy(discoveredLanPeers = peers) }
+                    val before = _uiState.value.webDavSources
+                    if (peers.none { peer -> peer.deviceId != null && before.any {
+                            it.isLanPc && it.deviceId == peer.deviceId && it.baseUrl != peer.baseUrl
+                        } }) return@collect
+                    val saved = try {
+                        persistence.updateLanAddresses(peers)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        emitFeedback("无法更新电脑地址，请稍后刷新")
+                        return@collect
+                    }
+                    val moved = saved.webDavSources.filter { source ->
+                        before.any { it.id == source.id && it.baseUrl != source.baseUrl }
+                    }
+                    if (moved.isNotEmpty()) {
+                        publishPersisted(saved)
+                        moved.forEach { remoteImageLoader.evictSource(it.id) }
+                        if (moved.any { it.id == _uiState.value.activeWebDavSourceId }) {
+                            navigateWebDavAncestor(_uiState.value.webDavPathStack.lastIndex)
+                        }
+                    }
+                }
             }
             viewModelScope.launch {
                 manager.isDiscovering.collect { active -> _uiState.update { it.copy(isDiscoveringLanPeers = active) } }
@@ -390,7 +498,8 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
                 excludedRecommendUris = saved.excludedRecommendUris,
                 excludedRecommendFolders = saved.excludedRecommendFolders,
                 webDavSources = saved.webDavSources,
-                remoteMedia = saved.remoteMedia,
+                remoteMedia = if (saved.remoteMedia.isEmpty()) saved.currentBrowsedRemoteMedia
+                    else saved.remoteMedia + saved.currentBrowsedRemoteMedia,
                 aliases = saved.aliases
             )
         }
@@ -600,23 +709,13 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
     // ==================== NAVIGATION, FILTER, SORT & STATS ====================
 
     fun setDestination(dest: MainDestination) {
-        if (dest != MainDestination.LIBRARY) {
-            if (_uiState.value.activeRecommendation != null) dismissRecommendation()
-            if (_uiState.value.activeWebDavSourceId != null) openWebDavSource(null)
-        }
-        _uiState.update { it.copy(destination = dest) }
+        if (dest != MainDestination.LIBRARY && _uiState.value.activeRecommendation != null) dismissRecommendation()
+        navigation.setDestination(dest)
     }
 
     fun setLibraryTab(tab: LibraryTab) {
-        if (tab != LibraryTab.WEBDAV && _uiState.value.activeWebDavSourceId != null) openWebDavSource(null)
-        _uiState.update {
-            it.copy(
-                libraryTab = tab,
-                selectedCategoryId = if (tab == LibraryTab.CATEGORIES) it.selectedCategoryId else null,
-                selectedFolderPath = if (tab != LibraryTab.FOLDERS) null else it.selectedFolderPath,
-                selectedPlaylistId = if (tab != LibraryTab.PLAYLISTS) null else it.selectedPlaylistId
-            )
-        }
+        if (tab != LibraryTab.WEBDAV && _uiState.value.activeRecommendation?.browserGeneration != null) dismissRecommendation()
+        navigation.setLibraryTab(tab)
     }
 
     fun setSearchQuery(query: String) {
@@ -716,7 +815,8 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
                 else mixer.allAudioTracks.firstOrNull { it.trackId == previous }?.errorMessage
             if (previousError == null) return playbackGate.value
         }
-        val overlayStart = if (overlay) engine.addOverlayTrack(item, queue, queue.indexOf(item)) else null
+        if (video) navigation.openingVideo()
+        val overlayStart = if (overlay) engine.addOverlayTrack(item) else null
         if (overlayStart != null && overlayStart.trackId == null) return presentPlayback(overlayStart.gate)
         val gate = overlayStart?.gate ?: if (video) engine.openVideo(item, queue)
             else playPrimary(item, queue.filter { it.kind == MediaKind.AUDIO })
@@ -922,7 +1022,7 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
             val access = if (source.password.isEmpty()) persistence.sourceForAccess(source) else source
             WebDavClient.testConnection(access).fold(
                 onSuccess = { "连接成功，目录包含 $it 项" },
-                onFailure = { connectionError(it) }
+                onFailure = { connectionError(it.message) }
             )
         } catch (e: CancellationException) {
             throw e
@@ -950,7 +1050,7 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
             if (old != null && old != source) remoteImageLoader.evictSource(source.id)
             publishPersisted(saved)
             if (openRoot) openWebDavSource(source.id)
-            else if (_uiState.value.activeWebDavSourceId == source.id) refreshWebDavCurrent()
+            else if (_uiState.value.activeWebDavSourceId == source.id) navigateWebDavAncestor(_uiState.value.webDavPathStack.lastIndex)
             return null
         } catch (e: CancellationException) {
             throw e
@@ -1005,7 +1105,11 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
         return true
     }
 
-    fun refreshWebDavCurrent() = navigateWebDavAncestor(_uiState.value.webDavPathStack.lastIndex)
+    fun refreshWebDavCurrent() {
+        val ui = _uiState.value
+        ui.activeWebDavSourceId?.let(remoteImageLoader::evictSource)
+        navigateWebDavAncestor(ui.webDavPathStack.lastIndex)
+    }
 
     // ==================== LAN PC DISCOVERY, PAIRING & REMOTE IMAGES (v4 CONTRACT) ====================
 
@@ -1023,8 +1127,8 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
         if (discoveryRequested && backgroundedAtElapsedMs == null) discovery.value.refresh()
     }
 
-    private fun connectionError(error: Throwable): String =
-        error.message?.takeIf { it.contains("HTTP 401") || it.contains("HTTP 429") }
+    private fun connectionError(message: String?): String =
+        message?.takeIf { it.contains("HTTP 401") || it.contains("HTTP 429") }
             ?: "无法连接，请检查服务器地址、网络和共享目录"
 
     private suspend fun testAndSave(source: WebDavSource, old: WebDavSource?, openRoot: Boolean): String? {
@@ -1033,8 +1137,17 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
         } catch (_: IllegalArgumentException) {
             return "服务器地址或共享目录无效"
         }
-        WebDavClient.testConnection(source).exceptionOrNull()?.let { return connectionError(it) }
-        return saveWebDavSource(source, old, openRoot)
+        val result = WebDavClient.listDirectory(source, source.rootPath)
+        result.errorMessage?.let { return connectionError(it) }
+        if (source.deviceId != null && result.deviceId != null && source.deviceId != result.deviceId) {
+            return "电脑设备标识不匹配，请重新确认地址"
+        }
+        val id = source.deviceId ?: result.deviceId
+        val existing = if (openRoot && source.isLanPc && old == null) {
+            _uiState.value.webDavSources.matchingLanSource(null, id, source.baseUrl)
+        } else old
+        val bound = source.copy(id = existing?.id ?: source.id, deviceId = id ?: existing?.deviceId)
+        return saveWebDavSource(bound, existing, openRoot)
     }
 
     suspend fun connectLanPc(
@@ -1048,17 +1161,15 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
         if (accessKey.isBlank()) return "请输入访问密钥"
         val address = LanPairing.parse(baseUrl).getOrNull() ?: return "电脑地址或端口无效"
         val root = runCatching { LanPairing.checkedRoot(rootPath) }.getOrNull() ?: return "共享目录路径无效"
-        val sources = _uiState.value.webDavSources
-        val old = if (existingSourceId != null) {
-            sources.find { it.id == existingSourceId } ?: return "服务器已删除"
-        } else {
-            sources.find { it.isLanPc && it.baseUrl.trimEnd('/').equals(address.baseUrl, ignoreCase = true) }
+        val old = existingSourceId?.let { id ->
+            _uiState.value.webDavSources.find { it.id == id } ?: return "服务器已删除"
         }
         val source = WebDavSource(
-            id = existingSourceId ?: old?.id ?: UUID.randomUUID().toString(),
+            id = existingSourceId ?: UUID.randomUUID().toString(),
             name = name.trim().ifBlank { address.name }, baseUrl = address.baseUrl,
             username = LanPairing.DEFAULT_USERNAME, password = accessKey, rootPath = root,
-            allowInsecureHttp = true, isLanPc = true
+            allowInsecureHttp = true, isLanPc = true,
+            deviceId = LanPairing.deviceId(deviceId) ?: address.deviceId
         )
         return testAndSave(source, old, openRoot = true)
     }
@@ -1153,15 +1264,18 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
         presentPlayback(playPrimary(item, contextQueue))
     }
 
+    @Suppress("UNUSED_PARAMETER") // Preserve the caller signature without retaining the library queue.
     fun addAsOverlayTrack(item: LocalMediaItem, contextQueue: List<LocalMediaItem>) {
-        val start = contextQueue.indexOfFirst { it.uri == item.uri }.coerceAtLeast(0)
-        presentPlayback(engine.addOverlayTrack(item, contextQueue.ifEmpty { listOf(item) }, start).gate)
+        addSingleOverlay(item, mixerState, { queue, index -> engine.addOverlayTrack(item, queue, index).gate }, ::emitFeedback)
     }
 
     fun addMultipleOverlayTracks(items: List<LocalMediaItem>) {
         mixerState.value.addOverlayBatch(items,
             add = { engine.addOverlayTrack(it).gate },
-            present = { presentPlayback(it) }
+            present = {
+                presentPlayback(it)
+                it.failureMessage()?.let(::emitFeedback)
+            }
         )?.let(::emitFeedback)
     }
 
@@ -1219,9 +1333,12 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
     fun reportSafPickerFailure() = emitFeedback("设备上没有可用的文件夹选择器")
     fun closeVideo() = engine.closeVideo()
 
-    fun closeVideoAndReturn() { closeVideo() }
+    fun closeVideoAndReturn() {
+        navigation.closeVideoAndReturn(::closeVideo, ::navigateWebDav)
+    }
 
     fun openVideo(item: LocalMediaItem, contextQueue: List<LocalMediaItem> = listOf(item)) {
+        navigation.openingVideo()
         presentPlayback(engine.openVideo(item, contextQueue), showVideo = true)
     }
 

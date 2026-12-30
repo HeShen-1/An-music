@@ -5,6 +5,8 @@ import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import com.anmusic.player.model.ExternalAudioFocusPolicy
 
 /**
@@ -25,7 +27,8 @@ class AppAudioFocusCoordinator(
     private var policy = ExternalAudioFocusPolicy.AUTO_PAUSE
     private var request: AudioFocusRequest? = null
     val hasRequest get() = request != null
-    private var focusBlocked = false
+    internal var focusBlocked = false
+        private set
     private var callActive = false
     private var generation = 0
     private var modeListenerRegistered = false
@@ -53,6 +56,15 @@ class AppAudioFocusCoordinator(
     }
 
     companion object {
+        internal inline fun requestFocus(
+            callActive: Boolean, blocked: Boolean, userInitiated: Boolean,
+            abandon: () -> Unit, acquire: () -> Decision
+        ): Decision {
+            if (callActive || (blocked && !userInitiated)) return Decision.WAIT
+            if (blocked) abandon()
+            return acquire()
+        }
+
         fun shouldDuck(change: Int, policy: ExternalAudioFocusPolicy) =
             change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK && policy == ExternalAudioFocusPolicy.DUCK
     }
@@ -88,9 +100,12 @@ class AppAudioFocusCoordinator(
         policy = newPolicy
     }
 
-    fun requestFocusIfNeeded(): Decision {
+    fun requestFocusIfNeeded(userInitiated: Boolean = true): Decision {
         checkCallMode()
-        if (callActive || focusBlocked) return Decision.WAIT
+        return requestFocus(callActive, focusBlocked, userInitiated, ::abandonFocus, ::acquireFocus)
+    }
+
+    private fun acquireFocus(): Decision {
         if (policy == ExternalAudioFocusPolicy.IGNORE || request != null) return Decision.GRANTED
         val token = ++generation
         val next = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
@@ -98,7 +113,9 @@ class AppAudioFocusCoordinator(
                 .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
             .setWillPauseWhenDucked(policy == ExternalAudioFocusPolicy.AUTO_PAUSE)
             .setAcceptsDelayedFocusGain(true)
-            .setOnAudioFocusChangeListener { change -> if (token == generation) focusChanged(change) }
+            .setOnAudioFocusChangeListener({ change ->
+                if (token == generation) focusChanged(change)
+            }, Handler(Looper.getMainLooper()))
             .build()
         request = next
         return when (audioManager.requestAudioFocus(next)) {

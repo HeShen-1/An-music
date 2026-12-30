@@ -1,6 +1,7 @@
 package com.anmusic.player.data
 
 import com.anmusic.player.security.*
+import com.anmusic.player.model.LanDiscoveredPeer
 import com.anmusic.player.model.LocalMediaItem
 import com.anmusic.player.model.AbLoopRange
 import com.anmusic.player.model.MediaKind
@@ -77,11 +78,37 @@ class AppPersistenceRepository(private val storageDir: File, privateDir: File = 
         val aliases: Map<String, String> = emptyMap(),
         val hiddenMediaUris: Set<String> = emptySet(),
         val hiddenFolderPaths: Set<String> = emptySet(),
-        val hiddenDisplayNames: Map<String, String> = emptyMap()
+        val hiddenDisplayNames: Map<String, String> = emptyMap(),
+        // Memory only. A later playlist, preset or playback write can promote these entries.
+        internal val currentBrowsedRemoteMedia: Map<String, LocalMediaItem> = emptyMap()
     ) {
         fun canonicalUri(uri: String) = aliases[uri] ?: uri
+
+        internal fun referencedUris() = buildSet {
+            playlists.forEach { addAll(it.mediaUris) }
+            mixPresets.forEach { preset -> preset.tracks.forEach { add(it.mediaUri); addAll(it.queueUris) } }
+            addAll(favoriteUris)
+            addAll(tagsByUri.keys)
+            addAll(bookmarksByUri.keys)
+            addAll(mediaStats.keys)
+            addAll(excludedRecommendUris)
+            addAll(resumePositionsMs.keys)
+        }
+
+        internal fun referencedRemoteMedia(): Map<String, LocalMediaItem> {
+            if (remoteMedia.isEmpty() && currentBrowsedRemoteMedia.isEmpty()) return emptyMap()
+            val sources = webDavSources.mapTo(hashSetOf()) { it.id }
+            return buildMap {
+                for (key in referencedUris()) {
+                    val uri = canonicalUri(key)
+                    val item = currentBrowsedRemoteMedia[uri] ?: remoteMedia[uri] ?: continue
+                    if (item.webDavSourceId in sources) put(uri, item)
+                }
+            }
+        }
+
         fun mediaLookup(local: List<LocalMediaItem>): Map<String, LocalMediaItem> {
-            val items = remoteMedia + local.associateBy { it.uri }
+            val items = remoteMedia + currentBrowsedRemoteMedia + local.associateBy { it.uri }
             return items + aliases.mapNotNull { (alias, canonical) -> items[canonical]?.let { alias to it } }.toMap()
         }
     }
@@ -160,12 +187,10 @@ class AppPersistenceRepository(private val storageDir: File, privateDir: File = 
         if (state.webDavSources.isEmpty()) return state
         val tracks = state.mixPresets.flatMap { it.tracks }
         val titles = tracks.associate { it.mediaUri to it.fallbackTitle }
-        val keys = state.playlists.flatMap { it.mediaUris } + tracks.flatMap { it.queueUris + it.mediaUri } +
-            state.favoriteUris + state.tagsByUri.keys + state.bookmarksByUri.keys + state.resumePositionsMs.keys +
-            state.mediaStats.keys + state.excludedRecommendUris
+        val keys = state.referencedUris()
         val aliases = mutableMapOf<String, String>()
         val remote = state.remoteMedia.toMutableMap()
-        for (key in keys.distinct()) {
+        for (key in keys) {
             val url = key.toHttpUrlOrNull() ?: continue
             if (url.query != null) continue
             // Local identification sends no requests. Legacy HTTP still needs opt-in at playback.
@@ -200,15 +225,25 @@ class AppPersistenceRepository(private val storageDir: File, privateDir: File = 
             catch (e: java.security.GeneralSecurityException) { return@withContext WebDavClient.ListResult(emptyList(), "请重新输入 WebDAV 密码") }
             catch (e: java.io.IOException) { return@withContext WebDavClient.ListResult(emptyList(), e.message) }
         if (result.errorMessage == null) update { state ->
-            if (source !in state.webDavSources) state else {
-                val remote = state.remoteMedia + result.entries.mapNotNull { it.mediaItem }.associateBy { it.uri }
-                val known = result.entries.mapNotNull { entry ->
-                    val item = entry.mediaItem ?: return@mapNotNull null
-                    val origin = runCatching { DavTransport.resolveMedia(entry.fullUrl, state.webDavSources).first }.getOrNull()
-                    if (origin?.id == source.id) entry.fullUrl to item.uri else null
-                }.toMap()
-                reconcileIdentity(state.copy(remoteMedia = remote), known, remote.keys)
+            if (source !in state.webDavSources) return@update state
+            val recent = LinkedHashMap(state.currentBrowsedRemoteMedia)
+            val referenced = state.referencedUris()
+            val known = mutableMapOf<String, String>()
+            for (entry in result.entries) {
+                val item = entry.mediaItem ?: continue
+                recent.remove(item.uri)
+                recent[item.uri] = item
+                // Only migrate real legacy references. An alias per browsed file would also grow unbounded.
+                if (entry.fullUrl !in referenced) continue
+                val origin = runCatching { DavTransport.resolveMedia(entry.fullUrl, state.webDavSources).first }.getOrNull()
+                if (origin?.id == source.id) known[entry.fullUrl] = item.uri
             }
+            while (recent.size > MAX_RECENT_REMOTE) recent.remove(recent.keys.first())
+            val sources = if (source.deviceId == null && result.deviceId != null) state.webDavSources.map {
+                if (it == source) it.copy(deviceId = result.deviceId) else it
+            } else state.webDavSources
+            val browsed = state.copy(webDavSources = sources, currentBrowsedRemoteMedia = recent)
+            if (known.isEmpty()) browsed else reconcileIdentity(browsed, known, recent.keys)
         }
         result
     }
@@ -241,16 +276,35 @@ class AppPersistenceRepository(private val storageDir: File, privateDir: File = 
         }
     }
 
-    suspend fun update(transform: (PersistedState) -> PersistedState): PersistedState = mutate(false, transform)
+    suspend fun update(transform: (PersistedState) -> PersistedState): PersistedState = mutate(false, transform = transform)
 
-    private suspend fun mutate(playbackOnly: Boolean, transform: (PersistedState) -> PersistedState): PersistedState =
+    /** Only a discovery event may move an existing credential to another address. */
+    internal suspend fun updateLanAddresses(peers: List<LanDiscoveredPeer>): PersistedState {
+        val addresses = peers.filter { it.deviceId != null && LanPairing.deviceId(it.deviceId) == it.deviceId &&
+            LanPairing.parse(it.baseUrl).getOrNull()?.baseUrl == it.baseUrl
+        }.groupBy { it.deviceId }.mapValues { (_, matches) -> matches.map { it.baseUrl }.distinct().singleOrNull() }
+        return mutate(playbackOnly = false, discovered = addresses) { state ->
+            state.copy(webDavSources = state.webDavSources.map { source ->
+                val url = addresses[source.deviceId]
+                if (source.isLanPc && source.allowInsecureHttp && source.baseUrl.startsWith("http://") &&
+                    url != null && url != source.baseUrl) source.copy(baseUrl = url) else source
+            })
+        }
+    }
+
+    private suspend fun mutate(
+        playbackOnly: Boolean,
+        discovered: Map<String?, String?> = emptyMap(),
+        transform: (PersistedState) -> PersistedState
+    ): PersistedState =
         withContext(writer) {
             synchronized(lock) {
                 val previous = load()
-                val draft = transform(previous)
+                val updated = transform(previous)
+                val draft = updated.copy(remoteMedia = updated.referencedRemoteMedia())
                 if (playbackOnly) {
                     if (draft != previous) {
-                        if (revision == null || !stateFile.isFile) saveAtomic(draft)
+                        if (revision == null || !stateFile.isFile || draft.remoteMedia != previous.remoteMedia) saveAtomic(draft)
                         else atomicWrite(playbackFile, playbackJson(draft).put("revision", revision).toString().toByteArray())
                         publish(draft)
                     }
@@ -265,13 +319,21 @@ class AppPersistenceRepository(private val storageDir: File, privateDir: File = 
                             if (source in previous.webDavSources) source else {
                                 WebDavClient.validateSource(source)
                                 if (source.password.isEmpty() && source.credentialRef != null) {
-                                    require(previous.webDavSources.any { it.id == source.id && it.baseUrl == source.baseUrl &&
-                                        it.rootPath == source.rootPath && it.username == source.username && it.credentialRef == source.credentialRef })
+                                    require(previous.webDavSources.any { old ->
+                                        val moved = old.isLanPc && old.deviceId != null && discovered[old.deviceId] == source.baseUrl &&
+                                            old.copy(baseUrl = source.baseUrl) == source
+                                        moved || (old.id == source.id && old.baseUrl == source.baseUrl &&
+                                            old.rootPath == source.rootPath && old.username == source.username && old.credentialRef == source.credentialRef)
+                                    })
                                 }
                                 secureSource(source).also { secured -> if (source.password.isNotEmpty()) createdRefs.add(requireNotNull(secured.credentialRef)) }
                             }
-                        }, remoteMedia = if (draft.webDavSources == previous.webDavSources && draft.remoteMedia === previous.remoteMedia) draft.remoteMedia else draft.remoteMedia.filterValues { media -> draft.webDavSources.any { it.id == media.webDavSourceId } })
-                    if (next != previous) {
+                        }, currentBrowsedRemoteMedia = if (draft.webDavSources == previous.webDavSources) {
+                            draft.currentBrowsedRemoteMedia
+                        } else draft.currentBrowsedRemoteMedia.filterValues { media ->
+                            draft.webDavSources.any { it.id == media.webDavSourceId }
+                        })
+                    if (next.copy(currentBrowsedRemoteMedia = previous.currentBrowsedRemoteMedia) != previous) {
                         saveAtomic(next)
                         publish(next)
                         createdRefs.clear()
@@ -279,6 +341,8 @@ class AppPersistenceRepository(private val storageDir: File, privateDir: File = 
                         removedSources.forEach(browser::clear)
                         val live = next.webDavSources.mapNotNull { it.credentialRef }.toSet()
                         previous.webDavSources.mapNotNull { it.credentialRef }.filterNot(live::contains).forEach { ref -> runCatching { credentials.delete(ref) } }
+                    } else if (next.currentBrowsedRemoteMedia !== previous.currentBrowsedRemoteMedia) {
+                        publish(next)
                     }
                     next
                 } catch (failure: Exception) {
@@ -408,6 +472,8 @@ class AppPersistenceRepository(private val storageDir: File, privateDir: File = 
     }
 
     companion object {
+        private const val MAX_RECENT_REMOTE = 10_002 // Two maximum-sized directory listings.
+
         private fun playbackJson(state: PersistedState): JSONObject {
             val root = JSONObject()
             val resumeObj = JSONObject()
@@ -543,6 +609,7 @@ class AppPersistenceRepository(private val storageDir: File, privateDir: File = 
                         .put("credentialRef", src.credentialRef)
                         .put("allowInsecureHttp", src.allowInsecureHttp)
                         .put("isLanPc", src.isLanPc)
+                        .put("deviceId", LanPairing.deviceId(src.deviceId))
                         .put("rootPath", src.rootPath)
                 )
             }
@@ -553,7 +620,7 @@ class AppPersistenceRepository(private val storageDir: File, privateDir: File = 
             root.put("hiddenDisplayNames", JSONObject(state.hiddenDisplayNames))
             root.put("aliases", JSONObject(state.aliases))
             val remote = JSONArray()
-            state.remoteMedia.values.forEach { m -> remote.put(JSONObject().put("uri", m.uri).put("source", m.webDavSourceId)
+            state.referencedRemoteMedia().values.forEach { m -> remote.put(JSONObject().put("uri", m.uri).put("source", m.webDavSourceId)
                 .put("remotePath", m.webDavRemotePath).put("title", m.title).put("folder", m.folderPath).put("folderName", m.folderName).put("mime", m.mimeType)
                 .put("size", m.sizeBytes).put("format", m.formatLabel).put("kind", m.kind.name)) }
             root.put("remoteMedia", remote)
@@ -756,6 +823,7 @@ class AppPersistenceRepository(private val storageDir: File, privateDir: File = 
                                 credentialRef = o.optString("credentialRef").takeIf(String::isNotEmpty),
                                 allowInsecureHttp = o.optBoolean("allowInsecureHttp"),
                                 isLanPc = o.optBoolean("isLanPc", false),
+                                deviceId = LanPairing.deviceId(o.opt("deviceId") as? String),
                                 rootPath = o.optString("rootPath", "/")
                             )
                         )

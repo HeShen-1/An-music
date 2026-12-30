@@ -16,7 +16,7 @@ import java.util.Locale
 import kotlin.coroutines.resume
 
 object WebDavClient {
-    data class ListResult(val entries: List<WebDavEntry>, val errorMessage: String? = null)
+    data class ListResult(val entries: List<WebDavEntry>, val errorMessage: String? = null, val deviceId: String? = null)
 
     fun validateSource(source: WebDavSource) = DavTransport.validate(source)
     fun basicAuthHeader(username: String, password: String): String? =
@@ -54,7 +54,7 @@ object WebDavClient {
                             val entries = parse(source, it.request.url, data.byteStream(), data.contentType()?.charset()?.name()) {
                                 check(cont.isActive && System.nanoTime() - startedAt < 25_000_000_000L) { "目录请求已取消或超时" }
                             }
-                            ListResult(entries)
+                            ListResult(entries, deviceId = LanPairing.deviceId(it.header("X-AnMusic-Device-Id")))
                         }
                     } catch (e: Exception) { ListResult(emptyList(), e.message ?: "目录无效") }
                     cont.resume(result)

@@ -12,13 +12,20 @@ import java.nio.ByteOrder
 internal data class StereoConfig(val mono: Boolean, val balance: Float)
 
 /** Keep a stable sink layout when a user changes balance/mono during playback. */
-internal class PcmFrames(val channels: Int, val floating: Boolean) {
-    private val bytes = if (floating) 4 else 2
+internal class PcmFrames(val channels: Int, private val encoding: Int) {
+    private val bytes = when (encoding) {
+        C.ENCODING_PCM_8BIT -> 1
+        C.ENCODING_PCM_16BIT -> 2
+        C.ENCODING_PCM_24BIT -> 3
+        C.ENCODING_PCM_32BIT, C.ENCODING_PCM_FLOAT -> 4
+        else -> error("Unsupported PCM encoding")
+    }
+    private val outputBytesPerSample = if (bytes <= 2) 2 else 4
     private val frameBytes = channels * bytes
     val outputChannels = maxOf(2, channels)
     private val carry = ByteBuffer.allocate(frameBytes).order(ByteOrder.nativeOrder())
     fun clear() { carry.clear() }
-    fun outputBytes(inputBytes: Int) = ((carry.position() + inputBytes) / frameBytes) * outputChannels * bytes
+    fun outputBytes(inputBytes: Int) = ((carry.position() + inputBytes) / frameBytes) * outputChannels * outputBytesPerSample
 
     fun process(input: ByteBuffer, output: ByteBuffer, gain: Float, config: StereoConfig) {
         while (input.hasRemaining()) {
@@ -35,12 +42,24 @@ internal class PcmFrames(val channels: Int, val floating: Boolean) {
         }
     }
 
-    private fun sample(input: ByteBuffer, offset: Int) =
-        if (floating) input.getFloat(offset) else input.getShort(offset) / 32768f
+    private fun sample(input: ByteBuffer, offset: Int): Float = when (encoding) {
+        C.ENCODING_PCM_8BIT -> ((input.get(offset).toInt() and 0xff) - 128) / 128f
+        C.ENCODING_PCM_16BIT -> input.getShort(offset) / 32768f
+        C.ENCODING_PCM_24BIT -> {
+            val low = input.get(offset).toInt() and 0xff
+            val mid = input.get(offset + 1).toInt() and 0xff
+            val high = input.get(offset + 2).toInt() // Signed high byte extends the sign.
+            ((high shl 16) or (mid shl 8) or low) / 8388608f
+        }
+        C.ENCODING_PCM_32BIT -> input.getInt(offset) / 2147483648f
+        else -> input.getFloat(offset)
+    }
 
     private fun frame(input: ByteBuffer, output: ByteBuffer, gain: Float, config: StereoConfig) {
         val start = input.position()
-        if (gain == 1f && !config.mono && config.balance == 0f && channels == outputChannels) {
+        if ((encoding == C.ENCODING_PCM_16BIT || encoding == C.ENCODING_PCM_FLOAT) &&
+            gain == 1f && !config.mono && config.balance == 0f && channels == outputChannels
+        ) {
             for (i in 0 until frameBytes) output.put(input.get())
             return
         }
@@ -59,7 +78,7 @@ internal class PcmFrames(val channels: Int, val floating: Boolean) {
             }
             val scaled = value * scale
             val out = if (gain == 1f) scaled else MixerMath.applyGainWithSoftLimit(scaled, gain)
-            if (floating) output.putFloat(out) else output.putShort((out * 32768f).toInt().coerceIn(-32768, 32767).toShort())
+            if (outputBytesPerSample == 4) output.putFloat(out) else output.putShort((out * 32768f).toInt().coerceIn(-32768, 32767).toShort())
         }
         input.position(start + frameBytes)
     }
@@ -76,12 +95,15 @@ class GainAudioProcessor : BaseAudioProcessor() {
         stereo = StereoConfig(mono, stereoBalance.coerceIn(-1f, 1f))
     }
     override fun onConfigure(inputAudioFormat: AudioFormat): AudioFormat {
-        val encoding = inputAudioFormat.encoding
-        if (encoding != C.ENCODING_PCM_16BIT && encoding != C.ENCODING_PCM_FLOAT) throw UnhandledAudioFormatException(inputAudioFormat)
+        val encoding = when (inputAudioFormat.encoding) {
+            C.ENCODING_PCM_8BIT, C.ENCODING_PCM_16BIT -> C.ENCODING_PCM_16BIT
+            C.ENCODING_PCM_24BIT, C.ENCODING_PCM_32BIT, C.ENCODING_PCM_FLOAT -> C.ENCODING_PCM_FLOAT
+            else -> throw UnhandledAudioFormatException(inputAudioFormat)
+        }
         return AudioFormat(inputAudioFormat.sampleRate, maxOf(2, inputAudioFormat.channelCount), encoding)
     }
     override fun onFlush(streamMetadata: StreamMetadata) {
-        frames = if (inputAudioFormat.channelCount > 0) PcmFrames(inputAudioFormat.channelCount, inputAudioFormat.encoding == C.ENCODING_PCM_FLOAT) else null
+        frames = if (inputAudioFormat.channelCount > 0) PcmFrames(inputAudioFormat.channelCount, inputAudioFormat.encoding) else null
     }
     override fun onReset() { frames = null }
     override fun onQueueEndOfStream() { frames?.clear() }

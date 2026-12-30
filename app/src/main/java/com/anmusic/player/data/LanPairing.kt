@@ -15,6 +15,10 @@ object LanPairing {
     const val DEFAULT_USERNAME = "anmusic"
     const val SCHEME = "anmusic-lan"
 
+    private val deviceIdPattern = Regex("[A-Za-z0-9-]{1,64}")
+
+    internal fun deviceId(value: String?): String? = value?.trim()?.takeIf(deviceIdPattern::matches)
+
     fun parse(raw: String): Result<LanPairingInput> = runCatching {
         val text = raw.trim()
         require(text.isNotBlank() && text.none(Char::isISOControl)) { "请输入有效的电脑地址或配对码" }
@@ -44,7 +48,7 @@ object LanPairing {
             name = cleanName(query["name"], host),
             baseUrl = "http://$host:$port",
             rootPath = checkedRoot(query["root"] ?: uri.path),
-            key = key, host = host, port = port
+            key = key, host = host, port = port, deviceId = deviceId(query["id"])
         )
     }
 
@@ -67,6 +71,11 @@ object LanPairing {
     private val reservedSchemes = setOf("javascript", "file", "data", "ftp", "https", "http", SCHEME)
     private val escape = Regex("%[0-9a-fA-F]{2}")
 
+    internal fun mdnsPeer(name: String?, host: String, port: Int, txt: Map<String, ByteArray>) =
+        LanDiscoveredPeer(cleanName(name, host), host, port,
+            rootPath = checkedRoot(txt["root"]?.toString(Charsets.UTF_8) ?: "/"),
+            deviceId = deviceId(txt["id"]?.toString(Charsets.UTF_8)))
+
     fun parseDiscoveryReply(json: String, senderHost: String): LanDiscoveredPeer? = runCatching {
         val reply = JSONObject(json)
         require(reply.getString("magic") == DISCOVERY_REPLY_MAGIC)
@@ -80,7 +89,8 @@ object LanPairing {
             name = cleanName(reply.opt("name") as? String, host),
             host = host, port = port,
             rootPath = checkedRoot(reply.opt("root") as? String ?: "/"),
-            version = version, keyRequired = reply.optBoolean("keyRequired", true)
+            version = version, keyRequired = reply.optBoolean("keyRequired", true),
+            deviceId = deviceId(reply.opt("deviceId") as? String)
         )
     }.getOrNull()
 }

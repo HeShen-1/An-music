@@ -25,7 +25,8 @@ internal class RemoteImageLoader(
     private val sources: () -> List<WebDavSource>,
     private val sourceForAccess: (WebDavSource) -> WebDavSource
 ) {
-    private val cache = object : LruCache<String, Bitmap>(
+    private var cache: LruCache<String, Bitmap>? = null
+    private fun createCache() = object : LruCache<String, Bitmap>(
         minOf(24 * 1024, (Runtime.getRuntime().maxMemory() / 1024 / 8).toInt())
     ) {
         override fun sizeOf(key: String, value: Bitmap) = maxOf(1, value.allocationByteCount / 1024)
@@ -33,6 +34,7 @@ internal class RemoteImageLoader(
     private val permits = Semaphore(3)
     private class Flight(val task: Deferred<Bitmap?>, var callers: Int = 0)
     private val flights = mutableMapOf<String, Flight>()
+    private val blockedSources = mutableSetOf<String>()
 
     suspend fun load(sourceId: String, fullUrl: String, maxDimensionPx: Int): Bitmap? {
         if (maxDimensionPx <= 0) return null
@@ -41,11 +43,13 @@ internal class RemoteImageLoader(
         val flight = synchronized(flights) {
             val source = sources().singleOrNull { it.id == sourceId } ?: return null
             val url = scopedUrl(source, fullUrl) ?: return null
-            cache.get(key)?.let { return it }
+            cache?.get(key)?.let { return it }
+            if (sourceId in blockedSources) return null
             flights.getOrPut(key) {
                 Flight(scope.async(Dispatchers.IO, start = CoroutineStart.LAZY) {
                     try {
                         permits.withPermit {
+                            ensureActive()
                             if (source !in sources()) return@withPermit null
                             val bytes = fetch(sourceForAccess(source), url) ?: return@withPermit null
                             ensureActive()
@@ -54,7 +58,7 @@ internal class RemoteImageLoader(
                     } catch (e: CancellationException) {
                         throw e
                     } catch (_: OutOfMemoryError) {
-                        cache.evictAll()
+                        synchronized(flights) { cache?.evictAll() }
                         null
                     } catch (_: Exception) {
                         null
@@ -66,11 +70,12 @@ internal class RemoteImageLoader(
             val bitmap = awaitImage(flight.task) ?: return null
             synchronized(flights) {
                 if (flights[key] !== flight) return null
-                cache.put(key, bitmap)
+                val images = cache ?: createCache().also { cache = it }
+                images.put(key, bitmap)
             }
             return bitmap
         } catch (_: OutOfMemoryError) {
-            cache.evictAll()
+            synchronized(flights) { cache?.evictAll() }
             return null
         } finally {
             // One composable scrolling away must not cancel another composable's download.
@@ -84,9 +89,15 @@ internal class RemoteImageLoader(
     }
 
     fun evictSource(sourceId: String) = synchronized(flights) {
-        val prefix = "$sourceId|"
-        cache.snapshot().keys.filter { it.startsWith(prefix) }.forEach(cache::remove)
-        flights.keys.filter { it.startsWith(prefix) }.forEach { flights.remove(it)?.task?.cancel() }
+        blockedSources.remove(sourceId)
+        cache?.let { images ->
+            images.snapshot().keys.filter { it.startsWith("$sourceId|") }.forEach(images::remove)
+        }
+        cancelFlights(sourceId)
+    }
+
+    private fun cancelFlights(sourceId: String) {
+        flights.keys.filter { it.startsWith("$sourceId|") }.forEach { flights.remove(it)?.task?.cancel() }
     }
 
     private suspend fun fetch(source: WebDavSource, url: HttpUrl): ByteArray? = suspendCancellableCoroutine { cont ->
@@ -97,12 +108,16 @@ internal class RemoteImageLoader(
             override fun onResponse(call: Call, response: Response) {
                 val bytes = try {
                     response.use {
+                        if (it.code == 401 || it.code == 429) synchronized(flights) {
+                            // A cancelled response from before a key change must not block the new key.
+                            if (cont.isActive && blockedSources.add(source.id)) cancelFlights(source.id)
+                        }
                         val body = it.body
                         if (!it.isSuccessful || body == null || !cont.isActive) null
                         else readBounded(body.byteStream(), body.contentLength())
                     }
                 } catch (_: OutOfMemoryError) {
-                    cache.evictAll()
+                    synchronized(flights) { cache?.evictAll() }
                     null
                 } catch (_: Exception) {
                     null

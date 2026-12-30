@@ -32,6 +32,44 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.util.UUID
 
+/** Main-thread rendezvous between focus callbacks and PREPARE_PLAYBACK. */
+internal class ForegroundRequests<T> {
+    val waiting = mutableSetOf<String>()
+    val awaitingService = mutableMapOf<String, T>()
+    var serviceRequested = false
+        private set
+
+    fun enqueue(batch: Map<String, T>, userInitiated: Boolean): Boolean {
+        // Automatic focus gain can reuse an in-flight start. A new tap after pause may need a fresh one.
+        val start = !serviceRequested || (userInitiated && awaitingService.isEmpty())
+        waiting.addAll(batch.keys)
+        awaitingService.putAll(batch)
+        serviceRequested = true
+        return start
+    }
+
+    fun interrupted(targets: Set<String>, transient: Boolean) {
+        awaitingService.clear()
+        if (transient) waiting.addAll(targets) else waiting.clear()
+    }
+
+    fun resumeAfterInterruption(request: (Set<String>) -> Unit) {
+        // A prior start may still be in flight with an empty batch.
+        if (waiting.isNotEmpty()) request(waiting.toSet())
+    }
+
+    fun finish(): Map<String, T> {
+        serviceRequested = false
+        return awaitingService.toMap().also { awaitingService.clear() }
+    }
+
+    fun destroyed() {
+        serviceRequested = false
+        waiting.clear()
+        awaitingService.clear()
+    }
+}
+
 /**
  * Core multi-track audio + independent video playback engine.
  * Supports:
@@ -81,12 +119,13 @@ class MultiTrackPlaybackEngine(
         val channel: TrackChannel,
         val serial: Long,
         val route: RouteSelection,
-        val mode: SpeakerGuardMode
+        val mode: SpeakerGuardMode,
+        val userInitiated: Boolean
     )
     private val guard = PlaybackGuardState()
     private var video = VideoPlayback()
-    private val awaitingService = mutableMapOf<String, Target>()
-    private var serviceRequested = false
+    private val foreground = ForegroundRequests<Target>()
+    private val awaitingService = foreground.awaitingService
     private val routeManager = context.getSystemService(AudioManager::class.java)
     private val becomingNoisyReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -121,7 +160,7 @@ class MultiTrackPlaybackEngine(
 
     private var globalPauseSnapshot: Set<String>? = null
     private val soloPausedIds = mutableSetOf<String>()
-    private val waiting = mutableSetOf<String>()
+    private val waiting = foreground.waiting
     private var released = false
     private var replacingScene = false
     private var defaultVideoBackground = persistence.load().settings.keepVideoAudioInBackground
@@ -140,18 +179,14 @@ class MultiTrackPlaybackEngine(
         context = context,
         onPauseAllForInterruption = { transient ->
             val targets = captureAllPlayingIds() + waiting
-            awaitingService.clear()
+            foreground.interrupted(targets, transient)
             dismissSpeakerRequest()
-            if (transient) waiting.addAll(targets)
-            else {
-                if (targets.isNotEmpty()) globalPauseSnapshot = targets
-                waiting.clear()
-            }
+            if (!transient && targets.isNotEmpty()) globalPauseSnapshot = targets
             pauseSpecificChannels(targets)
             publishState()
         },
         onResumeFromTransientInterruption = {
-            if (waiting.isNotEmpty() && !serviceRequested) requestPlayback(waiting.toSet())
+            foreground.resumeAfterInterruption { requestPlayback(it, userInitiated = false) }
         },
         onDuckFactorChanged = { factor ->
             scope.launch {
@@ -657,7 +692,7 @@ class MultiTrackPlaybackEngine(
             !syncRoute(selectedRoute(), persistence.load().settings.speakerGuardMode, channel)
         ) return channel.pause()
         val next = video.completed() ?: return channel.pause()
-        if (video.loopMode == LoopMode.ONE) channel.seekTo(0L)
+        if (video.loopMode == LoopMode.ONE) channel.restartForLoop()
         else playVideoItem(next, completed = true)
     }
 
@@ -794,12 +829,16 @@ class MultiTrackPlaybackEngine(
 
     // ==================== GLOBAL PAUSE / RESUME ====================
 
+    internal fun onServiceDestroyed() {
+        pauseAll()
+        foreground.destroyed()
+    }
+
     fun pauseAll() {
         dismissSpeakerRequest()
         val playingIds = captureAllPlayingIds() + waiting
         if (playingIds.isNotEmpty() || globalPauseSnapshot == null) globalPauseSnapshot = playingIds
-        waiting.clear()
-        awaitingService.clear()
+        foreground.interrupted(playingIds, transient = false)
         pauseSpecificChannels(playingIds)
         audioFocusCoordinator.abandonFocus()
         persistPositions(playingIds)
@@ -1058,7 +1097,7 @@ class MultiTrackPlaybackEngine(
     fun confirmSpeakerRequest(id: Long): PlaybackGate = gateState.value
 
     private fun selectedRoute() = AudioOutputGuard.selection(context,
-        allChannels().filter { it.player.isPlaying }.map { it.routedType ?: android.media.AudioDeviceInfo.TYPE_UNKNOWN })
+        allChannels().filter { it.player.isPlaying }.mapNotNull { it.routedType })
 
     internal fun checkActiveRoute() {
         if (!released) syncRoute(selectedRoute(), persistence.load().settings.speakerGuardMode)
@@ -1121,10 +1160,12 @@ class MultiTrackPlaybackEngine(
         if (!outcome.isAllowed) block(outcome, listOf(channel))
     }
 
-    private fun requestPlayback(ids: Set<String>, autoAdvance: Boolean = false): PlaybackGate {
-        val channels = validTargets(ids)
+    private fun requestPlayback(
+        ids: Set<String>, autoAdvance: Boolean = false, userInitiated: Boolean = !autoAdvance
+    ): PlaybackGate {
+        // Replacing a stale focus request also invalidates its pending gain callback.
+        val channels = validTargets(if (userInitiated && audioFocusCoordinator.focusBlocked) ids + waiting else ids)
         if (channels.isEmpty()) return PlaybackGate.Allowed
-        val targets = channels.map { it.trackId }.toSet()
         val route = selectedRoute()
         val mode = persistence.load().settings.speakerGuardMode
         val continuing = if (autoAdvance) channels.single() else null
@@ -1134,10 +1175,10 @@ class MultiTrackPlaybackEngine(
         val outcome = applyGuard(channels, route.route, mode, checked)
         if (!outcome.isAllowed) return block(outcome, channels)
         dismissSpeakerRequest()
-        for (ch in channels) awaitingService[ch.trackId] = Target(ch, ch.occurrence, route, mode)
-        waiting.addAll(targets)
-        if (!serviceRequested) {
-            serviceRequested = true
+        val batch = channels.associate { ch ->
+            ch.trackId to Target(ch, ch.occurrence, route, mode, userInitiated)
+        }
+        if (foreground.enqueue(batch, userInitiated)) {
             try {
                 context.startForegroundService(Intent(context, PlaybackForegroundService::class.java)
                     .setAction(PlaybackForegroundService.PREPARE_PLAYBACK))
@@ -1148,21 +1189,17 @@ class MultiTrackPlaybackEngine(
     }
 
     internal fun foregroundFailed(): PlaybackGate {
-        serviceRequested = false
-        val targets = awaitingService.keys.toSet()
-        awaitingService.clear()
+        val targets = foreground.finish().keys
         return block(PlaybackGate.ForegroundUnavailable, validTargets(targets))
     }
 
     /** Called on main after startForeground returned successfully. Recheck route, identity and video eligibility. */
     internal fun foregroundReady() {
-        serviceRequested = false
         val route = selectedRoute()
         val mode = persistence.load().settings.speakerGuardMode
         // A disconnect while the service was starting must cancel the batch before it is copied.
         syncRoute(route, mode)
-        val batch = awaitingService.toMap()
-        awaitingService.clear()
+        val batch = foreground.finish()
         val channels = validTargets(batch.keys.intersect(waiting)).filter { ch ->
             val pending = batch.getValue(ch.trackId)
             pending.channel === ch && pending.serial == ch.occurrence
@@ -1177,7 +1214,8 @@ class MultiTrackPlaybackEngine(
         }
         val outcome = applyGuard(channels, route.route, mode, checked)
         if (!outcome.isAllowed) { block(outcome, channels); return }
-        when (audioFocusCoordinator.requestFocusIfNeeded()) {
+        val userInitiated = targets.any { batch.getValue(it).userInitiated }
+        when (audioFocusCoordinator.requestFocusIfNeeded(userInitiated)) {
             AppAudioFocusCoordinator.Decision.GRANTED -> resumeSpecificChannels(targets)
             AppAudioFocusCoordinator.Decision.WAIT -> { waiting.addAll(targets); pauseSpecificChannels(targets) }
             AppAudioFocusCoordinator.Decision.DENIED -> block(PlaybackGate.FocusDenied, channels)
@@ -1278,8 +1316,7 @@ class MultiTrackPlaybackEngine(
         released = true
         context.unregisterReceiver(becomingNoisyReceiver)
         routeManager.unregisterAudioDeviceCallback(routeCallback)
-        awaitingService.clear()
-        serviceRequested = false
+        foreground.destroyed()
         dismissSpeakerRequest()
         scope.cancel()
         duckMultiplier = 1f
@@ -1288,7 +1325,6 @@ class MultiTrackPlaybackEngine(
         overlayCounter = 0
         globalPauseSnapshot = null
         soloPausedIds.clear()
-        waiting.clear()
         persistAllResumePositions()
         flushListeningStats()
         audioFocusCoordinator.release()

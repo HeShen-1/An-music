@@ -37,6 +37,8 @@ internal object DavTransport {
             @Suppress("UNREACHABLE_CODE")
             error("redirect loop")
         }.build()
+    internal val streamingClient = client.newBuilder().readTimeout(90, TimeUnit.SECONDS).build()
+
     private val redirectCodes = setOf(301, 302, 303, 307, 308)
     private data class Policy(val source: WebDavSource, val listing: Boolean)
 
@@ -88,10 +90,11 @@ internal object DavTransport {
         return builder
     }
 
-    fun call(builder: Request.Builder, source: WebDavSource, url: HttpUrl, listing: Boolean): Call {
+    fun call(builder: Request.Builder, source: WebDavSource, url: HttpUrl, listing: Boolean, streaming: Boolean = false): Call {
         require(inScope(source, url)) { "WebDAV 地址超出范围或需要 HTTPS" }
         val request = authorized(builder.url(url), source, url).tag(Policy::class.java, Policy(source, listing)).build()
-        return client.newCall(request).apply { if (listing) timeout().timeout(25, TimeUnit.SECONDS) }
+        val transport = if (streaming && !listing) streamingClient else client
+        return transport.newCall(request).apply { if (listing) timeout().timeout(25, TimeUnit.SECONDS) }
     }
 
     fun mediaUri(sourceId: String, encodedPath: String): String =
