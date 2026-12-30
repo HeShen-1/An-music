@@ -139,6 +139,7 @@ import com.anmusic.player.ui.components.RemoteImageThumbnail
 import com.anmusic.player.ui.components.RemoteImageViewer
 import com.anmusic.player.ui.components.formatDurationMs
 import com.anmusic.player.ui.components.isAuthErrorMessage
+import com.anmusic.player.ui.components.isRateLimitErrorMessage
 import com.anmusic.player.ui.components.planOverlayBatch
 import com.anmusic.player.ui.theme.AnMusicColors
 import com.anmusic.player.viewmodel.AppUiState
@@ -906,7 +907,7 @@ fun LibraryScreen(
             )
         }
 
-        // Underlined Clean Tabs (including 网盘 WebDAV)
+        // Underlined Clean Tabs (including 远程 LAN/WebDAV)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1040,7 +1041,7 @@ fun LibraryScreen(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(if (appState.hasSelectedVideoAccess) "已授权部分视频" else "授权扫描本地$missing", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold, color = colors.textPrimary)
-                    Text("也可通过右上角导入本地目录，或切到「网盘」挂载 WebDAV。", style = MaterialTheme.typography.bodySmall, color = colors.textSecondary)
+                    Text("也可通过右上角导入本地目录，或切换到「远程」连接局域网电脑或 WebDAV 网盘。", style = MaterialTheme.typography.bodySmall, color = colors.textSecondary)
                 }
                 Spacer(modifier = Modifier.width(8.dp))
                 MinimalActionChip(label = if (appState.hasSelectedVideoAccess) "重选视频" else "去授权", selected = true, compact = true, onClick = onRequestPermission)
@@ -1084,7 +1085,7 @@ fun LibraryScreen(
                     appState = appState,
                     getStatFor = getStatFor,
                     emptyTitle = "暂无匹配的音视频",
-                    emptySubtitle = "可导入本地文件夹，或切换到「网盘」通过 WebDAV 挂载夸克网盘。",
+                    emptySubtitle = "可导入本地文件夹，或切换到「远程」连接局域网电脑或 WebDAV 网盘。",
                     emptyAction = "导入文件夹",
                     onEmptyAction = onImportSafFolder,
                     onMediaClick = { if (selectionMode) toggleSelectUri(it.uri) else onMediaClick(it, items) },
@@ -1486,7 +1487,7 @@ fun LibraryScreen(
                         if (appState.playlists.isEmpty()) {
                             MinimalEmptyState(
                                 title = "还没有自定义歌单",
-                                subtitle = "创建歌单后，可将本地或网盘音声加入列表方便切换。",
+                                subtitle = "创建歌单后，可将本地或远程音声加入列表方便切换。",
                                 actionLabel = "创建第一个歌单",
                                 onAction = { showCreatePlaylistDialog = true }
                             )
@@ -1926,7 +1927,7 @@ fun LibraryScreen(
             text = {
                 LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     item {
-                        Text("范围：当前可访问的本地文件和已收录的网盘文件")
+                        Text("范围：当前可访问的本地文件和已收录的远程文件")
                         Text("${overview.totalFiles} 个文件 · ${overview.listenedFiles} 个曾计次")
                         Text("累计收听 ${formatDurationMs(overview.totalListenMs)} · 有效播放 ${overview.totalPlays} 次")
                         Text("有声音输出时累计收听时长。每次播放累计可听满 30 秒后计一次。")
@@ -2966,7 +2967,9 @@ private fun RemoteDirectoryBrowserContent(
             appState.isWebDavLoading -> Text("正在读取目录…", modifier = Modifier.padding(16.dp))
             appState.webDavError != null -> {
                 val errorText = appState.webDavError.orEmpty()
-                val isAuthErr = isAuthErrorMessage(errorText)
+                val isRateLimitErr = isRateLimitErrorMessage(errorText)
+                val isAuthErr = !isRateLimitErr && isAuthErrorMessage(errorText)
+                val showCredentialAction = isRateLimitErr || isAuthErr
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
@@ -2977,6 +2980,7 @@ private fun RemoteDirectoryBrowserContent(
                 ) {
                     Text(
                         text = when {
+                            isRateLimitErr -> "请求过于频繁，请稍候重试"
                             isAuthErr && activeSource.isLanPc -> "访问密钥无效或已变更"
                             isAuthErr -> "凭据校验失败"
                             else -> "无法读取远程目录"
@@ -2986,7 +2990,13 @@ private fun RemoteDirectoryBrowserContent(
                     )
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
-                        text = errorText,
+                        text = when {
+                            isRateLimitErr && activeSource.isLanPc ->
+                                "尝试次数过多，请等待约 30 秒后再点重试；若电脑端已更换密钥，也可直接更新密钥。"
+                            isRateLimitErr ->
+                                "尝试次数过多，请等待约 30 秒后再点重试；若密码已变更，也可直接更新密码。"
+                            else -> errorText
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = colors.textSecondary
                     )
@@ -2995,10 +3005,10 @@ private fun RemoteDirectoryBrowserContent(
                         horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
                         verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        if (isAuthErr) {
+                        if (showCredentialAction) {
                             MinimalActionChip(
                                 label = if (activeSource.isLanPc) "更新密钥" else "更新密码",
-                                selected = true,
+                                selected = isAuthErr,
                                 onClick = onUpdateKey
                             )
                         }

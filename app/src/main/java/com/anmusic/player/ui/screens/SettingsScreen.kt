@@ -14,7 +14,6 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -101,6 +100,7 @@ fun SettingsScreen(
     onUnhideFolder: (String) -> Unit,
     onUnhideMediaItem: (String) -> Unit,
     onRestoreAllHidden: () -> Unit,
+    folderNamesByPath: Map<String, String> = emptyMap(),
     modifier: Modifier = Modifier
 ) {
     val colors = AnMusicColors.current
@@ -307,9 +307,22 @@ fun SettingsScreen(
                 if (excludedRecommendFolders.isNotEmpty()) {
                     Text("已排除不参与推荐的目录", style = MaterialTheme.typography.bodySmall, color = colors.textSecondary)
                     excludedRecommendFolders.forEach { folder ->
+                        val label = formatExcludedFolderLabel(folder, folderNamesByPath)
                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                            Text(folder, style = MaterialTheme.typography.bodySmall, color = colors.textPrimary, modifier = Modifier.weight(1f))
-                            MinimalActionChip(label = "恢复", compact = true, onClick = { onToggleExcludeFolder(folder) })
+                            Text(
+                                text = label,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.textPrimary,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            MinimalActionChip(
+                                label = "恢复",
+                                compact = true,
+                                accessibilityLabel = "恢复推荐目录 $label",
+                                onClick = { onToggleExcludeFolder(folder) }
+                            )
                         }
                     }
                 }
@@ -862,4 +875,76 @@ internal fun speakerGuardDescription(mode: SpeakerGuardMode): String = when (mod
         "仅允许连接有线或蓝牙耳机时播放，未连耳机将阻止起播；播放中途拔出耳机将立即暂停（需手动恢复）。"
     SpeakerGuardMode.OFF ->
         "关闭外放保护，允许直接使用扬声器外放；拔出耳机时不再自动暂停。"
+}
+
+/**
+ * Formats an excluded recommendation folder identifier into a human-readable label.
+ * Prefers known folder display names, then falls back to cleanly decoding SAF `content://` URIs
+ * or stripping `mediastore://<volume>/` prefixes so raw internal URIs are never surfaced.
+ */
+fun formatExcludedFolderLabel(
+    folderPath: String,
+    folderNamesByPath: Map<String, String> = emptyMap()
+): String {
+    val trimmed = folderPath.trim()
+    folderNamesByPath[folderPath]?.trim()?.takeIf { it.isNotEmpty() }?.let { return it }
+    if (trimmed != folderPath) {
+        folderNamesByPath[trimmed]?.trim()?.takeIf { it.isNotEmpty() }?.let { return it }
+    }
+    if (trimmed.isEmpty()) return folderPath
+
+    if (trimmed.startsWith("mediastore://", ignoreCase = true)) {
+        val afterScheme = trimmed.substring("mediastore://".length).trim('/')
+        val relative = afterScheme.substringAfter('/', "").trim('/')
+        return relative.ifEmpty { afterScheme.ifEmpty { trimmed } }
+    }
+
+    if (trimmed.startsWith("content://", ignoreCase = true)) {
+        val withoutQuery = trimmed.substringBefore('?').substringBefore('#')
+        val afterScheme = withoutQuery.substring("content://".length)
+        val pathPart = afterScheme.substringAfter('/', "")
+        val docSegment = when {
+            pathPart.contains("/document/") -> pathPart.substringAfterLast("/document/")
+            pathPart.startsWith("document/") -> pathPart.removePrefix("document/")
+            pathPart.contains("/tree/") -> pathPart.substringAfterLast("/tree/")
+            pathPart.startsWith("tree/") -> pathPart.removePrefix("tree/")
+            else -> pathPart
+        }
+        val decoded = decodeUriPathSafely(docSegment).trim('/')
+        val afterColon = if (':' in decoded) decoded.substringAfterLast(':').trim('/') else decoded
+        val lastReadable = afterColon.substringAfterLast('/').trim()
+        if (lastReadable.isNotEmpty()) return lastReadable
+        val beforeColon = decoded.substringBeforeLast(':').trim('/').substringAfterLast('/').trim()
+        if (beforeColon.isNotEmpty()) return beforeColon
+    }
+
+    return trimmed.trim('/').ifEmpty { trimmed }
+}
+
+private fun decodeUriPathSafely(raw: String): String {
+    if (!raw.contains('%')) return raw
+    val bytes = ByteArray(raw.length)
+    val out = StringBuilder(raw.length)
+    var i = 0
+    while (i < raw.length) {
+        if (raw[i] == '%' && i + 2 < raw.length) {
+            var count = 0
+            var j = i
+            while (j + 2 < raw.length && raw[j] == '%') {
+                val hi = Character.digit(raw[j + 1], 16)
+                val lo = Character.digit(raw[j + 2], 16)
+                if (hi < 0 || lo < 0) break
+                bytes[count++] = ((hi shl 4) or lo).toByte()
+                j += 3
+            }
+            if (count > 0) {
+                out.append(String(bytes, 0, count, Charsets.UTF_8))
+                i = j
+                continue
+            }
+        }
+        out.append(raw[i])
+        i++
+    }
+    return out.toString()
 }

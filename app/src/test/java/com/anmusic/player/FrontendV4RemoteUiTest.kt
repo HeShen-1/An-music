@@ -14,6 +14,7 @@ import com.anmusic.player.ui.components.accumulatePinchScale
 import com.anmusic.player.ui.components.clampImagePan
 import com.anmusic.player.ui.components.finalizePinchScale
 import com.anmusic.player.ui.components.isAuthErrorMessage
+import com.anmusic.player.ui.components.isRateLimitErrorMessage
 import com.anmusic.player.ui.components.nextDoubleTapScale
 import com.anmusic.player.ui.screens.LanPairFormState
 import com.anmusic.player.ui.screens.RemoteContentFilter
@@ -164,7 +165,7 @@ class FrontendV4RemoteUiTest {
 
     @Test
     fun isAuthErrorMessageDistinguishes401And429AndMissingCredentialFromNetworkErrors() {
-        // 401 and credential errors -> true
+        // 401 and credential errors -> auth=true, rateLimit=false
         assertTrue(isAuthErrorMessage("WebDAV HTTP 401"))
         assertTrue(isAuthErrorMessage("HTTP 401 Unauthorized"))
         assertTrue(isAuthErrorMessage("密钥或账号密码错误 (HTTP 401)"))
@@ -173,18 +174,29 @@ class FrontendV4RemoteUiTest {
         assertTrue(isAuthErrorMessage("密钥已失效，请重新输入"))
         assertTrue(isAuthErrorMessage("无法读取已保存的凭据"))
         assertTrue(isAuthErrorMessage("认证失败"))
+        assertFalse(isRateLimitErrorMessage("WebDAV HTTP 401"))
+        assertFalse(isRateLimitErrorMessage("密钥或账号密码错误 (HTTP 401)"))
 
-        // 429 rate-limit lockout -> true (v5 exposes inline key update so users aren't stranded)
-        assertTrue(isAuthErrorMessage("WebDAV HTTP 429"))
-        assertTrue(isAuthErrorMessage("429 Too Many Requests"))
-        assertTrue(isAuthErrorMessage("尝试过于频繁，已暂时锁定 30 秒"))
+        // 429 rate-limit lockout -> rateLimit=true, auth=false (distinguished from invalid key)
+        assertTrue(isRateLimitErrorMessage("WebDAV HTTP 429"))
+        assertTrue(isRateLimitErrorMessage("429 Too Many Requests"))
+        assertTrue(isRateLimitErrorMessage("尝试次数过多，请稍后重试 (HTTP 429)"))
+        assertTrue(isRateLimitErrorMessage("尝试过于频繁，已暂时锁定 30 秒"))
+        assertFalse(isAuthErrorMessage("WebDAV HTTP 429"))
+        assertFalse(isAuthErrorMessage("429 Too Many Requests"))
+        assertFalse(isAuthErrorMessage("尝试过于频繁，已暂时锁定 30 秒"))
 
-        // Network & other HTTP errors -> false
+        // Network & other HTTP errors -> both false
         assertFalse(isAuthErrorMessage("目录连接失败"))
         assertFalse(isAuthErrorMessage("WebDAV HTTP 404"))
         assertFalse(isAuthErrorMessage("WebDAV HTTP 500"))
         assertFalse(isAuthErrorMessage(null))
         assertFalse(isAuthErrorMessage("   "))
+        assertFalse(isRateLimitErrorMessage("目录连接失败"))
+        assertFalse(isRateLimitErrorMessage("WebDAV HTTP 404"))
+        assertFalse(isRateLimitErrorMessage("WebDAV HTTP 500"))
+        assertFalse(isRateLimitErrorMessage(null))
+        assertFalse(isRateLimitErrorMessage("   "))
     }
 
     @Test

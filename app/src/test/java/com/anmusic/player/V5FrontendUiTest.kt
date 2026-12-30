@@ -10,12 +10,14 @@ import com.anmusic.player.model.WebDavSource
 import com.anmusic.player.ui.UNDO_SNACKBAR_TIMEOUT_MS
 import com.anmusic.player.ui.components.MAX_OVERLAY_TRACKS
 import com.anmusic.player.ui.components.isAuthErrorMessage
+import com.anmusic.player.ui.components.isRateLimitErrorMessage
 import com.anmusic.player.ui.components.planOverlayBatch
 import com.anmusic.player.ui.screens.LanPairFormState
 import com.anmusic.player.ui.screens.LanScanState
 import com.anmusic.player.ui.screens.lanEndpointChange
 import com.anmusic.player.ui.screens.buildTrackRoleBadges
 import com.anmusic.player.ui.screens.findMatchingLanSource
+import com.anmusic.player.ui.screens.formatExcludedFolderLabel
 import com.anmusic.player.ui.screens.isLanSourceOnline
 import com.anmusic.player.ui.screens.normalizeSystemBrightness
 import com.anmusic.player.ui.screens.onLanManualAddressChanged
@@ -245,20 +247,105 @@ class V5FrontendUiTest {
     }
 
     @Test
-    fun isAuthErrorMessageHandlesBoth401And429AndKeyErrors() {
-        assertTrue(isAuthErrorMessage("WebDAV HTTP 401"))
-        assertTrue(isAuthErrorMessage("HTTP 401 Unauthorized"))
-        assertTrue(isAuthErrorMessage("WebDAV HTTP 429"))
-        assertTrue(isAuthErrorMessage("HTTP 429 Too Many Requests"))
-        assertTrue(isAuthErrorMessage("尝试过于频繁，已暂时锁定 30 秒"))
-        assertTrue(isAuthErrorMessage("密钥已变更，请更新"))
-        assertTrue(isAuthErrorMessage("访问密钥无效"))
+    fun isRateLimitAndIsAuthErrorMessagesDistinguish429From401AndNetworkErrors() {
+        // HTTP 401 / auth & key errors -> auth=true, rateLimit=false
+        val authErrors = listOf(
+            "WebDAV HTTP 401",
+            "HTTP 401 Unauthorized",
+            "密钥或账号密码错误 (HTTP 401)",
+            "密钥已变更，请更新",
+            "访问密钥无效",
+            "请重新输入 WebDAV 密码",
+            "认证失败"
+        )
+        authErrors.forEach { msg ->
+            assertTrue("Expected auth error for: $msg", isAuthErrorMessage(msg))
+            assertFalse("Expected non-rate-limit for: $msg", isRateLimitErrorMessage(msg))
+        }
 
-        assertFalse(isAuthErrorMessage("WebDAV HTTP 404"))
-        assertFalse(isAuthErrorMessage("WebDAV HTTP 500"))
-        assertFalse(isAuthErrorMessage("网络连接超时"))
-        assertFalse(isAuthErrorMessage(null))
-        assertFalse(isAuthErrorMessage("   "))
+        // HTTP 429 / cooldown rate-limit errors -> rateLimit=true, auth=false
+        val rateLimitErrors = listOf(
+            "WebDAV HTTP 429",
+            "HTTP 429 Too Many Requests",
+            "尝试次数过多，请稍后重试 (HTTP 429)",
+            "尝试过于频繁，已暂时锁定 30 秒",
+            "尝试次数过多",
+            "请稍后重试"
+        )
+        rateLimitErrors.forEach { msg ->
+            assertTrue("Expected rate-limit error for: $msg", isRateLimitErrorMessage(msg))
+            assertFalse("Expected non-auth error for rate-limit: $msg", isAuthErrorMessage(msg))
+        }
+
+        // Generic network & other HTTP errors -> both false
+        val genericErrors = listOf(
+            "WebDAV HTTP 404",
+            "WebDAV HTTP 500",
+            "网络连接超时",
+            null,
+            "   "
+        )
+        genericErrors.forEach { msg ->
+            assertFalse("Expected non-auth error for: $msg", isAuthErrorMessage(msg))
+            assertFalse("Expected non-rate-limit error for: $msg", isRateLimitErrorMessage(msg))
+        }
+    }
+
+    @Test
+    fun formatExcludedFolderLabelResolvesKnownNamesMediaStoreSafAndRelativePaths() {
+        val safTreeUri = "content://com.android.externalstorage.documents/tree/primary%3AMusic%2FRain"
+        val mediaStorePath = "mediastore://external_primary/Music/ASMR"
+        val folderMap = mapOf(
+            mediaStorePath to "助眠 ASMR",
+            safTreeUri to "雨声合集",
+            "mediastore://external_primary/Music/BlankName" to "   "
+        )
+
+        // 1. Known folder map hit takes priority
+        assertEquals("助眠 ASMR", formatExcludedFolderLabel(mediaStorePath, folderMap))
+        assertEquals("雨声合集", formatExcludedFolderLabel(safTreeUri, folderMap))
+
+        // Blank map values fall back to path formatting
+        assertEquals(
+            "Music/BlankName",
+            formatExcludedFolderLabel("mediastore://external_primary/Music/BlankName", folderMap)
+        )
+
+        // 2. MediaStore internal URI strips scheme + volume prefix cleanly
+        assertEquals("Music/ASMR", formatExcludedFolderLabel(mediaStorePath))
+        assertEquals("Music/ASMR", formatExcludedFolderLabel("$mediaStorePath/"))
+        assertEquals("ASMR", formatExcludedFolderLabel("mediastore://external_primary/ASMR"))
+        assertEquals("external_primary", formatExcludedFolderLabel("mediastore://external_primary/"))
+
+        // 3. SAF content:// URI decodes percent-encoded segments and extracts readable folder name
+        assertEquals("Rain", formatExcludedFolderLabel(safTreeUri))
+        assertEquals(
+            "雨声",
+            formatExcludedFolderLabel(
+                "content://com.android.externalstorage.documents/tree/primary%3AMusic/document/primary%3AMusic%2F%E9%9B%A8%E5%A3%B0"
+            )
+        )
+        assertEquals(
+            "Rock+Jazz",
+            formatExcludedFolderLabel(
+                "content://com.android.externalstorage.documents/tree/primary%3AMusic%2FRock%2BJazz"
+            )
+        )
+        assertEquals(
+            "Rain%2",
+            formatExcludedFolderLabel(
+                "content://com.android.externalstorage.documents/tree/primary%3AMusic%2FRain%2"
+            )
+        )
+        assertEquals(
+            "primary",
+            formatExcludedFolderLabel("content://com.android.externalstorage.documents/tree/primary%3A")
+        )
+
+        // 4. Plain relative paths remain readable
+        assertEquals("Music/Sleep", formatExcludedFolderLabel("Music/Sleep"))
+        assertEquals("Ambient", formatExcludedFolderLabel("Ambient"))
+        assertEquals("Music/Sleep", formatExcludedFolderLabel("/Music/Sleep/"))
     }
 
     @Test

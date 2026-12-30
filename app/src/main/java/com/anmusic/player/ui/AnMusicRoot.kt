@@ -281,40 +281,53 @@ fun AnMusicRoot(
                 .padding(innerPadding)
         ) {
             when {
-                appState.showSettingsSheet && !immersive -> SettingsScreen(
-                    settings = appState.settings,
-                    importedFolders = appState.importedFolders,
-                    revokedSafFolders = appState.revokedSafFolders,
-                    sourceStatus = appState.sourceStatus,
-                    excludedRecommendFolders = appState.excludedRecommendFolders,
-                    hiddenEntries = appState.hiddenEntries,
-                    canUseSystemAuth = canUseSystemAuth,
-                    onAuthenticateSystem = onAuthenticateSystem,
-                    lockStatus = lockStatus,
-                    systemAuthPending = systemAuth?.purpose == SystemAuthPurpose.SETTINGS_RECOVERY,
-                    systemAuthOutcome = authOutcome,
-                    onConsumeSystemAuthOutcome = viewModel::consumeSystemAuthOutcome,
-                    onResetPin = { token, pin -> viewModel.resetFourDigitPin(token, pin, unlock = false) },
-                    onChangePin = viewModel::changePin,
-                    onVerifySecurityAnswer = viewModel::verifySecurityAnswer,
-                    onBack = { viewModel.setSettingsVisible(false) },
-                    onSelectTheme = viewModel::setThemeMode,
-                    onSelectFocusPolicy = viewModel::setAudioFocusPolicy,
-                    onSelectRelockTimeout = viewModel::setRelockTimeoutSec,
-                    onSelectSpeakerGuard = viewModel::setSpeakerGuardMode,
-                    onTogglePrivacyMask = viewModel::setPrivacyMaskNotification,
-                    onSetPrivacyMaskTitle = viewModel::setPrivacyMaskTitle,
-                    onToggleFlagSecure = onToggleFlagSecure,
-                    onToggleRecommendDirectPlay = viewModel::setRecommendDirectPlay,
-                    onToggleExcludeFolder = viewModel::toggleExcludeFolderFromRecommend,
-                    onToggleVideoBgAudio = viewModel::setDefaultVideoBackgroundAudio,
-                    onSelectMinDuration = viewModel::setMinAudioDurationSec,
-                    onImportSafFolder = onLaunchSafFolderPicker,
-                    onRemoveImportedFolder = viewModel::removeImportedFolder,
-                    onUnhideFolder = viewModel::unhideFolder,
-                    onUnhideMediaItem = viewModel::unhideMediaItem,
-                    onRestoreAllHidden = viewModel::restoreAllHidden
-                )
+                appState.showSettingsSheet && !immersive -> {
+                    val folderNamesByPath = remember(appState.folders, appState.importedFolders) {
+                        buildMap {
+                            appState.folders.forEach { folder ->
+                                if (folder.name.isNotBlank()) put(folder.path, folder.name)
+                            }
+                            appState.importedFolders.forEach { folder ->
+                                if (folder.displayName.isNotBlank()) put(folder.treeUri, folder.displayName)
+                            }
+                        }
+                    }
+                    SettingsScreen(
+                        settings = appState.settings,
+                        importedFolders = appState.importedFolders,
+                        revokedSafFolders = appState.revokedSafFolders,
+                        sourceStatus = appState.sourceStatus,
+                        excludedRecommendFolders = appState.excludedRecommendFolders,
+                        folderNamesByPath = folderNamesByPath,
+                        hiddenEntries = appState.hiddenEntries,
+                        canUseSystemAuth = canUseSystemAuth,
+                        onAuthenticateSystem = onAuthenticateSystem,
+                        lockStatus = lockStatus,
+                        systemAuthPending = systemAuth?.purpose == SystemAuthPurpose.SETTINGS_RECOVERY,
+                        systemAuthOutcome = authOutcome,
+                        onConsumeSystemAuthOutcome = viewModel::consumeSystemAuthOutcome,
+                        onResetPin = { token, pin -> viewModel.resetFourDigitPin(token, pin, unlock = false) },
+                        onChangePin = viewModel::changePin,
+                        onVerifySecurityAnswer = viewModel::verifySecurityAnswer,
+                        onBack = { viewModel.setSettingsVisible(false) },
+                        onSelectTheme = viewModel::setThemeMode,
+                        onSelectFocusPolicy = viewModel::setAudioFocusPolicy,
+                        onSelectRelockTimeout = viewModel::setRelockTimeoutSec,
+                        onSelectSpeakerGuard = viewModel::setSpeakerGuardMode,
+                        onTogglePrivacyMask = viewModel::setPrivacyMaskNotification,
+                        onSetPrivacyMaskTitle = viewModel::setPrivacyMaskTitle,
+                        onToggleFlagSecure = onToggleFlagSecure,
+                        onToggleRecommendDirectPlay = viewModel::setRecommendDirectPlay,
+                        onToggleExcludeFolder = viewModel::toggleExcludeFolderFromRecommend,
+                        onToggleVideoBgAudio = viewModel::setDefaultVideoBackgroundAudio,
+                        onSelectMinDuration = viewModel::setMinAudioDurationSec,
+                        onImportSafFolder = onLaunchSafFolderPicker,
+                        onRemoveImportedFolder = viewModel::removeImportedFolder,
+                        onUnhideFolder = viewModel::unhideFolder,
+                        onUnhideMediaItem = viewModel::unhideMediaItem,
+                        onRestoreAllHidden = viewModel::restoreAllHidden
+                    )
+                }
 
                 !pip && appState.destination == MainDestination.LIBRARY -> LibraryScreen(
                     appState = appState,
