@@ -156,22 +156,38 @@ fun nextDoubleTapScale(
 }
 
 /**
+ * Returns true when a remote directory error indicates an HTTP 429 rate-limit / cooldown response
+ * so the UI can instruct the user to wait briefly before retrying without falsely claiming their
+ * access key or password is invalid.
+ */
+fun isRateLimitErrorMessage(errorMessage: String?): Boolean {
+    if (errorMessage.isNullOrBlank()) return false
+    val normalized = errorMessage.lowercase(Locale.ROOT)
+    return RATE_LIMIT_429_REGEX.containsMatchIn(normalized) ||
+        normalized.contains("too many requests") ||
+        normalized.contains("尝试次数过多") ||
+        normalized.contains("尝试过于频繁") ||
+        normalized.contains("过于频繁") ||
+        normalized.contains("稍后重试") ||
+        normalized.contains("稍候重试") ||
+        normalized.contains("暂时锁定")
+}
+
+/**
  * Returns true when a remote directory error indicates an authentication/key failure (HTTP 401),
- * rate-limit lockout (HTTP 429), key-related error, or missing stored credentials so users can
- * immediately update the access key or password inline without being stranded.
- * Transient network errors and unrelated HTTP errors (e.g. 404, 500) return false.
+ * key-related error, or missing stored credentials so users can immediately update the access key
+ * or password inline without being stranded.
+ * Rate-limit errors (HTTP 429), transient network errors, and unrelated HTTP errors (e.g. 404, 500)
+ * return false.
  */
 fun isAuthErrorMessage(errorMessage: String?): Boolean {
     if (errorMessage.isNullOrBlank()) return false
+    if (isRateLimitErrorMessage(errorMessage)) return false
     val normalized = errorMessage.lowercase(Locale.ROOT)
     return AUTH_CODE_401_REGEX.containsMatchIn(normalized) ||
-        RATE_LIMIT_429_REGEX.containsMatchIn(normalized) ||
         normalized.contains("unauthorized") ||
-        normalized.contains("too many requests") ||
         normalized.contains("未授权") ||
         normalized.contains("密钥") ||
-        normalized.contains("锁定") ||
-        normalized.contains("频繁") ||
         normalized.contains("密码错误") ||
         normalized.contains("请重新输入 webdav 密码") ||
         normalized.contains("请重新输入密码") ||
