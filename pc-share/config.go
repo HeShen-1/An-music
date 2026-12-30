@@ -2,8 +2,10 @@ package main
 
 import (
 	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,22 +13,54 @@ import (
 	"unicode/utf8"
 )
 
+type sharedFolder struct {
+	Name string `json:"name"`
+	Path string `json:"path"`
+}
+
 type config struct {
-	LastDir  string `json:"lastDir"`
-	FixedKey string `json:"fixedKey,omitempty"`
+	DeviceID string         `json:"deviceId,omitempty"`
+	Folders  []sharedFolder `json:"folders,omitempty"`
+	LastDir  string         `json:"lastDir,omitempty"`
+	FixedKey string         `json:"fixedKey,omitempty"`
 }
 
 func loadConfig(filename string) (config, error) {
 	var c config
 	data, err := os.ReadFile(filename)
-	if errors.Is(err, os.ErrNotExist) {
-		return c, nil
-	}
-	if err != nil {
+	if err == nil {
+		if err = json.Unmarshal(data, &c); err != nil {
+			return c, err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return c, err
 	}
-	err = json.Unmarshal(data, &c)
-	return c, err
+	if c.DeviceID == "" {
+		var id [16]byte
+		rand.Read(id[:])
+		id[6] = (id[6] & 0x0f) | 0x40
+		id[8] = (id[8] & 0x3f) | 0x80
+		c.DeviceID = hex.EncodeToString(id[:])
+	} else if b, err := hex.DecodeString(c.DeviceID); err != nil || len(b) != 16 ||
+		b[6]>>4 != 4 || b[8]>>6 != 2 || strings.ToLower(c.DeviceID) != c.DeviceID {
+		return c, errors.New("配置中的 deviceId 格式无效")
+	}
+	if len(c.Folders) == 0 && c.LastDir != "" {
+		dir, err := filepath.Abs(c.LastDir)
+		if err != nil {
+			return c, err
+		}
+		if real, err := filepath.EvalSymlinks(dir); err == nil {
+			dir = real
+		}
+		c.Folders = []sharedFolder{{folderAlias(dir, nil), dir}}
+	}
+	for i, f := range c.Folders {
+		if !filepath.IsAbs(f.Path) || !validAlias(f.Name, c.Folders[:i]) {
+			return c, fmt.Errorf("共享目录配置无效：%s", f.Name)
+		}
+	}
+	return c, nil
 }
 
 func (c config) save(filename string) error {
@@ -79,4 +113,34 @@ func (c *config) accessKey(custom string, ephemeral, reset bool) (string, error)
 		c.FixedKey = key
 	}
 	return key, nil
+}
+
+func validAlias(name string, folders []sharedFolder) bool {
+	if !allowedName(name) || !filepath.IsLocal(name) || strings.TrimSpace(name) != name {
+		return false
+	}
+	for _, f := range folders {
+		if strings.EqualFold(name, f.Name) {
+			return false
+		}
+	}
+	return true
+}
+
+func folderAlias(dir string, folders []sharedFolder) string {
+	base := strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || strings.ContainsRune("/\\:", r) {
+			return '-'
+		}
+		return r
+	}, filepath.Base(dir))
+	base = strings.Trim(strings.TrimSpace(base), ". ")
+	if !validAlias(base, nil) {
+		base = "共享"
+	}
+	name := base
+	for i := 2; !validAlias(name, folders); i++ {
+		name = fmt.Sprintf("%s (%d)", base, i)
+	}
+	return name
 }

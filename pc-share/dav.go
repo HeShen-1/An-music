@@ -22,26 +22,38 @@ type davResponse struct {
 }
 
 func response(p string, info os.FileInfo) davResponse {
-	d := davResponse{Name: path.Base(p), Length: info.Size(), Type: mediaType(p), Status: "HTTP/1.1 200 OK"}
-	if info.IsDir() {
+	d := davResponse{Name: path.Base(p), Type: mediaType(p), Status: "HTTP/1.1 200 OK"}
+	if info == nil || info.IsDir() {
 		p = strings.TrimSuffix(p, "/") + "/"
 		d.Resource.Collection = &struct{}{}
-		d.Length = 0
 		d.Type = "httpd/unix-directory"
+	} else {
+		d.Length = info.Size()
 	}
 	d.Href = strings.ReplaceAll((&url.URL{Path: p}).EscapedPath(), "+", "%2B")
 	return d
 }
 
-func (s *share) propfind(w http.ResponseWriter, r *http.Request, rel string, info os.FileInfo) {
+func (s *share) propfind(w http.ResponseWriter, r *http.Request, box *sandbox, rel string, info os.FileInfo) {
 	depth := r.Header.Get("Depth")
 	if depth != "0" && depth != "1" {
 		http.Error(w, "Depth must be 0 or 1", 403)
 		return
 	}
 	var children []os.DirEntry
-	if depth == "1" && info.IsDir() {
-		folder, err := s.root.Open(rel)
+	var parent *os.Root
+	var aliases []string
+	if depth == "1" && box == nil {
+		aliases = s.active()
+	} else if depth == "1" && info.IsDir() {
+		var err error
+		parent, err = box.root.OpenRoot(rel)
+		if err != nil {
+			http.Error(w, "Forbidden", 403)
+			return
+		}
+		defer parent.Close()
+		folder, err := parent.Open(".")
 		if err != nil {
 			http.Error(w, "Forbidden", 403)
 			return
@@ -61,12 +73,17 @@ func (s *share) propfind(w http.ResponseWriter, r *http.Request, rel string, inf
 	if enc.Encode(response(p, info)) != nil {
 		return
 	}
+	for _, name := range aliases {
+		if enc.Encode(response("/"+name, nil)) != nil {
+			return
+		}
+	}
 	for _, child := range children {
 		if r.Context().Err() != nil {
 			return
 		}
 		childPath := path.Join(p, child.Name())
-		_, entry, status := s.lookup(childPath)
+		entry, status := box.evalChild(parent, rel, child.Name())
 		if status == 200 && enc.Encode(response(childPath, entry)) != nil {
 			return
 		}

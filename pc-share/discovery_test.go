@@ -50,7 +50,7 @@ func TestMDNSSubnetAndAnnouncements(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			p := newPeer("PC", 9836, subnet.IP)
+			p := newPeer("PC", 9836, subnet.IP, testDeviceID)
 			start := time.Now()
 			stop, err := serveMDNS(server, group.LocalAddr().(*net.UDPAddr), subnet, p)
 			if err != nil {
@@ -91,7 +91,7 @@ func TestMDNSSubnetAndAnnouncements(t *testing.T) {
 }
 
 func TestUDPProbe(t *testing.T) {
-	listener, err := startProbe(0, "客厅", 9840)
+	listener, err := startProbe(0, "客厅", 9840, testDeviceID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -112,14 +112,14 @@ func TestUDPProbe(t *testing.T) {
 		t.Fatal(err)
 	}
 	var got map[string]any
-	want := map[string]any{"magic": "ANMUSIC_PEER_V1", "version": float64(1), "name": "客厅", "port": float64(9840), "root": "/", "keyRequired": true}
+	want := map[string]any{"magic": "ANMUSIC_PEER_V1", "version": float64(1), "name": "客厅", "port": float64(9840), "root": "/", "keyRequired": true, "deviceId": testDeviceID}
 	if err := json.Unmarshal(b[:n], &got); err != nil || !reflect.DeepEqual(want, got) {
 		t.Fatal(err, got)
 	}
 }
 
 func TestMDNSPacket(t *testing.T) {
-	p := newPeer("房间", 9836, net.IPv4(192, 168, 1, 2))
+	p := newPeer("房间", 9836, net.IPv4(192, 168, 1, 2), testDeviceID)
 	if p.instance != "房间._anmusic-dav._tcp.local." {
 		t.Fatal(p)
 	}
@@ -162,7 +162,7 @@ func TestMDNSPacket(t *testing.T) {
 					t.Fatal(target, next)
 				}
 			case 16:
-				if string(data) != "\x06root=/\x09version=1\x05key=1" {
+				if string(data) != "\x06root=/\x09version=1\x05key=1\x23id="+testDeviceID {
 					t.Fatal(data)
 				}
 			case 1:
@@ -185,7 +185,7 @@ func question(name string, typ byte) []byte {
 }
 
 func TestMDNSQueries(t *testing.T) {
-	p := newPeer("PC", 9836, net.IPv4(192, 168, 1, 2))
+	p := newPeer("PC", 9836, net.IPv4(192, 168, 1, 2), testDeviceID)
 	rcode := question(service, 12)
 	rcode[3] = 3
 	if q, _ := p.query(rcode); q != nil {
@@ -218,4 +218,31 @@ func TestMDNSQueries(t *testing.T) {
 			t.Fatal("invalid query matched")
 		}
 	}
+}
+
+func TestPreferLAN(t *testing.T) {
+	var virtual []network
+	for _, name := range []string{"WSL", "vEthernet (Default Switch)", "Hyper-V", "docker0", "br-abc", "veth231", "Tailscale", "WireGuard", "wg0", "ZeroTier One", "Loopback", "VMware Network Adapter", "VirtualBox", "vboxnet0", "utun1"} {
+		virtual = append(virtual, network{iface: net.Interface{Name: name}})
+	}
+	if got := preferLAN(virtual); !reflect.DeepEqual(got, virtual) {
+		t.Fatal("no fallback", got)
+	}
+	lan := []network{{iface: net.Interface{Name: "Wi-Fi"}}, {iface: net.Interface{Name: "以太网"}}}
+	if got := preferLAN(append(virtual, lan...)); !reflect.DeepEqual(got, lan) {
+		t.Fatal(got)
+	}
+}
+
+func TestProbeReuse(t *testing.T) {
+	first, err := startProbe(0, "PC", 9836, testDeviceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Close()
+	second, err := startProbe(first.LocalAddr().(*net.UDPAddr).Port, "PC2", 9838, testDeviceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second.Close()
 }

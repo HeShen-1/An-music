@@ -1,10 +1,14 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net"
 	"os"
+	"strconv"
+	"strings"
+	"syscall"
 	"time"
 )
 
@@ -44,7 +48,28 @@ func lanNetworks() []network {
 			}
 		}
 	}
-	return result
+	return preferLAN(result)
+}
+
+func preferLAN(networks []network) []network {
+	var physical []network
+	for _, lan := range networks {
+		name := strings.ToLower(lan.iface.Name)
+		virtual := strings.HasPrefix(name, "br-") || strings.HasPrefix(name, "wg") || strings.HasPrefix(name, "utun")
+		for _, hint := range []string{"wsl", "vethernet", "hyper-v", "docker", "veth", "tailscale", "wireguard", "zerotier", "loopback", "vmware", "virtualbox", "vboxnet", "virbr"} {
+			if strings.Contains(name, hint) {
+				virtual = true
+				break
+			}
+		}
+		if !virtual {
+			physical = append(physical, lan)
+		}
+	}
+	if len(physical) == 0 {
+		return networks
+	}
+	return physical
 }
 
 // Keep all usable addresses for manual pairing, but advertise only one per interface.
@@ -61,16 +86,16 @@ func mdnsNetworks(networks []network) []network {
 	return selected
 }
 
-func startDiscovery(name string, port int, networks []network) func() {
+func startDiscovery(name string, port int, networks []network, id string) func() {
 	var stops []func()
-	udp, err := startProbe(probePort, name, port)
+	udp, err := startProbe(probePort, name, port, id)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "UDP 自动发现不可用：", err)
 	} else {
 		stops = append(stops, func() { udp.Close() })
 	}
 	for _, lan := range mdnsNetworks(networks) {
-		stop, err := startMDNS(lan, name, port)
+		stop, err := startMDNS(lan, name, port, id)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "%s 上 mDNS 不可用：%v\n", lan.iface.Name, err)
 			continue
@@ -84,13 +109,21 @@ func startDiscovery(name string, port int, networks []network) func() {
 	}
 }
 
-func startProbe(port int, name string, httpPort int) (*net.UDPConn, error) {
-	c, err := net.ListenUDP("udp4", &net.UDPAddr{Port: port})
+func startProbe(port int, name string, httpPort int, id string) (*net.UDPConn, error) {
+	lc := net.ListenConfig{Control: func(_, _ string, raw syscall.RawConn) error {
+		var optErr error
+		if err := raw.Control(func(fd uintptr) { optErr = setReuseAddr(fd) }); err != nil {
+			return err
+		}
+		return optErr
+	}}
+	conn, err := lc.ListenPacket(context.Background(), "udp4", ":"+strconv.Itoa(port))
 	if err != nil {
 		return nil, err
 	}
+	c := conn.(*net.UDPConn)
 	reply, _ := json.Marshal(map[string]any{
-		"magic": "ANMUSIC_PEER_V1", "version": 1, "name": name, "port": httpPort, "root": "/", "keyRequired": true,
+		"magic": "ANMUSIC_PEER_V1", "version": 1, "name": name, "port": httpPort, "root": "/", "keyRequired": true, "deviceId": id,
 	})
 	go func() {
 		var buf [512]byte
@@ -107,7 +140,7 @@ func startProbe(port int, name string, httpPort int) (*net.UDPConn, error) {
 	return c, nil
 }
 
-func startMDNS(lan network, name string, port int) (func(), error) {
+func startMDNS(lan network, name string, port int, id string) (func(), error) {
 	c, err := net.ListenMulticastUDP("udp4", &lan.iface, mdnsGroup)
 	if err != nil {
 		return nil, err
@@ -118,14 +151,19 @@ func startMDNS(lan network, name string, port int) (func(), error) {
 		return nil, err
 	}
 	var optErr error
-	if err = raw.Control(func(fd uintptr) { optErr = setMulticastTTL(fd) }); err != nil || optErr != nil {
+	if err = raw.Control(func(fd uintptr) {
+		optErr = setMulticastTTL(fd)
+		if optErr == nil {
+			optErr = setMulticastIface(fd, lan.ip)
+		}
+	}); err != nil || optErr != nil {
 		c.Close()
 		if err != nil {
 			return nil, err
 		}
 		return nil, optErr
 	}
-	return serveMDNS(c, mdnsGroup, lan.subnet, newPeer(name, port, lan.ip))
+	return serveMDNS(c, mdnsGroup, lan.subnet, newPeer(name, port, lan.ip, id))
 }
 
 func serveMDNS(c *net.UDPConn, group *net.UDPAddr, subnet *net.IPNet, peer peer) (func(), error) {

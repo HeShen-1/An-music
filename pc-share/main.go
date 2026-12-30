@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -22,50 +23,73 @@ import (
 
 const defaultPort = 9836
 
+type options struct {
+	dirs                                                     []string
+	name, custom                                             string
+	port                                                     int
+	forcedPort, ephemeral, reset, disableDiscovery, headless bool
+}
+
+func parseOptions(args []string) (options, error) {
+	var opts options
+	hostname, _ := os.Hostname()
+	flags := flag.NewFlagSet("anmusic-share", flag.ContinueOnError)
+	flags.Func("dir", "要共享的文件夹，可多次指定或直接传入多个路径", func(dir string) error {
+		if dir == "" {
+			return errors.New("目录不能为空")
+		}
+		opts.dirs = append(opts.dirs, dir)
+		return nil
+	})
+	flags.IntVar(&opts.port, "port", defaultPort, "HTTP 端口")
+	flags.StringVar(&opts.name, "name", hostname, "局域网显示名称")
+	flags.BoolVar(&opts.ephemeral, "ephemeral", false, "使用一次性密钥")
+	flags.BoolVar(&opts.ephemeral, "e", false, "同 --ephemeral")
+	flags.StringVar(&opts.custom, "key", "", "自定义密钥，至少 4 个字符")
+	flags.BoolVar(&opts.reset, "reset-key", false, "生成并保存新固定密钥")
+	flags.BoolVar(&opts.disableDiscovery, "no-discovery", false, "关闭 mDNS 和 UDP 自动发现")
+	flags.BoolVar(&opts.headless, "headless", false, "命令行模式")
+	if err := flags.Parse(args); err != nil {
+		return opts, err
+	}
+	var explicitKey bool
+	flags.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "port":
+			opts.forcedPort = true
+		case "key":
+			explicitKey = true
+		}
+	})
+	if explicitKey && opts.custom == "" {
+		return opts, errors.New("密钥不能为空")
+	}
+	opts.name = deviceName(opts.name)
+	opts.dirs = append(opts.dirs, flags.Args()...)
+	return opts, nil
+}
+
 func main() {
-	if err := run(); err != nil {
-		fmt.Fprintln(os.Stderr, "启动或运行失败：", err)
-		pauseOnError()
+	prepareConsole(os.Args[1:])
+	opts, err := parseOptions(os.Args[1:])
+	if errors.Is(err, flag.ErrHelp) {
+		return
+	}
+	gui := windowsGUI && !opts.headless
+	if err == nil {
+		err = run(opts, gui)
+	}
+	if err != nil {
+		if gui {
+			showError(err)
+		} else {
+			fmt.Fprintln(os.Stderr, "启动或运行失败：", err)
+		}
 		os.Exit(1)
 	}
 }
 
-func run() error {
-	hostname, _ := os.Hostname()
-	flags := flag.NewFlagSet("anmusic-share", flag.ContinueOnError)
-	dir := flags.String("dir", "", "要共享的文件夹，也可直接拖入")
-	port := flags.Int("port", defaultPort, "HTTP 端口")
-	name := flags.String("name", hostname, "局域网显示名称")
-	var ephemeral bool
-	flags.BoolVar(&ephemeral, "ephemeral", false, "使用一次性密钥")
-	flags.BoolVar(&ephemeral, "e", false, "同 --ephemeral")
-	custom := flags.String("key", "", "自定义密钥，至少 4 个字符")
-	reset := flags.Bool("reset-key", false, "生成并保存新固定密钥")
-	disableDiscovery := flags.Bool("no-discovery", false, "关闭 mDNS 和 UDP 自动发现")
-	if err := flags.Parse(os.Args[1:]); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return nil
-		}
-		return err
-	}
-	var forcedPort, explicitKey bool
-	flags.Visit(func(f *flag.Flag) {
-		if f.Name == "port" {
-			forcedPort = true
-		}
-		if f.Name == "key" {
-			explicitKey = true
-		}
-	})
-	if explicitKey && *custom == "" {
-		return errors.New("密钥不能为空")
-	}
-	if flags.NArg() > 1 || flags.NArg() == 1 && *dir != "" {
-		return errors.New("请指定一个文件夹")
-	}
-	if flags.NArg() == 1 {
-		*dir = flags.Arg(0)
-	}
+func run(opts options, gui bool) error {
 	configDir, err := os.UserConfigDir()
 	if err != nil {
 		return err
@@ -75,68 +99,118 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("读取配置失败 %s: %w", filename, err)
 	}
-	key, err := c.accessKey(*custom, ephemeral, *reset)
+	key, err := c.accessKey(opts.custom, opts.ephemeral, opts.reset)
 	if err != nil {
 		return err
 	}
-	if *dir == "" {
-		*dir = promptDir(os.Stdin, os.Stdout, c.LastDir)
-		if *dir == "" {
+	dirs := opts.dirs
+	if gui {
+		dirs = nil
+	} else if len(dirs) == 0 && len(c.Folders) == 0 {
+		dir := promptDir(os.Stdin, os.Stdout, c.LastDir)
+		if dir == "" {
 			return errors.New("未指定文件夹")
 		}
+		dirs = []string{dir}
 	}
-	box, err := openSandbox(*dir)
+	store, err := openStore(filename, c, dirs)
 	if err != nil {
 		return err
 	}
-	defer box.root.Close()
-	ln, err := listenHTTP(*port, forcedPort)
+	defer store.close()
+	a := &application{share: newShare(store, key), options: opts, key: key}
+	defer a.stop()
+	if gui {
+		return runGUI(a)
+	}
+	return a.runCLI()
+}
+
+// The UI thread (or CLI main goroutine) owns the service lifecycle.
+// HTTP handlers only see the synchronized share.
+type application struct {
+	*share
+	options
+	key           string
+	hosts         []string
+	server        *http.Server
+	stopDiscovery func()
+	done          chan error
+}
+
+func (a *application) start() error {
+	ln, err := listenHTTP(a.port, a.forcedPort)
 	if err != nil {
 		return err
-	}
-	defer ln.Close()
-	c.LastDir = box.dir
-	if err := c.save(filename); err != nil {
-		return fmt.Errorf("保存配置失败: %w", err)
 	}
 	actual := ln.Addr().(*net.TCPAddr).Port
-	label := deviceName(*name)
 	networks := lanNetworks()
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	if !*disableDiscovery {
-		closeDiscovery := startDiscovery(label, actual, networks)
-		defer closeDiscovery()
-	}
-	mode := "固定密钥"
-	if ephemeral {
-		mode = "一次性随机密钥"
-		if *custom != "" {
-			mode = "一次性自定义密钥"
-		}
-	}
-	fmt.Printf("AnMusic 局域网只读共享 · %s\n共享目录：%s\n%s：%s\n", label, box.dir, mode, key)
-	if len(networks) == 0 {
-		fmt.Println("未检测到局域网 IPv4 地址，仅显示本机地址。")
-		printCodes("127.0.0.1", actual, label, key)
+	if !a.disableDiscovery {
+		a.stopDiscovery = startDiscovery(a.name, actual, networks, a.deviceID)
 	}
 	for _, lan := range networks {
-		printCodes(lan.ip.String(), actual, label, key)
+		a.hosts = append(a.hosts, net.JoinHostPort(lan.ip.String(), strconv.Itoa(actual)))
+	}
+	if len(a.hosts) == 0 {
+		a.hosts = []string{net.JoinHostPort("127.0.0.1", strconv.Itoa(actual))}
+	}
+	server := &http.Server{Handler: a.share, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 32 << 10}
+	done := make(chan error, 1)
+	a.server, a.done = server, done
+	go func() { done <- server.Serve(ln) }()
+	return nil
+}
+
+func (a *application) stop() {
+	if a.server == nil {
+		return
+	}
+	if a.stopDiscovery != nil {
+		a.stopDiscovery()
+		a.stopDiscovery = nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := a.server.Shutdown(ctx); err != nil {
+		a.server.Close()
+	}
+	a.server, a.done, a.hosts = nil, nil, nil
+}
+
+func (a *application) runCLI() error {
+	active := a.active()
+	if len(active) == 0 {
+		return errors.New("无可用的共享目录，请检查路径或使用 --dir")
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := a.start(); err != nil {
+		return err
+	}
+	fmt.Printf("AnMusic 局域网只读共享 · %s\n", a.name)
+	for _, f := range a.folders() {
+		if slices.Contains(active, f.Name) {
+			fmt.Printf("共享目录：%s → %s\n", f.Name, f.Path)
+		} else {
+			fmt.Fprintln(os.Stderr, "目录不可用：", f.Path)
+		}
+	}
+	mode := "固定密钥"
+	if a.ephemeral {
+		mode = "一次性密钥"
+	}
+	fmt.Printf("%s：%s\n", mode, a.key)
+	if strings.HasPrefix(a.hosts[0], "127.") {
+		fmt.Println("未检测到局域网 IPv4 地址，仅显示本机地址。")
+	}
+	for _, host := range a.hosts {
+		fmt.Printf("\n访问地址：http://%s\n无密钥地址：%s\n完整配对码：%s\n", host, pairing(host, a.name, "", a.deviceID), pairing(host, a.name, a.key, a.deviceID))
 	}
 	fmt.Println("仅在可信局域网使用。Windows 防火墙首次询问时请选择专用网络。\n请勿公开密钥或完整配对码。按 Ctrl+C 停止共享。")
-	server := &http.Server{Handler: newShare(box, key), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 32 << 10}
-	done := make(chan error, 1)
-	go func() { done <- server.Serve(ln) }()
 	select {
-	case err := <-done:
+	case err := <-a.done:
 		return err
 	case <-ctx.Done():
-		stop()
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := server.Shutdown(ctx); err != nil {
-			return server.Close()
-		}
 		return nil
 	}
 }
@@ -198,16 +272,11 @@ func deviceName(name string) string {
 	return s.String()
 }
 
-func pairing(host, name, key string) string {
+func pairing(host, name, key, id string) string {
 	escape := func(v string) string { return strings.ReplaceAll(url.QueryEscape(v), "+", "%20") }
 	code := "anmusic-lan://" + host + "?name=" + escape(name)
 	if key != "" {
-		code += "&key=" + escape(key) + "&root=/"
+		code += "&key=" + escape(key)
 	}
-	return code
-}
-
-func printCodes(ip string, port int, name, key string) {
-	host := net.JoinHostPort(ip, strconv.Itoa(port))
-	fmt.Printf("\n访问地址：http://%s\n无密钥地址：%s\n完整配对码：%s\n", host, pairing(host, name, ""), pairing(host, name, key))
+	return code + "&root=/&id=" + id
 }
