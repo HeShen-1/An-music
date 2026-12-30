@@ -26,6 +26,15 @@ import com.anmusic.player.model.LocalMediaItem
 import com.anmusic.player.model.LoopMode
 import com.anmusic.player.model.TrackState
 
+internal inline fun retryPlayback(
+    state: Int, hasError: Boolean, clearError: () -> Unit, restart: () -> Unit, prepare: () -> Unit
+) {
+    val needsPrepare = state == Player.STATE_IDLE || hasError
+    if (needsPrepare || state == Player.STATE_ENDED) clearError()
+    if (state == Player.STATE_ENDED) restart()
+    if (needsPrepare) prepare()
+}
+
 internal fun videoDimensions(width: Int, height: Int, pixelRatio: Float, rotation: Int): Pair<Int, Int> {
     val displayWidth = (width * pixelRatio).roundToInt()
     return if (rotation % 180 != 0) height to displayWidth else displayWidth to height
@@ -264,13 +273,14 @@ class TrackChannel(
     }
 
     fun play() {
-        if (player.playbackState == Player.STATE_ENDED) {
-            occurrence = serials.incrementAndGet()
-            player.seekTo(abLoop?.startMs ?: 0L)
-        }
-        if (player.playbackState == Player.STATE_IDLE) {
-            player.prepare()
-        }
+        retryPlayback(player.playbackState, player.playerError != null,
+            clearError = { errorMessage = null },
+            restart = {
+                occurrence = serials.incrementAndGet()
+                player.seekTo(abLoop?.startMs ?: 0L)
+            },
+            prepare = { player.prepare() }
+        )
         player.playWhenReady = true
         onStateChanged()
     }

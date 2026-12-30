@@ -73,7 +73,9 @@ object LanPairing {
 
     internal fun mdnsPeer(name: String?, host: String, port: Int, txt: Map<String, ByteArray>) =
         LanDiscoveredPeer(cleanName(name, host), host, port,
-            rootPath = checkedRoot(txt["root"]?.toString(Charsets.UTF_8) ?: "/"),
+            rootPath = runCatching {
+                checkedRoot(txt["root"]?.decodeToString(throwOnInvalidSequence = true) ?: "/")
+            }.getOrDefault("/"),
             deviceId = deviceId(txt["id"]?.toString(Charsets.UTF_8)))
 
     fun parseDiscoveryReply(json: String, senderHost: String): LanDiscoveredPeer? = runCatching {

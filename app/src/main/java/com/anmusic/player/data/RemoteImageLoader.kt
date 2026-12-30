@@ -49,7 +49,12 @@ internal class RemoteImageLoader(
                 Flight(scope.async(Dispatchers.IO, start = CoroutineStart.LAZY) {
                     try {
                         permits.withPermit {
-                            ensureActive()
+                            // Cancelling a flight can release a permit before the rest of the
+                            // blocked source's queue has been cancelled under this lock.
+                            synchronized(flights) {
+                                ensureActive()
+                                if (sourceId in blockedSources) return@withPermit null
+                            }
                             if (source !in sources()) return@withPermit null
                             val bytes = fetch(sourceForAccess(source), url) ?: return@withPermit null
                             ensureActive()

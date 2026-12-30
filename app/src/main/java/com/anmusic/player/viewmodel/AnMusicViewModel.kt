@@ -1577,9 +1577,9 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
     // ==================== MIX PRESETS ====================
 
     suspend fun saveCurrentMixPreset(name: String): String? {
-        val preset = engine.captureCurrentMixPreset(name) ?: return "当前没有可保存的音轨"
+        val (preset, remote) = engine.captureCurrentMixPresetWithMedia(name) ?: return "当前没有可保存的音轨"
         return saveFromForm {
-            val saved = persistence.update { it.copy(mixPresets = listOf(preset) + it.mixPresets) }
+            val saved = persistence.saveMixPreset(preset, remote)
             _uiState.update { it.copy(mixPresets = saved.mixPresets) }
             emitFeedback("已保存混音预设：${preset.name}")
         }

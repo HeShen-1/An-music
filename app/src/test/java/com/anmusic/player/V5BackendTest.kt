@@ -534,8 +534,95 @@ class V5BackendTest {
         val legacy = LanPairing.mdnsPeer("pc", peer.host, peer.port, emptyMap())
         assertNull(legacy.deviceId)
         assertEquals("/", legacy.rootPath)
-        assertThrows(IllegalArgumentException::class.java) {
-            LanPairing.mdnsPeer(null, peer.host, peer.port, mapOf("root" to "/../unsafe".toByteArray()))
+        assertThrows(IllegalArgumentException::class.java) { LanPairing.checkedRoot("/../unsafe") }
+        for (bad in listOf("/../unsafe".toByteArray(), "/%2e%2e".toByteArray(), byteArrayOf(-1))) {
+            val fallback = LanPairing.mdnsPeer(null, peer.host, peer.port, txt + ("root" to bad))
+            assertEquals("/", fallback.rootPath)
+            assertEquals("pc-3", fallback.deviceId)
+        }
+    }
+
+    @Test fun probeRetriesOnceWithinTheOriginalWindowWithOrWithoutReplies() {
+        for (maxWait in listOf(37, 5000)) {
+            var time = 50L
+            val sent = mutableListOf<Long>()
+            runProbeWindow({ time }, { sent.add(time) }) { timeout ->
+                assertTrue(timeout > 0)
+                time += minOf(timeout, maxWait)
+            }
+            assertEquals(listOf(50L, 750L), sent)
+            assertEquals(2550L, time)
+        }
+    }
+
+    @Test fun presetCapturesEvictedQueueMediaAcrossTracksAndRestarts() = runBlocking {
+        serve(::directory) { source ->
+            val dir = temp.newFolder()
+            val repo = AppPersistenceRepository(dir)
+            val bound = source.copy(deviceId = "desktop-1")
+            repo.update { it.copy(webDavSources = listOf(bound)) }
+            val original = repo.listDirectory(bound, "/").entries.map { requireNotNull(it.mediaItem) }
+            val local = LocalMediaItem("l", "l", "local")
+            val tracks = listOf(
+                TrackState("p", true, "p", original[0], listOf(original[1], original[0], local), 1),
+                TrackState("o", false, "o", original[2], listOf(original[2], original[3]))
+            )
+            // Fill the recent list, then use the real listing path to evict the active media.
+            repo.update { state ->
+                val full = LinkedHashMap(state.currentBrowsedRemoteMedia)
+                repeat(9992) { i ->
+                    val uri = DavTransport.mediaUri(bound.id, "/other/$i.mp3")
+                    full[uri] = original.first().copy(id = uri, uri = uri)
+                }
+                state.copy(currentBrowsedRemoteMedia = full)
+            }
+            val next = repo.listDirectory(bound, "/next")
+            assertNull(next.errorMessage)
+            assertTrue(original.none { it.uri in repo.load().currentBrowsedRemoteMedia })
+            assertTrue(repo.load().remoteMedia.isEmpty())
+            val capture = requireNotNull(captureMixPreset(" mix ", tracks, setOf("o"), setOf("p")))
+            assertEquals(original.take(4).associateBy { it.uri }, capture.remoteMedia)
+            assertTrue(capture.preset.tracks.first().wasPlaying)
+            assertTrue(capture.preset.tracks.last().inPauseSnapshot)
+            repo.saveMixPreset(capture.preset, capture.remoteMedia)
+            val reopened = AppPersistenceRepository(dir).load()
+            assertEquals(capture.preset, reopened.mixPresets.single())
+            assertEquals(capture.remoteMedia, reopened.remoteMedia)
+            val lookup = reopened.mediaLookup(listOf(local))
+            reopened.mixPresets.single().tracks.zip(tracks).forEach { (snapshot, track) ->
+                assertEquals(track.media, lookup.getValue(snapshot.mediaUri))
+                assertEquals(track.queue, snapshot.queueUris.map(lookup::getValue))
+            }
+        }
+    }
+
+    @Test fun rangeRequestsValidateExactStartIncludingZeroAndCustomHeaders() = runBlocking {
+        val headers = mutableListOf<List<String>>()
+        var reply: String? = null
+        serve({ ex ->
+            headers.add(ex.requestHeaders["Range"].orEmpty())
+            reply?.let { ex.responseHeaders.add("Content-Range", it) }
+            ex.sendResponseHeaders(206, 6)
+            ex.responseBody.write("012345".toByteArray())
+        }) { source ->
+            fun open(start: Long, length: Long, custom: String?) =
+                DavMediaStream("${source.baseUrl}/a.mp3", { listOf(source) }, { it }).use {
+                    it.open(start, length, custom)
+                }
+            reply = "bytes 10-15/100"
+            val wrong = assertThrows(IOException::class.java) { open(0, 6, "bytes=10-15") }
+            assertEquals("网盘返回了错误的音频范围", wrong.message)
+            assertEquals(listOf("bytes=0-5"), headers.last())
+            assertThrows(IOException::class.java) { open(0, -1, "bytes=0-") }
+            assertEquals(6L, open(0, -1, "bytes=10-15"))
+            assertEquals(listOf("bytes=10-15"), headers.last())
+            reply = "bytes 0-5/100"
+            assertThrows(IOException::class.java) { open(0, -1, "bytes=10-") }
+            assertEquals(6L, open(0, 6, null))
+            assertEquals(6L, open(0, -1, null))
+            assertTrue(headers.last().isEmpty())
+            reply = null
+            assertThrows(IOException::class.java) { open(0, 6, null) }
         }
     }
 }

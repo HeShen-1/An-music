@@ -3,6 +3,7 @@ package com.anmusic.player
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import androidx.media3.common.C
+import androidx.media3.common.Player
 import com.anmusic.player.audio.*
 import com.anmusic.player.data.AppPersistenceRepository
 import com.anmusic.player.model.*
@@ -143,5 +144,56 @@ class PlaybackBackendTest {
         val mixed = buffer(24)
         surround.process(frame,mixed,1f,StereoConfig(true,0f))
         repeat(6) { assertEquals(0.5f,mixed.getFloat(it*4),0.00001f) }
+    }
+
+    @Test fun sessionSnapshotSkipsPositionTicksAndTracksEveryNotificationInput() = runBlocking {
+        val media = LocalMediaItem("u", "u", "track")
+        val track = TrackState("p", true, "primary", media)
+        val video = VideoTrackState(media = media.copy(title = "video", kind = MediaKind.VIDEO))
+        val state = MixerUiState(primaryTrack = track, videoTrack = video, activeTrackCount = 2)
+        val changes = listOf(
+            state.copy(activeTrackCount = 3), state.copy(audibleAudioCount = 1), state.copy(anyMediaPlaying = true),
+            state.copy(primaryTrack = track.copy(playWhenReady = true)),
+            state.copy(primaryTrack = track.copy(media = media.copy(title = "next"))),
+            state.copy(primaryTrack = track.copy(isBuffering = true)),
+            state.copy(primaryTrack = track.copy(errorMessage = "failed")),
+            state.copy(videoTrack = video.copy(isBuffering = true)),
+            state.copy(videoTrack = video.copy(isAudible = true)),
+            state.copy(videoTrack = video.copy(errorMessage = "failed"))
+        )
+        changes.forEach { assertNotEquals(state.sessionSnapshot(), it.sessionSnapshot()) }
+        val ticks = (0L..10L).map { i ->
+            state.copy(primaryTrack = track.copy(positionMs = i * 250), videoTrack = video.copy(positionMs = i * 250),
+                sleepTimerRemainingMs = 10000 - i * 250)
+        }
+        val snapshots = (ticks + changes.first()).asFlow().map { it.sessionSnapshot() }.distinctUntilChanged().toList()
+        assertEquals(listOf(state.sessionSnapshot(), changes.first().sessionSnapshot()), snapshots)
+    }
+
+    @Test fun coldSessionStartsMaskedWithoutLoadingThenUsesPublishedSettings() = runBlocking {
+        val dir = temp.newFolder()
+        val saved = AppPersistenceRepository(dir).update {
+            it.copy(settings = it.settings.copy(privacyMaskNotification = false,
+                privacyMaskTitle = "private", keepVideoAudioInBackground = false))
+        }
+        val repo = AppPersistenceRepository(dir)
+        assertNull(repo.loadedSettings)
+        assertTrue(repo.privacyMask.value.enabled)
+        assertNull(repo.loadedSettings)
+        repo.awaitLoaded()
+        assertEquals(saved.settings, repo.loadedSettings)
+        assertEquals(AppPersistenceRepository.PrivacyMask(false, "private"), repo.privacyMask.value)
+    }
+
+    @Test fun retryClearsErrorsBeforeRestartAndPrepare() {
+        fun actions(state: Int, error: Boolean) = buildList {
+            retryPlayback(state, error, { add("clear") }, { add("restart") }, { add("prepare") })
+        }
+        assertEquals(listOf("clear", "prepare"), actions(Player.STATE_IDLE, false))
+        assertEquals(listOf("clear", "prepare"), actions(Player.STATE_READY, true))
+        assertEquals(listOf("clear", "restart"), actions(Player.STATE_ENDED, false))
+        assertEquals(listOf("clear", "restart", "prepare"), actions(Player.STATE_ENDED, true))
+        assertTrue(actions(Player.STATE_BUFFERING, false).isEmpty())
+        assertTrue(actions(Player.STATE_READY, false).isEmpty())
     }
 }

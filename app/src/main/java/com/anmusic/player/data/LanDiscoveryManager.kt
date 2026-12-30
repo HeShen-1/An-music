@@ -199,26 +199,46 @@ internal class LanDiscoveryManager(private val context: Context, private val sco
         }
         DatagramSocket().useForProbe { socket ->
             socket.broadcast = true
-            socket.soTimeout = 200
             val payload = LanPairing.DISCOVERY_PROBE_PAYLOAD.toByteArray()
-            for (address in targets) {
-                ensureActive()
-                runCatching {
-                    socket.send(DatagramPacket(payload, payload.size, address, LanPairing.DISCOVERY_UDP_PORT))
-                }
-            }
-            val start = System.nanoTime()
             val buffer = ByteArray(4096)
-            while (isActive && System.nanoTime() - start < 2_500_000_000L) {
+            runProbeWindow(send = {
+                for (address in targets) {
+                    ensureActive()
+                    runCatching {
+                        socket.send(DatagramPacket(payload, payload.size, address, LanPairing.DISCOVERY_UDP_PORT))
+                    }
+                }
+            }) { timeout ->
+                ensureActive()
+                socket.soTimeout = timeout
                 val packet = DatagramPacket(buffer, buffer.size)
                 try {
                     socket.receive(packet)
+                    val json = String(buffer, packet.offset, packet.length, Charsets.UTF_8)
+                    val host = packet.address.hostAddress ?: return@runProbeWindow
+                    LanPairing.parseDiscoveryReply(json, host)?.let(onPeer)
                 } catch (_: SocketTimeoutException) {
-                    continue
+                    // The next deadline is either the retry or the end of this scan.
                 }
-                val json = String(buffer, packet.offset, packet.length, Charsets.UTF_8)
-                LanPairing.parseDiscoveryReply(json, packet.address.hostAddress ?: continue)?.let(onPeer)
             }
+        }
+    }
+}
+
+// Keep one socket open for both bursts. Continuous replies must not postpone the retry.
+internal fun runProbeWindow(
+    nowMs: () -> Long = { System.nanoTime() / 1_000_000 },
+    send: () -> Unit,
+    receive: (timeoutMs: Int) -> Unit
+) {
+    val start = nowMs()
+    for (deadline in listOf(700L, 2500L)) {
+        if (nowMs() - start >= 2500L) break
+        send()
+        while (true) {
+            val remaining = deadline - (nowMs() - start)
+            if (remaining <= 0) break
+            receive(remaining.toInt())
         }
     }
 }

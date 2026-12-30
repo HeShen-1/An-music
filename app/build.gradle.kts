@@ -3,6 +3,14 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+fun signingValue(name: String) = providers.gradleProperty(name)
+    .orElse(providers.environmentVariable(name)).orNull?.takeIf { it.isNotBlank() }
+
+val keystoreFile = signingValue("ANMUSIC_KEYSTORE_FILE")
+val keystorePassword = signingValue("ANMUSIC_KEYSTORE_PASSWORD")
+val signingAlias = signingValue("ANMUSIC_KEY_ALIAS")
+val signingPassword = signingValue("ANMUSIC_KEY_PASSWORD")
+
 android {
     namespace = "com.anmusic.player"
     compileSdk = 37
@@ -17,11 +25,25 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
+    val signingValues = listOf(keystoreFile, keystorePassword, signingAlias, signingPassword)
+    val releaseSigning = when {
+        signingValues.all { it != null } -> signingConfigs.create("release") {
+            storeFile = rootProject.file(requireNotNull(keystoreFile))
+            storePassword = keystorePassword
+            keyAlias = signingAlias
+            keyPassword = signingPassword
+        }
+        signingValues.any { it != null } -> error("Incomplete AnMusic release signing configuration")
+        // Only local builds without release credentials may use the debug key. Leave CI unsigned.
+        providers.environmentVariable("CI").isPresent -> null
+        else -> signingConfigs.getByName("debug")
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = releaseSigning
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
