@@ -472,4 +472,30 @@ class V5FrontendUiTest {
         assertTrue(shouldConsumeFeedbackOnCancel(normal))
         assertFalse(shouldConsumeFeedbackOnCancel(undo))
     }
+
+    @Test
+    fun lanPairManualTypingKeepsKeylessInputAndStraySpaceDoesNotWipeScrubbedFields() {
+        // Typing character-by-character without a key must not wipe the input box
+        val step1 = onLanPairingCodeChanged(LanPairFormState(), "a", ::testV5LanParser)
+        assertEquals("a", step1.pairingCode)
+        assertEquals("http://a:9836", step1.address)
+
+        val step2 = onLanPairingCodeChanged(step1, "192.168.1.10:9836", ::testV5LanParser)
+        assertEquals("192.168.1.10:9836", step2.pairingCode)
+        assertEquals("http://192.168.1.10:9836", step2.address)
+
+        // Once a keyed link is pasted/completed, pairingCode is scrubbed
+        val keyed = onLanPairingCodeChanged(
+            step2,
+            "anmusic-lan://192.168.1.10:9836?name=Studio&key=secret123&id=dev-1",
+            ::testV5LanParser
+        )
+        assertEquals("", keyed.pairingCode)
+        assertEquals("secret123", keyed.accessKey)
+        assertEquals("dev-1", keyed.deviceId)
+
+        // Accidental space typed into the already-scrubbed field must not clear parsed fields
+        val afterSpace = onLanPairingCodeChanged(keyed, " ", ::testV5LanParser)
+        assertEquals(keyed, afterSpace)
+    }
 }

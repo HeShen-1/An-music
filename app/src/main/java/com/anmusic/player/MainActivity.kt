@@ -268,7 +268,7 @@ class MainActivity : FragmentActivity() {
 
     override fun onStop() {
         super.onStop()
-        if (!contentReady || isChangingConfigurations || viewModel.hasExternalTransition || permissionRequestInFlight) return
+        if (!contentReady || isChangingConfigurations || viewModel.hasExternalTransition) return
         if (!isInPictureInPictureMode || !pipDepartureRecorded) {
             viewModel.onActivityStopped(isInPictureInPictureMode)
         }
@@ -281,7 +281,9 @@ class MainActivity : FragmentActivity() {
             if (contentReady) viewModel.onActivityStopped(true)
             pipDepartureRecorded = true
         } else if (contentReady) {
-            if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) viewModel.onAppForegrounded()
+            // Expanding PiP delivers this callback at STARTED (before onResume), so clear
+            // backgroundedAtElapsedMs before exiting PiP UI to allow auto biometric unlock.
+            if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) viewModel.onAppForegrounded()
             else lifecycleScope.launch {
                 yield()
                 if (!lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) && !this@MainActivity.isInPictureInPictureMode) {
@@ -478,9 +480,13 @@ class MainActivity : FragmentActivity() {
         if (Build.VERSION.SDK_INT >= 34 && Manifest.permission.READ_MEDIA_VIDEO in missing) {
             missing += Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED
         }
-        if (missing.isNotEmpty()) {
+        if (missing.isNotEmpty() && !permissionRequestInFlight) {
             permissionRequestInFlight = true
-            permissionLauncher.launch(missing.toTypedArray())
+            try {
+                permissionLauncher.launch(missing.toTypedArray())
+            } catch (_: RuntimeException) {
+                permissionRequestInFlight = false
+            }
         }
     }
 }

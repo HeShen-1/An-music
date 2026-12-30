@@ -127,6 +127,9 @@ internal class PlaybackGuardState {
     fun checkedForAdvance(id: String): Set<String> =
         if (id in manualOverrides && id !in autoMutedByGuardIds) setOf(id) else emptySet()
 
+    fun checkedOverrides(ids: Iterable<String>): Set<String> =
+        ids.filterTo(hashSetOf()) { it in manualOverrides && it !in autoMutedByGuardIds }
+
     fun toggleMute(id: String, manuallyMuted: Boolean): Boolean {
         val automatic = autoMutedByGuardIds.remove(id)
         val mute = !manuallyMuted && !automatic

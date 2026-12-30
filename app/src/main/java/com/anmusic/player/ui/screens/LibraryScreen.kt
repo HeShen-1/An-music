@@ -346,6 +346,10 @@ internal fun onLanPairingCodeChanged(
     parser: (String) -> Result<LanPairingInput> = LanPairing::parse
 ): LanPairFormState {
     if (raw.isBlank()) {
+        // Ignore stray whitespace typed into an already-scrubbed pairing field.
+        if (state.derivedFromCode && state.pairingCode.isEmpty() && raw.isNotEmpty()) {
+            return state
+        }
         return if (state.derivedFromCode) {
             state.copy(
                 pairingCode = raw,
@@ -370,9 +374,10 @@ internal fun onLanPairingCodeChanged(
     }
     return parser(raw).fold(
         onSuccess = { parsed ->
-            // Clear the plaintext pairing link immediately so the access key is only held in the masked field.
+            val hasKey = parsed.key.isNotEmpty() || raw.contains("key=", ignoreCase = true)
+            // Scrub the plaintext pairing link only when it contains a key so manual typing stays intact.
             state.copy(
-                pairingCode = "",
+                pairingCode = if (hasKey) "" else raw,
                 parsedFromCode = parsed.copy(key = ""),
                 parseError = null,
                 address = parsed.baseUrl,

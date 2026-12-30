@@ -28,6 +28,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
@@ -48,12 +49,12 @@ internal fun resolvePreparePlaybackTitle(mask: AppPersistenceRepository.PrivacyM
 
 internal inline fun handleSessionStop(
     pauseAll: () -> Unit,
-    stopForeground: () -> Unit,
-    stopSelf: () -> Unit
+    detachSession: () -> Unit,
+    stopService: () -> Unit
 ) {
     pauseAll()
-    stopForeground()
-    stopSelf()
+    detachSession()
+    stopService()
 }
 
 /**
@@ -78,8 +79,8 @@ class PlaybackForegroundService : MediaSessionService() {
         ) {
             handleSessionStop(
                 pauseAll = engine::pauseAll,
-                stopForeground = { stopForeground(STOP_FOREGROUND_REMOVE) },
-                stopSelf = ::stopSelf
+                detachSession = { mediaSession?.let(::removeSession) },
+                stopService = ::pauseAllPlayersAndStopSelf
             )
         }
 
@@ -148,13 +149,13 @@ class PlaybackForegroundService : MediaSessionService() {
             .build().also(::addSession)
 
         serviceScope.launch {
-            app.persistenceRepository.privacyMask.collect {
+            app.persistenceRepository.privacyMask.drop(1).collect {
                 proxyPlayer.refreshFromEngine()
                 triggerNotificationUpdate()
             }
         }
         serviceScope.launch {
-            engine.uiState.map { it.sessionSnapshot() }.distinctUntilChanged().collect {
+            engine.uiState.map { it.sessionSnapshot() }.distinctUntilChanged().drop(1).collect {
                 proxyPlayer.refreshFromEngine()
             }
         }
@@ -186,14 +187,20 @@ class PlaybackForegroundService : MediaSessionService() {
                 startForeground(DefaultMediaNotificationProvider.DEFAULT_NOTIFICATION_ID, builder.build())
             } catch (_: RuntimeException) {
                 app.playbackEngine.foregroundFailed()
-                stopSelfResult(startId)
+                mediaSession?.let(::removeSession)
+                pauseAllPlayersAndStopSelf()
                 return result
             }
             app.playbackEngine.foregroundReady()
             if (!app.playbackEngine.uiState.value.hasPlayIntent) {
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelfResult(startId)
-            } else triggerNotificationUpdate()
+                // Detach session and disable Media3's user-engaged timeout so pending
+                // startSelfIntent / PlayerInfoChanged messages cannot resurrect the FGS.
+                mediaSession?.let(::removeSession)
+                pauseAllPlayersAndStopSelf()
+            } else {
+                mediaSession?.let { if (it !in sessions) addSession(it) }
+                triggerNotificationUpdate()
+            }
         }
         return result
     }

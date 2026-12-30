@@ -342,6 +342,11 @@ class AppPersistenceRepository(private val storageDir: File, privateDir: File = 
 
     suspend fun update(transform: (PersistedState) -> PersistedState): PersistedState = mutate(false, transform = transform)
 
+    internal suspend fun saveVerifiedLanSource(
+        verifiedSourceId: String,
+        transform: (PersistedState) -> PersistedState
+    ): PersistedState = mutate(false, verifiedOwnerId = verifiedSourceId, transform = transform)
+
     /** Called only for the exact source and peer shown in the confirmation dialog. */
     internal suspend fun migrateLanPcEndpoint(original: WebDavSource, peer: LanDiscoveredPeer): PersistedState {
         require(original.isLanPc && original.allowInsecureHttp && original.baseUrl.startsWith("http://"))
@@ -370,7 +375,11 @@ class AppPersistenceRepository(private val storageDir: File, privateDir: File = 
         }
     }
 
-    private fun reconcileLanEndpoints(previous: List<WebDavSource>, sources: List<WebDavSource>): List<WebDavSource> {
+    private fun reconcileLanEndpoints(
+        previous: List<WebDavSource>,
+        sources: List<WebDavSource>,
+        verifiedOwnerId: String? = null
+    ): List<WebDavSource> {
         if (sources == previous) return sources
         val oldById = previous.associateBy { it.id }
         val claims = mutableMapOf<String, WebDavSource>()
@@ -379,8 +388,9 @@ class AppPersistenceRepository(private val storageDir: File, privateDir: File = 
             if (!source.isLanPc || source == old) return@map source
             val address = LanPairing.normalizedBaseUrl(source.baseUrl)
             val moved = old != null && address != LanPairing.normalizedBaseUrl(old.baseUrl)
+            val reclaimed = verifiedOwnerId == source.id && !source.endpointSuperseded && !source.deviceId.isNullOrBlank()
             val current = when {
-                moved -> source.copy(endpointSuperseded = false)
+                moved || reclaimed -> source.copy(endpointSuperseded = false)
                 old?.endpointSuperseded == true -> source.copy(endpointSuperseded = true)
                 else -> source
             }
@@ -391,7 +401,7 @@ class AppPersistenceRepository(private val storageDir: File, privateDir: File = 
         return updated.map { source ->
             if (!source.isLanPc || source.endpointSuperseded) return@map source
             val owner = claims[LanPairing.normalizedBaseUrl(source.baseUrl)]
-            if (owner != null && owner.id != source.id && owner.deviceId != source.deviceId) {
+            if (owner != null && owner.id != source.id && !owner.deviceId.equals(source.deviceId, ignoreCase = true)) {
                 source.copy(endpointSuperseded = true)
             } else source
         }
@@ -400,6 +410,7 @@ class AppPersistenceRepository(private val storageDir: File, privateDir: File = 
     private suspend fun mutate(
         playbackOnly: Boolean,
         verifiedMove: WebDavSource? = null,
+        verifiedOwnerId: String? = verifiedMove?.id,
         transform: (PersistedState) -> PersistedState
     ): PersistedState =
         withContext(writer) {
@@ -420,7 +431,7 @@ class AppPersistenceRepository(private val storageDir: File, privateDir: File = 
                 try {
                     val next = draft.copy(settings = draft.settings.copy(pinConfigured = status.configured, securityQuestion = status.question,
                         pinHash = "", pinSalt = "", securityAnswerHash = "", securityAnswerSalt = ""),
-                        webDavSources = reconcileLanEndpoints(previous.webDavSources, draft.webDavSources).map { source ->
+                        webDavSources = reconcileLanEndpoints(previous.webDavSources, draft.webDavSources, verifiedOwnerId).map { source ->
                             if (source in previous.webDavSources) source else {
                                 WebDavClient.validateSource(source)
                                 if (source.password.isEmpty() && source.credentialRef != null) {

@@ -203,11 +203,29 @@ internal fun AppUiState.withDiscoveredLanPeers(peers: List<LanDiscoveredPeer>) =
 
 internal fun List<WebDavSource>.matchingLanSource(existingId: String?, deviceId: String?, baseUrl: String): WebDavSource? {
     if (existingId != null) return find { it.id == existingId }
-    if (!deviceId.isNullOrBlank()) find { it.isLanPc && it.deviceId == deviceId }?.let { return it }
+    if (!deviceId.isNullOrBlank()) find { it.isLanPc && it.deviceId.equals(deviceId, ignoreCase = true) }?.let { return it }
     return find {
-        it.isLanPc && !it.endpointSuperseded && (deviceId.isNullOrBlank() || it.deviceId.isNullOrBlank() || it.deviceId == deviceId) &&
+        it.isLanPc && !it.endpointSuperseded &&
+            (deviceId.isNullOrBlank() || it.deviceId.isNullOrBlank() || it.deviceId.equals(deviceId, ignoreCase = true)) &&
             it.baseUrl.trimEnd('/').equals(baseUrl.trimEnd('/'), ignoreCase = true)
     }
+}
+
+internal fun resolveWebDavTestTarget(
+    source: WebDavSource,
+    old: WebDavSource?,
+    discoveredPeers: List<LanDiscoveredPeer>
+): Result<WebDavSource> {
+    if (LanPairing.isSupersededAddress(old, source.baseUrl)) {
+        return Result.failure(java.io.IOException(LanPairing.SUPERSEDED_MESSAGE))
+    }
+    val target = if (old?.isLanPc == true && source.deviceId == null) {
+        source.copy(deviceId = old.deviceId)
+    } else source
+    if (old != null && LanPairing.findConflictingPeer(target, discoveredPeers) != null) {
+        return Result.failure(java.io.IOException(LanPairing.SUPERSEDED_MESSAGE))
+    }
+    return Result.success(target)
 }
 
 private fun connectionError(message: String?): String =
@@ -242,7 +260,11 @@ internal suspend fun StateFlow<AppUiState>.testAndSave(
         // Resolve the identity after probing, including manual connections with no advertised ID.
         value.webDavSources.matchingLanSource(null, id, source.baseUrl)
     } else old
-    val bound = source.copy(id = existing?.id ?: source.id, deviceId = id ?: existing?.deviceId)
+    val bound = source.copy(
+        id = existing?.id ?: source.id,
+        deviceId = id ?: existing?.deviceId,
+        endpointSuperseded = false
+    )
     return save(bound, existing, openRoot)
 }
 
@@ -1065,14 +1087,18 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
     suspend fun testWebDavSource(source: WebDavSource): String = withContext(Dispatchers.IO) {
         try {
             val old = persistence.load().webDavSources.find { it.id == source.id }
-            if (LanPairing.isSupersededAddress(old, source.baseUrl)) return@withContext LanPairing.SUPERSEDED_MESSAGE
-            val access = if (source.password.isEmpty()) persistence.sourceForAccess(source) else source
+            val target = resolveWebDavTestTarget(source, old, _uiState.value.discoveredLanPeers)
+                .getOrElse { return@withContext it.message ?: LanPairing.SUPERSEDED_MESSAGE }
+            val access = if (target.password.isEmpty()) persistence.sourceForAccess(target) else target
             WebDavClient.testConnection(access).fold(
                 onSuccess = { "连接成功，目录包含 $it 项" },
                 onFailure = { connectionError(it.message) }
             )
         } catch (e: CancellationException) {
             throw e
+        } catch (e: java.io.IOException) {
+            if (e.message == LanPairing.SUPERSEDED_MESSAGE) LanPairing.SUPERSEDED_MESSAGE
+            else "无法读取已保存的凭据，请重新输入密码"
         } catch (_: Exception) {
             "无法读取已保存的凭据，请重新输入密码"
         }
@@ -1083,23 +1109,43 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
         if (LanPairing.isSupersededAddress(old, source.baseUrl)) return LanPairing.SUPERSEDED_MESSAGE
         if (old?.isLanPc == true && old.baseUrl != source.baseUrl) {
             if (old.credentialRef != null && source.password.isEmpty()) return "请重新输入 WebDAV 密码"
-            return uiState.testAndSave(source.copy(deviceId = old.deviceId), old, openRoot = true, save = ::saveWebDavSource)
+            return uiState.testAndSave(
+                source.copy(deviceId = old.deviceId), old, openRoot = true,
+                save = { bound, existing, openRoot -> saveWebDavSource(bound, existing, openRoot, verifiedLanOwner = true) }
+            )
         }
-        return saveWebDavSource(source, old, openRoot = true)
+        return saveWebDavSource(source, old, openRoot = true, verifiedLanOwner = false)
     }
 
-    private suspend fun saveWebDavSource(source: WebDavSource, old: WebDavSource?, openRoot: Boolean): String? {
+    private suspend fun saveVerifiedLanWebDavSource(source: WebDavSource, old: WebDavSource?, openRoot: Boolean): String? =
+        saveWebDavSource(source, old, openRoot, verifiedLanOwner = true)
+
+    private suspend fun saveWebDavSource(
+        source: WebDavSource,
+        old: WebDavSource?,
+        openRoot: Boolean,
+        verifiedLanOwner: Boolean = false
+    ): String? {
         try {
             WebDavClient.validateSource(source)
             if (source.password.isEmpty() && source.credentialRef != null &&
                 (old == null || old.username != source.username || old.baseUrl != source.baseUrl ||
                     old.rootPath != source.rootPath || webDavCredentialNeedsEntry(old))
             ) return "请重新输入 WebDAV 密码"
-            val saved = persistence.update { state ->
-                check(state.webDavSources.find { it.id == source.id } == old) { "服务器已删除或更改" }
-                val sources = if (old != null) state.webDavSources.map { if (it.id == source.id) source else it }
-                    else state.webDavSources + source
-                state.copy(webDavSources = sources)
+            val saved = if (verifiedLanOwner && source.isLanPc && !source.deviceId.isNullOrBlank()) {
+                persistence.saveVerifiedLanSource(source.id) { state ->
+                    check(state.webDavSources.find { it.id == source.id } == old) { "服务器已删除或更改" }
+                    val sources = if (old != null) state.webDavSources.map { if (it.id == source.id) source else it }
+                        else state.webDavSources + source
+                    state.copy(webDavSources = sources)
+                }
+            } else {
+                persistence.update { state ->
+                    check(state.webDavSources.find { it.id == source.id } == old) { "服务器已删除或更改" }
+                    val sources = if (old != null) state.webDavSources.map { if (it.id == source.id) source else it }
+                        else state.webDavSources + source
+                    state.copy(webDavSources = sources)
+                }
             }
             if (old != null && old != source) remoteImageLoader.evictSource(source.id)
             publishPersisted(saved)
@@ -1222,13 +1268,15 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
             allowInsecureHttp = true, isLanPc = true,
             deviceId = LanPairing.deviceId(deviceId) ?: address.deviceId ?: old?.deviceId
         )
-        return uiState.testAndSave(source, old, openRoot = true, save = ::saveWebDavSource)
+        return uiState.testAndSave(source, old, openRoot = true, save = ::saveVerifiedLanWebDavSource)
     }
 
     suspend fun updateWebDavPassword(sourceId: String, newPassword: String): String? {
         val old = _uiState.value.webDavSources.find { it.id == sourceId } ?: return "服务器已删除"
         if (newPassword.isBlank()) return "请输入新的密钥或密码"
-        return uiState.testAndSave(old.copy(password = newPassword), old, openRoot = false, save = ::saveWebDavSource)
+        return uiState.testAndSave(old.copy(password = newPassword), old, openRoot = false) { bound, existing, openRoot ->
+            saveWebDavSource(bound, existing, openRoot, verifiedLanOwner = false)
+        }
     }
 
     suspend fun loadRemoteImage(sourceId: String, fullUrl: String, maxDimensionPx: Int): Bitmap? =
@@ -1553,7 +1601,7 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
                                 remoteMedia = s.remoteMedia + validRemote
                             )
                         }
-                        _uiState.update { it.copy(playlists = restored.playlists) }
+                        publishPersisted(restored)
                     }
                 }
             )
@@ -1641,7 +1689,7 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
         val (preset, remote) = engine.captureCurrentMixPresetWithMedia(name) ?: return "当前没有可保存的音轨"
         return saveFromForm {
             val saved = persistence.saveMixPreset(preset, remote)
-            _uiState.update { it.copy(mixPresets = saved.mixPresets) }
+            publishPersisted(saved)
             emitFeedback("已保存混音预设：${preset.name}")
         }
     }
@@ -1689,7 +1737,7 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
                                 remoteMedia = s.remoteMedia + validRemote
                             )
                         }
-                        _uiState.update { it.copy(mixPresets = restored.mixPresets) }
+                        publishPersisted(restored)
                     }
                 }
             )

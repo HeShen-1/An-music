@@ -893,4 +893,53 @@ class V5BackendTest {
             assertThrows(IOException::class.java) { open(0, 6, null) }
         }
     }
+
+    @Test fun supersededLanPcCanReclaimOriginalIpViaVerifiedRepairAndTestTargetKeepsDeviceId() = runBlocking {
+        serve({ ex -> directory(ex, "AABBCC") }) { target ->
+            val key = KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
+            val store = EncryptedCredentialStore(temp.newFolder()) { key }
+            val repo = AppPersistenceRepository(temp.newFolder(), credentials = store)
+            val pcA = target.copy(id = "pc-a", deviceId = "aabbcc")
+            val pcB = target.copy(id = "pc-b", deviceId = "DDEEFF")
+            val seeded = repo.update { it.copy(webDavSources = listOf(pcA, pcB)) }.webDavSources
+            assertTrue(seeded.first { it.id == "pc-a" }.endpointSuperseded)
+            assertFalse(seeded.first { it.id == "pc-b" }.endpointSuperseded)
+
+            // Unverified rename/update cannot clear endpointSuperseded on pc-a
+            val unverified = repo.update { state ->
+                state.copy(webDavSources = state.webDavSources.map {
+                    if (it.id == "pc-a") it.copy(name = "Renamed", endpointSuperseded = false) else it
+                })
+            }.webDavSources
+            assertTrue(unverified.first { it.id == "pc-a" }.endpointSuperseded)
+
+            // Fresh re-pairing via + 配对连接 (old == null) verifies X-AnMusic-Device-Id case-insensitively
+            // and reclaims the original IP, superseding pc-b.
+            val ui = MutableStateFlow(AppUiState(webDavSources = unverified))
+            val fresh = target.copy(id = "temp-new", password = "new-key", deviceId = "AABBCC")
+            val err = ui.testAndSave(fresh, old = null, openRoot = true) { bound, existing, _ ->
+                assertEquals("pc-a", bound.id)
+                assertEquals("pc-a", existing?.id)
+                repo.saveVerifiedLanSource(bound.id) { state ->
+                    state.copy(webDavSources = state.webDavSources.map { if (it.id == bound.id) bound else it })
+                }
+                null
+            }
+            assertNull(err)
+            val afterReclaim = repo.load().webDavSources
+            assertFalse(afterReclaim.first { it.id == "pc-a" }.endpointSuperseded)
+            assertTrue(afterReclaim.first { it.id == "pc-b" }.endpointSuperseded)
+
+            // Editing a bound LAN PC's baseUrl in WebDavSourceDialog clears deviceId; resolveWebDavTestTarget
+            // must re-attach old.deviceId and reject conflicting discovered peers.
+            val activePcA = afterReclaim.first { it.id == "pc-a" }
+            val editedDraft = activePcA.copy(baseUrl = "http://192.168.1.99:9836", deviceId = null)
+            val resolved = resolveWebDavTestTarget(editedDraft, activePcA, emptyList()).getOrThrow()
+            assertEquals(activePcA.deviceId, resolved.deviceId)
+
+            val conflictingPeer = LanDiscoveredPeer("Other", "192.168.1.99", 9836, "/", deviceId = "OTHER99")
+            val conflictErr = resolveWebDavTestTarget(editedDraft, activePcA, listOf(conflictingPeer)).exceptionOrNull()
+            assertEquals(LanPairing.SUPERSEDED_MESSAGE, conflictErr?.message)
+        }
+    }
 }

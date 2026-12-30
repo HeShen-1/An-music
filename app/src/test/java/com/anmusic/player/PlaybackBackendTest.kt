@@ -247,9 +247,49 @@ class PlaybackBackendTest {
         val steps = mutableListOf<String>()
         handleSessionStop(
             pauseAll = { steps += "pauseAll" },
-            stopForeground = { steps += "stopForeground" },
-            stopSelf = { steps += "stopSelf" }
+            detachSession = { steps += "detachSession" },
+            stopService = { steps += "stopService" }
         )
-        assertEquals(listOf("pauseAll", "stopForeground", "stopSelf"), steps)
+        assertEquals(listOf("pauseAll", "detachSession", "stopService"), steps)
+    }
+
+    @Test fun transientFocusResumePreservesManualSpeakerOverridesUntilRouteChanges() {
+        val guard = PlaybackGuardState()
+        val speakerDevices = setOf(10)
+        guard.observe(OutputRoute.SPEAKER, SpeakerGuardMode.AUTO_MUTE, emptySet(), speakerDevices)
+        val initialGate = AudioOutputGuard.gate(
+            OutputRoute.SPEAKER, SpeakerGuardMode.AUTO_MUTE, SpeakerRequest(1, setOf("A", "B"))
+        )
+        guard.start(initialGate, manuallyMuted = emptySet())
+        assertTrue(guard.isAutoMuted("A"))
+        assertTrue(guard.isAutoMuted("B"))
+
+        // User explicitly unmutes track A on speaker while track B stays auto-muted.
+        assertFalse(guard.toggleMute("A", manuallyMuted = false))
+        assertFalse(guard.isAutoMuted("A"))
+        assertTrue(guard.isAutoMuted("B"))
+
+        // Transient interruption ends on the same speaker route/devices -> preserve A's override.
+        guard.observe(OutputRoute.SPEAKER, SpeakerGuardMode.AUTO_MUTE, setOf("A"), speakerDevices)
+        val checkedSameRoute = guard.checkedOverrides(listOf("A", "B"))
+        assertEquals(setOf("A"), checkedSameRoute)
+        val resumeOutcome = guard.start(
+            AudioOutputGuard.gate(OutputRoute.SPEAKER, SpeakerGuardMode.AUTO_MUTE, SpeakerRequest(2, setOf("A", "B"))),
+            manuallyMuted = emptySet(),
+            alreadyChecked = checkedSameRoute
+        )
+        assertEquals(PlaybackGate.AllowedAutoMuted(emptySet()), resumeOutcome)
+        assertFalse(guard.isAutoMuted("A"))
+        assertTrue(guard.isAutoMuted("B"))
+
+        // Output device set changes -> manual overrides must clear and track A is re-auto-muted.
+        guard.observe(OutputRoute.SPEAKER, SpeakerGuardMode.AUTO_MUTE, setOf("A"), setOf(20))
+        assertTrue(guard.checkedOverrides(listOf("A", "B")).isEmpty())
+        guard.start(
+            AudioOutputGuard.gate(OutputRoute.SPEAKER, SpeakerGuardMode.AUTO_MUTE, SpeakerRequest(3, setOf("A"))),
+            manuallyMuted = emptySet(),
+            alreadyChecked = guard.checkedOverrides(listOf("A"))
+        )
+        assertTrue(guard.isAutoMuted("A"))
     }
 }

@@ -340,11 +340,20 @@ class LocalMediaScanner(private val context: Context) {
                     ) {
                         status = SourceStatus.PARTIAL
                     }
+                    val idIdx = cursor.getColumnIndex(Document.COLUMN_DOCUMENT_ID)
+                    val nameIdx = cursor.getColumnIndex(Document.COLUMN_DISPLAY_NAME)
+                    val mimeIdx = cursor.getColumnIndex(Document.COLUMN_MIME_TYPE)
+                    val sizeIdx = cursor.getColumnIndex(Document.COLUMN_SIZE)
+                    val modIdx = cursor.getColumnIndex(Document.COLUMN_LAST_MODIFIED)
+                    if (idIdx < 0 || nameIdx < 0) {
+                        status = SourceStatus.PARTIAL
+                        return@use
+                    }
                     while (cursor.moveToNext()) {
                         coroutineContext.ensureActive()
-                        val id = cursor.getString(0) ?: continue
-                        val title = cursor.getString(1) ?: continue
-                        val mime = cursor.getString(2).orEmpty()
+                        val id = cursor.getString(idIdx) ?: continue
+                        val title = cursor.getString(nameIdx) ?: continue
+                        val mime = if (mimeIdx >= 0) cursor.getString(mimeIdx).orEmpty() else ""
                         if (mime == Document.MIME_TYPE_DIR) {
                             safParents[DocumentsContract.buildDocumentUriUsingTree(tree, id).toString()] = parentPath
                             pending.add(id to title)
@@ -353,15 +362,18 @@ class LocalMediaScanner(private val context: Context) {
                         val ext = title.substringAfterLast('.', "").lowercase(Locale.ROOT)
                         val kind = classifyKind(ext, mime) ?: continue
                         val uri = DocumentsContract.buildDocumentUriUsingTree(tree, id)
-                        val modifiedMs = cursor.getLong(4)
+                        val sizeMissing = sizeIdx < 0 || cursor.isNull(sizeIdx)
+                        val modMissing = modIdx < 0 || cursor.isNull(modIdx)
+                        val sizeBytes = if (sizeMissing) 0L else cursor.getLong(sizeIdx)
+                        val modifiedMs = if (modMissing) 0L else cursor.getLong(modIdx)
                         val base = LocalMediaItem(
                             id = uri.toString(), uri = uri.toString(), title = title.substringBeforeLast('.'),
                             folderName = name, folderPath = parentPath,
                             mimeType = mime, formatLabel = extractFormatLabel(title, mime),
-                            sizeBytes = cursor.getLong(3), dateModifiedSec = modifiedMs / 1000,
+                            sizeBytes = sizeBytes, dateModifiedSec = modifiedMs / 1000,
                             kind = kind, isFromSaf = true
                         )
-                        val item = if (cursor.isNull(3) || cursor.isNull(4)) {
+                        val item = if (sizeMissing || modMissing) {
                             probeMetadata(uri, base) ?: base
                         } else safMetadata.resolve(base, modifiedMs) { probeMetadata(uri, base) }
                         if (kind == MediaKind.AUDIO && !includeDuration(item.durationMs, minAudioMs)) continue

@@ -190,7 +190,9 @@ class MultiTrackPlaybackEngine(
             publishState()
         },
         onResumeFromTransientInterruption = {
-            foreground.resumeAfterInterruption { requestPlayback(it, userInitiated = false) }
+            foreground.resumeAfterInterruption {
+                requestPlayback(it, userInitiated = false, preserveManualOverrides = true)
+            }
         },
         onDuckFactorChanged = { factor ->
             scope.launch {
@@ -260,7 +262,7 @@ class MultiTrackPlaybackEngine(
     fun updateExternalFocusPolicy(policy: ExternalAudioFocusPolicy) {
         val targets = captureAllPlayingIds() + waiting
         audioFocusCoordinator.updatePolicy(policy)
-        if (targets.isNotEmpty()) requestPlayback(targets)
+        if (targets.isNotEmpty()) requestPlayback(targets, preserveManualOverrides = true)
     }
 
     fun updateDefaultVideoBackgroundAudio(enabled: Boolean) {
@@ -683,6 +685,7 @@ class MultiTrackPlaybackEngine(
     fun jumpToBookmark(trackId: String, positionMs: Long): PlaybackGate {
         seekTrack(trackId, positionMs)
         clearSoloIfNonSoloStarted(setOf(trackId))
+        globalPauseSnapshot = null
         return requestPlayback(setOf(trackId))
     }
 
@@ -714,6 +717,7 @@ class MultiTrackPlaybackEngine(
         ch.pause()
         ch.switchToQueueIndex(index, persistence.playbackBookmark(targetMedia.uri))
         clearSoloIfNonSoloStarted(setOf(trackId))
+        globalPauseSnapshot = null
         val outcome = requestPlayback(setOf(trackId))
         publishState()
         return outcome
@@ -1222,7 +1226,10 @@ class MultiTrackPlaybackEngine(
     }
 
     private fun requestPlayback(
-        ids: Set<String>, autoAdvance: Boolean = false, userInitiated: Boolean = !autoAdvance
+        ids: Set<String>,
+        autoAdvance: Boolean = false,
+        userInitiated: Boolean = !autoAdvance,
+        preserveManualOverrides: Boolean = autoAdvance
     ): PlaybackGate {
         // Replacing a stale focus request also invalidates its pending gain callback.
         val channels = validTargets(if (userInitiated && audioFocusCoordinator.focusBlocked) ids + waiting else ids)
@@ -1232,7 +1239,9 @@ class MultiTrackPlaybackEngine(
         val continuing = if (autoAdvance) channels.single() else null
         val safe = syncRoute(route, mode, continuing)
         if (continuing != null && !safe) return PlaybackGate.Allowed
-        val checked = continuing?.let { guard.checkedForAdvance(it.trackId) }.orEmpty()
+        val checked = if (preserveManualOverrides) {
+            guard.checkedOverrides(channels.map { it.trackId })
+        } else emptySet()
         val outcome = applyGuard(channels, route.route, mode, checked)
         if (!outcome.isAllowed) return block(outcome, channels)
         dismissSpeakerRequest()
