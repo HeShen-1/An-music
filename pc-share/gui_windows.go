@@ -185,7 +185,7 @@ func runGUI(a *application) error {
 	w.refresh(0)
 	showWindow.Call(h, 5)
 	user32.NewProc("SetTimer").Call(h, 1, 1000, 0)
-	w.report(errors.Join(addErr, startErr))
+	w.report(errors.Join(a.startupWarning, addErr, startErr))
 	return w.loop()
 }
 

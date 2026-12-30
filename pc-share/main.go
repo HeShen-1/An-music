@@ -201,6 +201,9 @@ func (a *application) runCLI() error {
 	if err := a.start(); err != nil {
 		return err
 	}
+	if a.startupWarning != nil {
+		fmt.Fprintln(os.Stderr, a.startupWarning)
+	}
 	fmt.Printf("AnMusic 局域网只读共享 · %s\n", a.name)
 	for _, f := range a.folders() {
 		if slices.Contains(active, f.Name) {

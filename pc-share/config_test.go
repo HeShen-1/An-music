@@ -2,10 +2,12 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -107,5 +109,119 @@ func TestPromptAndPairing(t *testing.T) {
 	u, err := url.Parse(pairing(host, name, "x &+#", testDeviceID))
 	if err != nil || u.Query().Get("name") != name || u.Query().Get("key") != "x &+#" || u.Query().Get("root") != "/" || u.Query().Get("id") != testDeviceID {
 		t.Fatal(u, err)
+	}
+}
+
+func TestRenameWithRetry(t *testing.T) {
+	locked := &os.LinkError{Op: "rename", Err: os.ErrPermission}
+	for _, tc := range []struct {
+		name               string
+		failure            error
+		failures, attempts int
+		want               error
+	}{
+		{"released", locked, 2, 3, nil},
+		{"persistent", locked, 5, 5, locked},
+		{"missing", os.ErrNotExist, 5, 1, os.ErrNotExist},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			attempts := 0
+			err := renameWithRetry(func() error {
+				attempts++
+				if attempts <= tc.failures {
+					return tc.failure
+				}
+				return nil
+			})
+			if attempts != tc.attempts || err != tc.want {
+				t.Fatalf("got %d attempts, %v; want %d, %v", attempts, err, tc.attempts, tc.want)
+			}
+		})
+	}
+}
+
+func TestConfigAtomicReplacement(t *testing.T) {
+	dir := t.TempDir()
+	filename := filepath.Join(dir, "config.json")
+	if err := os.WriteFile(filename, []byte("old"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	c := config{DeviceID: testDeviceID, FixedKey: "test", LastDir: dir, Folders: []sharedFolder{{"音乐", dir}}}
+	if err := c.save(filename); err != nil {
+		t.Fatal(err)
+	}
+	got, err := loadConfig(filename)
+	if err != nil || got.DeviceID != c.DeviceID || got.FixedKey != c.FixedKey || got.LastDir != dir || !slices.Equal(got.Folders, c.Folders) {
+		t.Fatal("replacement did not round-trip", err)
+	}
+	info, err := os.Stat(filename)
+	if err != nil || runtime.GOOS != "windows" && info.Mode().Perm() != 0600 {
+		t.Fatal(info, err)
+	}
+	if err := c.save(makeDir(t, dir, "blocked")); err == nil {
+		t.Fatal("replaced a directory")
+	}
+	if files, err := filepath.Glob(filepath.Join(dir, ".config-*")); err != nil || len(files) != 0 {
+		t.Fatal("temporary files left behind", files, err)
+	}
+}
+
+func TestStartupSavePermissionFailure(t *testing.T) {
+	media := t.TempDir()
+	for _, tc := range []struct {
+		name, id, fixedKey, custom string
+		reset, replaceDirs, warn   bool
+	}{
+		{name: "metadata", id: testDeviceID, fixedKey: "test", warn: true},
+		{name: "new device", fixedKey: "test"},
+		{name: "new key", id: testDeviceID},
+		{name: "reset key", id: testDeviceID, fixedKey: "test", reset: true},
+		{name: "custom key", id: testDeviceID, fixedKey: "test", custom: "other"},
+		{name: "replace folders", id: testDeviceID, fixedKey: "test", replaceDirs: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			filename := filepath.Join(dir, "config.json")
+			c := config{DeviceID: tc.id, FixedKey: tc.fixedKey, Folders: []sharedFolder{{"music", media}}}
+			if err := c.save(filename); err != nil {
+				t.Fatal(err)
+			}
+			c, err := loadConfig(filename)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := c.accessKey(tc.custom, false, tc.reset); err != nil {
+				t.Fatal(err)
+			}
+			var dirs []string
+			if tc.replaceDirs {
+				dirs = []string{t.TempDir()}
+			}
+			if runtime.GOOS == "windows" {
+				if err := os.Chmod(filename, 0400); err != nil {
+					t.Fatal(err)
+				}
+				defer os.Chmod(filename, 0600)
+			} else {
+				if os.Geteuid() == 0 {
+					t.Skip("root can write to read-only directories")
+				}
+				if err := os.Chmod(dir, 0500); err != nil {
+					t.Fatal(err)
+				}
+				defer os.Chmod(dir, 0700)
+			}
+			store, err := openStore(filename, c, dirs)
+			if store != nil {
+				defer store.close()
+			}
+			if tc.warn {
+				if err != nil || !errors.Is(store.startupWarning, os.ErrPermission) || !slices.Equal(store.active(), []string{"music"}) {
+					t.Fatal("expected warning and active share", err)
+				}
+			} else if store != nil || !errors.Is(err, os.ErrPermission) {
+				t.Fatal("started with unsaved changes", err)
+			}
+		})
 	}
 }
