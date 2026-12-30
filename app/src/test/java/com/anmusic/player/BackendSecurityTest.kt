@@ -191,4 +191,28 @@ class BackendSecurityTest {
         assertTrue(JSONObject(file.readText()).getString("pinHash").startsWith("pbkdf2-sha256-v2:"))
         assertEquals(AuthResult.Committed, auth.verifyPin("2468"))
     }
+
+    @Test fun backwardClockJumpClampsInMemoryAndDurablyWithoutSlidingDeadline() = runBlocking {
+        val file = File(temp.newFolder(), "auth")
+        var now = 3 * 86_400_000L
+        fun open() = SecurityStore(file, clock = { now }).also { it.initialize(null, false) }
+        val store = open()
+        assertEquals(AuthResult.Committed, store.enrollPin("0429", "q", "answer"))
+        repeat(2) { assertEquals(AuthResult.Invalid, store.verifyPin("0000")) }
+        assertEquals(AuthResult.LockedUntil(now + 1000L), store.verifyPin("0000"))
+        now -= 86_400_000L
+        val firstCap = now + 1_024_000L
+        assertEquals(AuthResult.LockedUntil(firstCap), store.verifyPin("0429"))
+        assertEquals(firstCap, store.status.value.lockedUntilMs)
+        assertEquals(firstCap, JSONObject(file.readText()).getLong("until"))
+        now -= 86_400_000L
+        val secondCap = now + 1_024_000L
+        assertEquals(secondCap, open().status.value.lockedUntilMs)
+        now += 60_000L
+        val reopened = open()
+        assertEquals(AuthResult.LockedUntil(secondCap), reopened.verifyRecoveryAnswer("answer"))
+        now = secondCap
+        assertEquals(AuthResult.Committed, reopened.verifyPin("0429"))
+        assertEquals(0L, open().status.value.lockedUntilMs)
+    }
 }

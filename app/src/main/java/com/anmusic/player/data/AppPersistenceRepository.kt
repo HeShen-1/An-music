@@ -122,6 +122,8 @@ class AppPersistenceRepository(private val storageDir: File, privateDir: File = 
     private val revisions = mutableMapOf<File, String>()
     private val backup get() = File(storageDir, "anmusic_state_v1.json.bak")
 
+    internal val loadedSettings: AppSettings? get() = cached?.settings
+
     fun load(): PersistedState = cached ?: synchronized(lock) {
         cached ?: initialize()
     }
@@ -276,6 +278,11 @@ class AppPersistenceRepository(private val storageDir: File, privateDir: File = 
         }
     }
 
+    internal suspend fun saveMixPreset(preset: MixPreset, activeRemote: Map<String, LocalMediaItem>) =
+        update { state ->
+            state.copy(mixPresets = listOf(preset) + state.mixPresets, remoteMedia = state.remoteMedia + activeRemote)
+        }
+
     suspend fun update(transform: (PersistedState) -> PersistedState): PersistedState = mutate(false, transform = transform)
 
     /** Called only for the exact source and peer shown in the confirmation dialog. */
@@ -365,8 +372,11 @@ class AppPersistenceRepository(private val storageDir: File, privateDir: File = 
 
     fun getResumePosition(uri: String): Long = load().let { it.resumePositionsMs[it.aliases[uri] ?: uri] ?: 0L }
 
-    fun playbackBookmark(uri: String): Long =
-        synchronized(resumeLock) { pendingPositions[uri] } ?: getResumePosition(uri)
+    fun playbackBookmark(uri: String): Long {
+        val canonical = load().canonicalUri(uri)
+        return synchronized(resumeLock) { pendingPositions[canonical] ?: pendingPositions[uri] }
+            ?: getResumePosition(uri)
+    }
 
     private val pendingStats = linkedMapOf<String, StatDelta>()
     private var committedListener: ((Map<String, MediaStat>) -> Unit)? = null
@@ -377,7 +387,10 @@ class AppPersistenceRepository(private val storageDir: File, privateDir: File = 
                         onCommitted: ((Map<String, MediaStat>) -> Unit)? = null) {
         if (positions.isEmpty() && deltas.isEmpty()) return
         synchronized(resumeLock) {
-            pendingPositions.putAll(positions)
+            // Never acquire the persistence lock while holding resumeLock. The writer
+            // resolves keys again if the alias map changes before this batch commits.
+            val state = cached
+            positions.forEach { (uri, pos) -> pendingPositions[state?.canonicalUri(uri) ?: uri] = pos }
             deltas.forEach { (uri, value) -> pendingStats[uri] = pendingStats[uri]?.plus(value) ?: value }
             if (onCommitted != null) committedListener = onCommitted
             if (writingPositions) return
@@ -715,7 +728,9 @@ class AppPersistenceRepository(private val storageDir: File, privateDir: File = 
                                     queueIndex = t.optInt("queueIndex", 0),
                                     wasPlaying = t.optBoolean("wasPlaying", true),
                                     inPauseSnapshot = t.optBoolean("inPauseSnapshot"),
-                                    abLoop = if (t.has("a")) AbLoopRange(t.getLong("a"), if (t.has("b")) t.getLong("b") else null) else null
+                                    abLoop = if (t.isNull("a")) null else AbLoopRange(
+                                        t.getLong("a"), if (t.isNull("b")) null else t.getLong("b")
+                                    )
                                 )
                             )
                         }

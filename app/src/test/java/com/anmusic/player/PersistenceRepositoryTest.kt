@@ -1,6 +1,7 @@
 package com.anmusic.player
 
 import com.anmusic.player.data.AppPersistenceRepository
+import com.anmusic.player.model.AbLoopRange
 import com.anmusic.player.model.AppSettings
 import com.anmusic.player.model.ExternalAudioFocusPolicy
 import com.anmusic.player.model.ImportedFolder
@@ -10,7 +11,10 @@ import com.anmusic.player.model.MixTrackSnapshot
 import com.anmusic.player.model.Playlist
 import com.anmusic.player.model.ThemeMode
 import org.junit.Assert.assertEquals
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import org.json.JSONObject
 import java.io.File
 import org.junit.Rule
 import org.junit.Test
@@ -133,5 +137,46 @@ class PersistenceRepositoryTest {
         assertEquals(listOf("old"), track.queueUris)
         assertEquals(0, track.queueIndex)
         assertEquals(true, track.wasPlaying)
+    }
+
+    @Test fun pendingBookmarksShareCanonicalKeysAndClearBeforeCommit() = runBlocking {
+        val dir = tempFolder.newFolder()
+        val repo = AppPersistenceRepository(dir)
+        repo.update { it.copy(aliases = mapOf("saf" to "store", "old" to "store"),
+            resumePositionsMs = mapOf("store" to 10L)) }
+        val done = CompletableDeferred<Unit>()
+        // Hold the serial writer so none of these assertions can pass via a disk commit.
+        repo.update { state ->
+            repo.enqueuePositions(mapOf("store" to 20L))
+            assertEquals(20L, repo.playbackBookmark("saf"))
+            repo.enqueuePositions(mapOf("saf" to 30L))
+            assertEquals(30L, repo.playbackBookmark("old"))
+            assertEquals(30L, repo.playbackBookmark("store"))
+            repo.enqueuePlayback(mapOf("old" to 0L), emptyMap()) { done.complete(Unit) }
+            assertEquals(0L, repo.playbackBookmark("saf"))
+            assertEquals(10L, repo.getResumePosition("saf"))
+            state
+        }
+        withTimeout(3000) { done.await() }
+        assertEquals(0L, AppPersistenceRepository(dir).playbackBookmark("old"))
+    }
+
+    @Test fun explicitNullLoopEndpointsDoNotQuarantinePresets() = runBlocking {
+        val dir = tempFolder.newFolder()
+        val tracks = (1..3).map { MixTrackSnapshot("u$it", "track", false, 100, 1f, LoopMode.ONE, false, false) }
+        AppPersistenceRepository(dir).update { it.copy(mixPresets = listOf(MixPreset(name = "mix", tracks = tracks))) }
+        val file = File(dir, "anmusic_state_v1.json")
+        val json = JSONObject(file.readText())
+        val rows = json.getJSONArray("mixPresets").getJSONObject(0).getJSONArray("tracks")
+        rows.getJSONObject(0).put("a", JSONObject.NULL).put("b", 500)
+        rows.getJSONObject(1).put("a", 100).put("b", JSONObject.NULL)
+        rows.getJSONObject(2).put("a", 0).put("b", 500)
+        file.writeText(json.toString())
+        val credentials = TestCredentials()
+        val loaded = AppPersistenceRepository(dir, credentials = credentials).load()
+        assertEquals(listOf(null, AbLoopRange(100, null), AbLoopRange(0, 500)),
+            loaded.mixPresets.single().tracks.map { it.abLoop })
+        assertEquals(emptyMap<String, String>(), credentials.values)
+        assertEquals(true, file.isFile)
     }
 }

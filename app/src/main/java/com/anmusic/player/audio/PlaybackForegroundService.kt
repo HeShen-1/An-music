@@ -22,6 +22,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
 /**
@@ -68,7 +70,7 @@ class PlaybackForegroundService : MediaSessionService() {
             }
         }
         serviceScope.launch {
-            engine.uiState.collect {
+            engine.uiState.map { it.sessionSnapshot() }.distinctUntilChanged().collect {
                 proxyPlayer.refreshFromEngine()
             }
         }
@@ -134,21 +136,12 @@ class PlaybackForegroundService : MediaSessionService() {
         }
 
         override fun getState(): State {
-            val ui = engine.uiState.value
-            val settings = persistence.load().settings
-            val video = ui.videoTrack.media
+            val ui = engine.uiState.value.sessionSnapshot()
+            val mask = persistence.privacyMask.value
             val activeCount = ui.activeTrackCount
-
-            val masked = settings.privacyMaskNotification
-            val maskTitle = settings.privacyMaskTitle.trim().ifBlank { "专注白噪音" }
-
-            val title = if (masked) {
-                maskTitle
-            } else {
-                representativeTitle(ui)
-            }
-
-            val audibleVideo = ui.videoTrack.isAudible
+            val masked = mask.enabled
+            val title = if (masked) mask.title.trim().ifBlank { "专注白噪音" } else ui.representativeTitle
+            val audibleVideo = ui.videoAudible
             val playingCount = ui.audibleAudioCount + if (audibleVideo) 1 else 0
             val subtitle = if (masked) {
                 when {
@@ -182,9 +175,8 @@ class PlaybackForegroundService : MediaSessionService() {
 
             val playbackState = when {
                 ui.anyMediaPlaying -> Player.STATE_READY
-                ui.hasPlayIntent || ui.videoTrack.isBuffering || ui.allAudioTracks.any { it.isBuffering } -> Player.STATE_BUFFERING
-                ui.allAudioTracks.any { it.errorMessage == null } ||
-                    (video != null && ui.videoTrack.errorMessage == null) -> Player.STATE_READY
+                ui.hasPlayIntent || ui.videoBuffering || ui.audioBuffering -> Player.STATE_BUFFERING
+                ui.hasHealthyAudio || ui.hasHealthyVideo -> Player.STATE_READY
                 else -> Player.STATE_IDLE
             }
 

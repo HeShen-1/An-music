@@ -10,6 +10,7 @@ import android.provider.DocumentsContract
 import android.provider.DocumentsContract.Document
 import kotlinx.coroutines.ensureActive
 import kotlin.coroutines.coroutineContext
+import java.io.File
 import java.io.IOException
 import com.anmusic.player.model.ImportedFolder
 import com.anmusic.player.model.LocalMediaItem
@@ -26,6 +27,8 @@ import java.util.Locale
  * Supports mp3, m4a, aac, ogg, opus, wav, flac, mp4, mov, mkv, webm, 3gp, etc.
  */
 class LocalMediaScanner(private val context: Context) {
+
+    private val safMetadata by lazy { SafMetadataCache(File(context.cacheDir, "saf_metadata_cache_v1.json")) }
 
     enum class SourceStatus { COMPLETE, PARTIAL, PERMISSION_DENIED, UNAVAILABLE }
 
@@ -103,6 +106,7 @@ class LocalMediaScanner(private val context: Context) {
                 else aliases[item.uri] = canonical
             }
         }
+        if (importedFolders.isNotEmpty()) safMetadata.flush()
         val sorted = itemsByUri.values.sortedByDescending { it.dateModifiedSec }
         val byPath = sorted.groupBy { it.folderPath }
         val folderMembers = byPath.mapValuesTo(mutableMapOf()) { (_, items) -> items.map { it.uri }.toSet() }
@@ -343,13 +347,17 @@ class LocalMediaScanner(private val context: Context) {
                         val ext = title.substringAfterLast('.', "").lowercase(Locale.ROOT)
                         val kind = classifyKind(ext, mime) ?: continue
                         val uri = DocumentsContract.buildDocumentUriUsingTree(tree, id)
-                        val item = probeMetadata(uri, LocalMediaItem(
+                        val modifiedMs = cursor.getLong(4)
+                        val base = LocalMediaItem(
                             id = uri.toString(), uri = uri.toString(), title = title.substringBeforeLast('.'),
                             folderName = name, folderPath = parentPath,
                             mimeType = mime, formatLabel = extractFormatLabel(title, mime),
-                            sizeBytes = cursor.getLong(3), dateModifiedSec = cursor.getLong(4) / 1000,
+                            sizeBytes = cursor.getLong(3), dateModifiedSec = modifiedMs / 1000,
                             kind = kind, isFromSaf = true
-                        ))
+                        )
+                        val item = if (cursor.isNull(3) || cursor.isNull(4)) {
+                            probeMetadata(uri, base) ?: base
+                        } else safMetadata.resolve(base, modifiedMs) { probeMetadata(uri, base) }
                         if (kind == MediaKind.AUDIO && !includeDuration(item.durationMs, minAudioMs)) continue
                         accept(item, uri)
                     }
@@ -366,7 +374,7 @@ class LocalMediaScanner(private val context: Context) {
         return status
     }
 
-    private fun probeMetadata(uri: Uri, item: LocalMediaItem): LocalMediaItem {
+    private fun probeMetadata(uri: Uri, item: LocalMediaItem): LocalMediaItem? {
         val retriever = MediaMetadataRetriever()
         fun read(key: Int) = retriever.extractMetadata(key).orEmpty()
         return try {
@@ -384,7 +392,7 @@ class LocalMediaScanner(private val context: Context) {
                 genre = read(MediaMetadataRetriever.METADATA_KEY_GENRE)
             )
         } catch (_: Exception) {
-            item
+            null
         } finally {
             runCatching { retriever.release() }
         }

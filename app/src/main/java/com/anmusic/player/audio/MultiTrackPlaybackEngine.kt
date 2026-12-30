@@ -19,6 +19,7 @@ import com.anmusic.player.model.MixPreset
 import com.anmusic.player.model.MixTrackSnapshot
 import com.anmusic.player.model.MixerUiState
 import com.anmusic.player.model.SpeakerGuardMode
+import com.anmusic.player.model.TrackState
 import com.anmusic.player.model.VideoTrackState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -130,7 +131,7 @@ class MultiTrackPlaybackEngine(
     private val becomingNoisyReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             if (released || intent.action != AudioManager.ACTION_AUDIO_BECOMING_NOISY) return
-            val mode = persistence.load().settings.speakerGuardMode
+            val mode = persistence.loadedSettings?.speakerGuardMode ?: return
             val unmuted = allChannels().filter { !it.isMuted && (it.wantsPlayback() || it.trackId in waiting) }
                 .mapTo(hashSetOf()) { it.trackId }
             if (guard.shouldPauseOnNoisy(mode, unmuted)) pauseAll()
@@ -163,7 +164,7 @@ class MultiTrackPlaybackEngine(
     private val waiting = foreground.waiting
     private var released = false
     private var replacingScene = false
-    private var defaultVideoBackground = persistence.load().settings.keepVideoAudioInBackground
+    private var defaultVideoBackground = persistence.loadedSettings?.keepVideoAudioInBackground ?: false
     private var videoBackgroundAudioEnabled = defaultVideoBackground
 
     val mediaStats: StateFlow<Map<String, MediaStat>> = persistence.mediaStats
@@ -201,7 +202,12 @@ class MultiTrackPlaybackEngine(
     }
 
     private fun startMonitoring() {
-        audioFocusCoordinator.updatePolicy(persistence.load().settings.audioFocusPolicy)
+        // Main.immediate applies warm settings synchronously. Only a cold start suspends for IO.
+        scope.launch {
+            val settings = persistence.loadedSettings ?: persistence.awaitLoaded().settings
+            updateExternalFocusPolicy(settings.audioFocusPolicy)
+            updateDefaultVideoBackgroundAudio(settings.keepVideoAudioInBackground)
+        }
         audioFocusCoordinator.startMonitoring()
         val filter = IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -880,29 +886,10 @@ class MultiTrackPlaybackEngine(
 
     // ==================== MIX SCENE PRESETS ====================
 
-    fun captureCurrentMixPreset(name: String): MixPreset? {
-        val channels = listOfNotNull(primaryChannel) + overlayChannels
-        if (channels.isEmpty()) return null
-        val snapshots = channels.map { ch ->
-            val snap = ch.snapshot()
-            MixTrackSnapshot(
-                mediaUri = snap.media.uri,
-                fallbackTitle = snap.media.title,
-                isPrimary = snap.isPrimary,
-                volumePercent = snap.volumePercent,
-                speed = snap.speed,
-                loopMode = snap.loopMode,
-                muted = snap.isMuted,
-                solo = snap.isSolo,
-                positionMs = snap.positionMs,
-                queueUris = snap.queue.map { it.uri },
-                queueIndex = snap.queueIndex,
-                abLoop = snap.abLoop, inPauseSnapshot = ch.trackId in globalPauseSnapshot.orEmpty(),
-                wasPlaying = ch.wantsPlayback() || ch.trackId in waiting
-            )
-        }
-        return MixPreset(name = name.trim().ifBlank { "未命名混音场景" }, tracks = snapshots)
-    }
+    fun captureCurrentMixPreset(name: String): MixPreset? = captureCurrentMixPresetWithMedia(name)?.preset
+
+    internal fun captureCurrentMixPresetWithMedia(name: String): CapturedMixPreset? =
+        captureMixPreset(name, audioChannels().map { it.snapshot() }, globalPauseSnapshot.orEmpty(), waiting)
 
     fun restoreMixPreset(
         preset: MixPreset,
@@ -1105,7 +1092,8 @@ class MultiTrackPlaybackEngine(
         allChannels().filter { it.player.isPlaying }.mapNotNull { it.routedType })
 
     internal fun checkActiveRoute() {
-        if (!released) syncRoute(selectedRoute(), persistence.load().settings.speakerGuardMode)
+        val settings = persistence.loadedSettings ?: return
+        if (!released) syncRoute(selectedRoute(), settings.speakerGuardMode)
     }
 
     private fun syncRoute(selection: RouteSelection, mode: SpeakerGuardMode, continuing: TrackChannel? = null): Boolean {
@@ -1200,8 +1188,12 @@ class MultiTrackPlaybackEngine(
 
     /** Called on main after startForeground returned successfully. Recheck route, identity and video eligibility. */
     internal fun foregroundReady() {
+        val mode = persistence.loadedSettings?.speakerGuardMode ?: run {
+            // A cold service restart has no pending playback request.
+            foreground.finish()
+            return
+        }
         val route = selectedRoute()
-        val mode = persistence.load().settings.speakerGuardMode
         // A disconnect while the service was starting must cancel the batch before it is copied.
         syncRoute(route, mode)
         val batch = foreground.finish()
@@ -1350,4 +1342,33 @@ class MultiTrackPlaybackEngine(
         const val PRIMARY_TRACK_ID = "primary_track"
         const val VIDEO_TRACK_ID = "video_track"
     }
+}
+
+internal data class CapturedMixPreset(val preset: MixPreset, val remoteMedia: Map<String, LocalMediaItem>)
+
+internal fun captureMixPreset(
+    name: String, tracks: List<TrackState>, paused: Set<String>, waiting: Set<String>
+): CapturedMixPreset? {
+    if (tracks.isEmpty()) return null
+    val remote = mutableMapOf<String, LocalMediaItem>()
+    val snapshots = tracks.map { snap ->
+        for (item in snap.queue) if (item.isWebDav) remote[item.uri] = item
+        if (snap.media.isWebDav) remote[snap.media.uri] = snap.media
+        MixTrackSnapshot(
+            mediaUri = snap.media.uri,
+            fallbackTitle = snap.media.title,
+            isPrimary = snap.isPrimary,
+            volumePercent = snap.volumePercent,
+            speed = snap.speed,
+            loopMode = snap.loopMode,
+            muted = snap.isMuted,
+            solo = snap.isSolo,
+            positionMs = snap.positionMs,
+            queueUris = snap.queue.map { it.uri },
+            queueIndex = snap.queueIndex,
+            abLoop = snap.abLoop, inPauseSnapshot = snap.trackId in paused,
+            wasPlaying = snap.playWhenReady || snap.trackId in waiting
+        )
+    }
+    return CapturedMixPreset(MixPreset(name = name.trim().ifBlank { "未命名混音场景" }, tracks = snapshots), remote)
 }

@@ -34,6 +34,7 @@ private class DavDataSource(private val sources: () -> List<WebDavSource>, priva
             return remaining
         } catch (e: Exception) {
             close()
+            if (e is IOException) throw e
             throw IOException("无法打开网盘媒体", e)
         }
     }
@@ -69,12 +70,17 @@ internal class DavMediaStream(
     private var retried = false
 
     fun open(start: Long, length: Long, range: String? = null): Long {
-        position = start
         remaining = length
-        val header = if (start == 0L && length < 0) range else {
+        val useCustomRange = start == 0L && length == C.LENGTH_UNSET.toLong()
+        val header = if (useCustomRange) range else {
             val end = if (length > 0) (start + length - 1).toString() else ""
             "bytes=$start-$end"
         }
+        val requestedStart = if (useCustomRange && range != null) {
+            Regex("""^bytes=(\d+)-""", RegexOption.IGNORE_CASE).find(range.trimStart())
+                ?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+        } else start
+        position = requestedStart
         connect(header)
         return remaining
     }
@@ -93,10 +99,9 @@ internal class DavMediaStream(
             }
             if (!result.isSuccessful) throw IOException("WebDAV HTTP ${result.code}")
             if (result.code == 206) {
-                val start = contentRange?.takeIf { it.startsWith("bytes ") && '-' in it }
-                    ?.substringAfter("bytes ")?.substringBefore('-')?.toLongOrNull()
-                if (start == null || (position > 0 && start != position)) throw IOException("网盘返回了错误的音频范围")
-                position = start
+                if (contentRange?.startsWith("bytes $position-") != true) {
+                    throw IOException("网盘返回了错误的音频范围")
+                }
             }
             val body = result.body ?: throw EOFException()
             val stream = body.byteStream()

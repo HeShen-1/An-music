@@ -9,6 +9,8 @@ import org.json.JSONObject
 import java.io.File
 import java.util.UUID
 
+private const val MAX_BACKOFF_MS = 1_024_000L
+
 sealed interface AuthResult {
     data object Committed : AuthResult
     data object Invalid : AuthResult
@@ -39,7 +41,7 @@ class SecurityStore(private val file: File, private val clock: () -> Long = Syst
                 if (data.getBoolean("configured")) {
                     for (key in listOf("pinHash","pinSalt","answerHash","answerSalt","question")) require(data.getString(key).isNotBlank())
                 }
-                publish(data)
+                if (!clampLockout(data, clock())) publish(data)
             } else {
                 if (uncertain) atomicWrite(file, """{"version":1,"unavailable":true}""".toByteArray())
                 require(!uncertain)
@@ -54,6 +56,16 @@ class SecurityStore(private val file: File, private val clock: () -> Long = Syst
                 commit(data)
             }
         } catch (_: Exception) { current.value = LockStatus(true, unavailable = true) }
+    }
+
+    // Persist the corrected deadline once so repeated checks and restarts cannot
+    // keep extending the lock by another full backoff after a clock rollback.
+    private fun clampLockout(data: JSONObject, now: Long): Boolean {
+        val until = data.getLong("until")
+        val capped = minOf(until, now + MAX_BACKOFF_MS)
+        if (capped == until) return false
+        commit(data.put("until", capped))
+        return true
     }
 
     private fun publish(data: JSONObject) {
@@ -95,13 +107,14 @@ class SecurityStore(private val file: File, private val clock: () -> Long = Syst
     ): AuthResult {
         if (!data.getBoolean("configured")) return AuthResult.Invalid
         val now = clock()
+        clampLockout(data, now)
         val until = data.getLong("until")
         if (until > now) return AuthResult.LockedUntil(until)
         val hash = data.getString(type + "Hash")
         if (!SecurityUtils.verifySecret(input, data.getString(type + "Salt"), hash)) {
             recovery = null
             val failures = (data.getInt("failures") + 1).coerceAtMost(20)
-            val next = if (failures < 3) 0 else now + (1000L shl (failures - 3).coerceAtMost(10))
+            val next = if (failures < 3) 0 else now + minOf(1000L shl (failures - 3), MAX_BACKOFF_MS)
             commit(data.put("failures", failures).put("until", next))
             return if (next > 0) AuthResult.LockedUntil(next) else AuthResult.Invalid
         }
