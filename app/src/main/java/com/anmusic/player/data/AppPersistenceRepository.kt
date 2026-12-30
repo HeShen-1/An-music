@@ -218,7 +218,16 @@ class AppPersistenceRepository(private val storageDir: File, privateDir: File = 
         return source.copy(password = "", credentialRef = ref)
     }
 
-    fun sourceForAccess(source: WebDavSource): WebDavSource = source.credentialRef?.let { ref ->
+    fun sourceForAccess(source: WebDavSource): WebDavSource {
+        val live = load().webDavSources.firstOrNull { it.id == source.id } ?: source
+        // An old stream snapshot must stay blocked even after the PC has moved elsewhere.
+        if (source.endpointSuperseded || live.endpointSuperseded ||
+            (live.isLanPc && live.baseUrl != source.baseUrl)
+        ) throw java.io.IOException(LanPairing.SUPERSEDED_MESSAGE)
+        return resolveCredential(source)
+    }
+
+    private fun resolveCredential(source: WebDavSource): WebDavSource = source.credentialRef?.let { ref ->
         source.copy(password = credentials.get(ref) ?: throw java.io.IOException("请重新输入 WebDAV 密码"))
     } ?: source
 
@@ -291,10 +300,17 @@ class AppPersistenceRepository(private val storageDir: File, privateDir: File = 
         val expectedId = requireNotNull(LanPairing.deviceId(original.deviceId))
         require(expectedId.equals(peer.deviceId, ignoreCase = true))
         require(LanPairing.parse(peer.baseUrl).getOrNull()?.baseUrl == peer.baseUrl)
-        val moved = original.copy(baseUrl = peer.baseUrl, rootPath = LanPairing.checkedRoot(peer.rootPath))
+        val moved = original.copy(baseUrl = peer.baseUrl, rootPath = LanPairing.checkedRoot(peer.rootPath),
+            endpointSuperseded = false)
         WebDavClient.validateSource(moved)
-        check(original in awaitLoaded().webDavSources)
-        val access = withContext(Dispatchers.IO) { sourceForAccess(moved) }
+        val access = withContext(Dispatchers.IO) {
+            check(original in load().webDavSources)
+            // Only a confirmed same-device move can use the stored key before committing the new URL.
+            if (LanPairing.isSupersededAddress(original, moved.baseUrl)) {
+                throw java.io.IOException(LanPairing.SUPERSEDED_MESSAGE)
+            }
+            resolveCredential(moved)
+        }
         val result = WebDavClient.listDirectory(access, moved.rootPath)
         result.errorMessage?.let { throw java.io.IOException(it) }
         if (result.deviceId != null && result.deviceId != expectedId) {
@@ -303,6 +319,33 @@ class AppPersistenceRepository(private val storageDir: File, privateDir: File = 
         return mutate(playbackOnly = false, verifiedMove = moved) { state ->
             check(original in state.webDavSources)
             state.copy(webDavSources = state.webDavSources.map { if (it == original) moved else it })
+        }
+    }
+
+    private fun reconcileLanEndpoints(previous: List<WebDavSource>, sources: List<WebDavSource>): List<WebDavSource> {
+        if (sources == previous) return sources
+        val oldById = previous.associateBy { it.id }
+        val claims = mutableMapOf<String, WebDavSource>()
+        val updated = sources.map { source ->
+            val old = oldById[source.id]
+            if (!source.isLanPc || source == old) return@map source
+            val address = LanPairing.normalizedBaseUrl(source.baseUrl)
+            val moved = old != null && address != LanPairing.normalizedBaseUrl(old.baseUrl)
+            val current = when {
+                moved -> source.copy(endpointSuperseded = false)
+                old?.endpointSuperseded == true -> source.copy(endpointSuperseded = true)
+                else -> source
+            }
+            if (!current.endpointSuperseded && !current.deviceId.isNullOrBlank()) claims[address] = current
+            current
+        }
+        if (claims.isEmpty()) return updated
+        return updated.map { source ->
+            if (!source.isLanPc || source.endpointSuperseded) return@map source
+            val owner = claims[LanPairing.normalizedBaseUrl(source.baseUrl)]
+            if (owner != null && owner.id != source.id && owner.deviceId != source.deviceId) {
+                source.copy(endpointSuperseded = true)
+            } else source
         }
     }
 
@@ -329,7 +372,7 @@ class AppPersistenceRepository(private val storageDir: File, privateDir: File = 
                 try {
                     val next = draft.copy(settings = draft.settings.copy(pinConfigured = status.configured, securityQuestion = status.question,
                         pinHash = "", pinSalt = "", securityAnswerHash = "", securityAnswerSalt = ""),
-                        webDavSources = draft.webDavSources.map { source ->
+                        webDavSources = reconcileLanEndpoints(previous.webDavSources, draft.webDavSources).map { source ->
                             if (source in previous.webDavSources) source else {
                                 WebDavClient.validateSource(source)
                                 if (source.password.isEmpty() && source.credentialRef != null) {
@@ -628,6 +671,7 @@ class AppPersistenceRepository(private val storageDir: File, privateDir: File = 
                         .put("credentialRef", src.credentialRef)
                         .put("allowInsecureHttp", src.allowInsecureHttp)
                         .put("isLanPc", src.isLanPc)
+                        .put("endpointSuperseded", src.endpointSuperseded)
                         .put("deviceId", LanPairing.deviceId(src.deviceId))
                         .put("rootPath", src.rootPath)
                 )
@@ -844,6 +888,7 @@ class AppPersistenceRepository(private val storageDir: File, privateDir: File = 
                                 credentialRef = o.optString("credentialRef").takeIf(String::isNotEmpty),
                                 allowInsecureHttp = o.optBoolean("allowInsecureHttp"),
                                 isLanPc = o.optBoolean("isLanPc", false),
+                                endpointSuperseded = o.optBoolean("endpointSuperseded", false),
                                 deviceId = LanPairing.deviceId(o.opt("deviceId") as? String),
                                 rootPath = o.optString("rootPath", "/")
                             )

@@ -359,13 +359,151 @@ class V5BackendTest {
                 assertNull(error)
                 val saved = repo.load().webDavSources
                 assertEquals(2, saved.size)
-                assertEquals(original, saved.first())
+                assertEquals(original.copy(endpointSuperseded = true), saved.first())
                 assertEquals("desktop-1", saved.last().deviceId)
                 assertEquals(target.baseUrl, saved.last().baseUrl)
                 assertNotEquals(original.credentialRef, saved.last().credentialRef)
-                assertEquals(listOf("first", "second"), saved.map { repo.sourceForAccess(it).password })
+                assertThrows(IOException::class.java) { repo.sourceForAccess(original) }
+                assertThrows(IOException::class.java) { repo.sourceForAccess(saved.first()) }
+                assertEquals("first", store.get(requireNotNull(original.credentialRef)))
+                assertEquals("second", repo.sourceForAccess(saved.last()).password)
+                assertEquals(saved.last(), saved.matchingLanSource(null, null, target.baseUrl))
             }
         }
+    }
+
+    @Test fun reusedAddressBlocksStaleDirectoryImageAndMediaRangeReconnectBeforeHttp() = runBlocking {
+        val requests = AtomicInteger()
+        serve({ ex ->
+            requests.incrementAndGet()
+            ex.responseHeaders.add("Content-Range", "bytes 0-0/4")
+            ex.sendResponseHeaders(206, 1)
+            ex.responseBody.write(42)
+        }) { target ->
+            val key = KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
+            val store = EncryptedCredentialStore(temp.newFolder()) { key }
+            val repo = AppPersistenceRepository(temp.newFolder(), credentials = store)
+            val original = repo.update {
+                it.copy(webDavSources = listOf(target.copy(deviceId = "A", password = "first")))
+            }.webDavSources.single()
+            val uri = DavTransport.mediaUri(original.id, "/a.mp3")
+            // Hold the pre-pairing snapshot even across the retry.
+            fun stream() = DavMediaStream(uri, { listOf(original) }, repo::sourceForAccess)
+            stream().use { playing ->
+                val bytes = ByteArray(4)
+                playing.open(0, 4)
+                assertEquals(1, playing.read(bytes, 0, 4))
+                assertEquals(1, requests.get())
+
+                val other = target.copy(id = "other", deviceId = "B", baseUrl = target.baseUrl + "/", password = "second")
+                repo.update { it.copy(webDavSources = it.webDavSources + other) }
+                val message = "该电脑的旧局域网地址已被其他设备占用，请重新扫描或更新地址"
+                val blocked = repo.load().webDavSources.first()
+                val samePeer = LanDiscoveredPeer("PC", "127.0.0.1", java.net.URI(target.baseUrl).port, deviceId = "A")
+                val failure = runCatching { repo.migrateLanPcEndpoint(blocked, samePeer) }.exceptionOrNull()
+                assertTrue(failure is IOException)
+                assertEquals(message, failure?.message)
+                assertEquals(message, assertThrows(IOException::class.java) { repo.sourceForAccess(original) }.message)
+                assertEquals(message, repo.listDirectory(original, "/").errorMessage)
+                val loader = RemoteImageLoader(this, { listOf(original) }, repo::sourceForAccess)
+                assertNull(loader.load(original.id, "${original.baseUrl}/cover.jpg", 100))
+                assertEquals(message, assertThrows(IOException::class.java) { stream().use { it.open(0, 4) } }.message)
+                assertEquals(message, assertThrows(IOException::class.java) { playing.read(bytes, 1, 3) }.message)
+                assertEquals(1, requests.get())
+            }
+        }
+    }
+
+    @Test fun confirmedMoveRestoresOnlyTheNewAddressAndSupersedesItsPriorOwner() = runBlocking {
+        val dir = temp.newFolder()
+        val key = KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
+        val store = EncryptedCredentialStore(temp.newFolder()) { key }
+        val repo = AppPersistenceRepository(dir, credentials = store)
+        val requests = mutableListOf<String?>()
+        serve({ ex ->
+            requests.add(ex.requestHeaders.getFirst("Authorization"))
+            directory(ex, "A")
+        }) { target ->
+            val uri = DavTransport.mediaUri(pc.id, "/a.mp3")
+            val track = MixTrackSnapshot(uri, "track", false, 100, 1f, LoopMode.ONE, false, false)
+            val initial = repo.update {
+                it.copy(webDavSources = listOf(pc.copy(deviceId = "A", password = "first"),
+                    target.copy(id = "third", deviceId = "C", password = "third")),
+                    playlists = listOf(Playlist(name = "p", mediaUris = listOf(uri))),
+                    mediaStats = mapOf(uri to MediaStat(uri, 3)), favoriteUris = setOf(uri),
+                    mixPresets = listOf(MixPreset(name = "mix", tracks = listOf(track))))
+            }
+            val (original, third) = initial.webDavSources
+            val paired = repo.update {
+                it.copy(webDavSources = it.webDavSources + pc.copy(id = "other", deviceId = "B", password = "second"))
+            }
+            val reopened = AppPersistenceRepository(dir, credentials = store)
+            assertThrows(IOException::class.java) { reopened.sourceForAccess(original) }
+            val saved = reopened.load().webDavSources
+            assertEquals(paired.webDavSources, saved)
+            val blocked = saved.first()
+            assertEquals(original.copy(endpointSuperseded = true), blocked)
+            val peer = LanDiscoveredPeer("PC", "127.0.0.1", java.net.URI(target.baseUrl).port, deviceId = "A")
+            val migrated = reopened.migrateLanPcEndpoint(blocked, peer)
+            val active = migrated.webDavSources.first()
+            assertEquals(original.copy(baseUrl = peer.baseUrl), active)
+            assertEquals(third.copy(endpointSuperseded = true), migrated.webDavSources[1])
+            assertEquals(saved.last(), migrated.webDavSources.last())
+            assertEquals(initial.playlists, migrated.playlists)
+            assertEquals(initial.mediaStats, migrated.mediaStats)
+            assertEquals(initial.favoriteUris, migrated.favoriteUris)
+            assertEquals(initial.mixPresets, migrated.mixPresets)
+            assertThrows(IOException::class.java) { reopened.sourceForAccess(third) }
+            assertThrows(IOException::class.java) { reopened.sourceForAccess(original) }
+            assertThrows(IOException::class.java) { reopened.sourceForAccess(blocked) }
+            assertEquals("first", reopened.sourceForAccess(active).password)
+            assertNull(reopened.listDirectory(active, "/").errorMessage)
+            assertEquals(List(2) { WebDavClient.basicAuthHeader("anmusic", "first") }, requests)
+            assertEquals(migrated.webDavSources, AppPersistenceRepository(dir, credentials = store).load().webDavSources)
+        }
+    }
+
+    @Test fun explicitReconnectRequiresANewAddressAndClaimsItForTheExistingId() = runBlocking {
+        val requests = AtomicInteger()
+        serve({ ex ->
+            requests.incrementAndGet()
+            directory(ex, "A")
+        }) { target ->
+            val key = KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
+            val store = EncryptedCredentialStore(temp.newFolder()) { key }
+            val repo = AppPersistenceRepository(temp.newFolder(), credentials = store)
+            val sources = repo.update {
+                it.copy(webDavSources = listOf(pc.copy(deviceId = "A"), pc.copy(id = "other", deviceId = "B"),
+                    target.copy(id = "third", deviceId = "C")))
+            }.webDavSources
+            val blocked = sources.first()
+            assertTrue(blocked.endpointSuperseded)
+            val ui = MutableStateFlow(AppUiState(webDavSources = sources))
+            suspend fun reconnect(url: String) = ui.testAndSave(
+                blocked.copy(baseUrl = url, password = "fresh"), blocked, openRoot = true
+            ) { bound, old, _ ->
+                repo.update { state -> state.copy(webDavSources = state.webDavSources.map { if (it == old) bound else it }) }
+                null
+            }
+            assertEquals(LanPairing.SUPERSEDED_MESSAGE, reconnect(blocked.baseUrl + "/"))
+            assertNull(reconnect(target.baseUrl))
+            assertEquals(1, requests.get())
+            val saved = repo.load().webDavSources
+            assertEquals(blocked.id, saved.first().id)
+            assertFalse(saved.first().endpointSuperseded)
+            assertEquals("fresh", repo.sourceForAccess(saved.first()).password)
+            assertEquals(sources[1], saved[1])
+            assertTrue(saved.last().endpointSuperseded)
+        }
+    }
+
+    @Test fun supersededEndpointJsonRoundTripsAndLegacySourcesDefaultToActive() {
+        val blocked = pc.copy(deviceId = "A", endpointSuperseded = true)
+        val state = AppPersistenceRepository.PersistedState(webDavSources = listOf(blocked))
+        val json = AppPersistenceRepository.toJson(state)
+        assertEquals(blocked, AppPersistenceRepository.fromJson(json).webDavSources.single())
+        json.getJSONArray("webDavSources").getJSONObject(0).remove("endpointSuperseded")
+        assertEquals(blocked.copy(endpointSuperseded = false), AppPersistenceRepository.fromJson(json).webDavSources.single())
     }
 
     private suspend fun serve(handler: (HttpExchange) -> Unit, test: suspend (WebDavSource) -> Unit) {

@@ -253,7 +253,8 @@ data class WebDavSource(
     val allowInsecureHttp: Boolean = false,
     val credentialRef: String? = null,
     val isLanPc: Boolean = false,
-    val deviceId: String? = null
+    val deviceId: String? = null,
+    val endpointSuperseded: Boolean = false
 ) {
     override fun toString() = "WebDavSource(id=$id, name=$name)"
 }

@@ -167,6 +167,13 @@ class V5FrontendUiTest {
         assertNull(lanEndpointChange(savedPcA, differentPcOnOldIp))
         assertFalse(isLanSourceOnline(savedPcA, listOf(differentPcOnOldIp)))
 
+        val blocked = savedPcA.copy(endpointSuperseded = true)
+        val anonymous = sameAddress.copy(deviceId = null)
+        assertFalse(isLanSourceOnline(blocked, listOf(anonymous, differentPcOnOldIp)))
+        assertNull(findMatchingLanSource(anonymous, listOf(blocked)))
+        assertTrue(isLanSourceOnline(blocked, listOf(movedPeerA)))
+        assertEquals(blocked, findMatchingLanSource(movedPeerA, listOf(blocked)))
+
         // Legacy peer without deviceId falls back to normalized baseUrl
         val legacyPeer = LanDiscoveredPeer(
             name = "Legacy-PC",

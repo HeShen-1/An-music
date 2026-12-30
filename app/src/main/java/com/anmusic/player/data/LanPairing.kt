@@ -2,11 +2,14 @@ package com.anmusic.player.data
 
 import com.anmusic.player.model.LanDiscoveredPeer
 import com.anmusic.player.model.LanPairingInput
+import com.anmusic.player.model.WebDavSource
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.json.JSONObject
 import java.net.URI
 import java.net.URLDecoder
 
 object LanPairing {
+    internal const val SUPERSEDED_MESSAGE = "该电脑的旧局域网地址已被其他设备占用，请重新扫描或更新地址"
     const val DEFAULT_PORT = 9836
     const val DISCOVERY_UDP_PORT = 9837
     const val DISCOVERY_PROBE_PAYLOAD = "ANMUSIC_DISCOVER_V1"
@@ -18,6 +21,12 @@ object LanPairing {
     private val deviceIdPattern = Regex("[A-Za-z0-9-]{1,64}")
 
     internal fun deviceId(value: String?): String? = value?.trim()?.takeIf(deviceIdPattern::matches)
+
+    internal fun normalizedBaseUrl(baseUrl: String): String =
+        (baseUrl.toHttpUrlOrNull()?.toString() ?: baseUrl.trim()).trimEnd('/').lowercase()
+
+    internal fun isSupersededAddress(saved: WebDavSource?, address: String): Boolean =
+        saved?.endpointSuperseded == true && normalizedBaseUrl(saved.baseUrl) == normalizedBaseUrl(address)
 
     fun parse(raw: String): Result<LanPairingInput> = runCatching {
         val text = raw.trim()
