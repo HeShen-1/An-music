@@ -45,19 +45,27 @@ internal class LanDiscoveryManager(private val context: Context, private val sco
                 }
             }.getOrNull()
             try {
+                found.value = emptyList()
                 val results = mutableMapOf<String, LanDiscoveredPeer>()
                 fun update(id: String, peer: LanDiscoveredPeer?) {
                     if (!isActive) return
                     if (peer == null) {
-                        results.remove(id)?.let { results.remove("udp:${it.addressKey}") }
+                        results.remove(id)?.let { removed ->
+                            if (results.values.none { it.addressKey == removed.addressKey }) {
+                                results.remove("udp:${removed.addressKey}")
+                            }
+                        }
                     } else {
                         results[id] = peer
                     }
-                    found.value = results.values.sortedBy { it.deviceId == null }.distinctBy { it.addressKey }
+                    found.value = results.values
+                        .sortedBy { it.deviceId == null }
+                        .distinctBy { it.deviceId?.lowercase() ?: it.addressKey }
+                        .distinctBy { it.addressKey }
                         .sortedWith(compareBy({ it.name }, { it.addressKey }))
                 }
                 scanning.value = true
-                launch { discoverServices { name, peer -> update("mdns:$name", peer) } }
+                launch { discoverServices { key, peer -> update("mdns:$key", peer) } }
                 launch {
                     try {
                         probe { peer -> launch { update("udp:${peer.addressKey}", peer) } }
@@ -79,6 +87,7 @@ internal class LanDiscoveryManager(private val context: Context, private val sco
     fun stop() {
         scan?.cancel()
         scanning.value = false
+        found.value = emptyList()
     }
 
     fun refresh() {
@@ -152,10 +161,16 @@ internal class LanDiscoveryManager(private val context: Context, private val sco
         }
     }
 
+    private fun canStopServiceResolution(): Boolean =
+        Build.VERSION.SDK_INT >= 34 ||
+            (Build.VERSION.SDK_INT == 33 &&
+                android.os.ext.SdkExtensions.getExtensionVersion(Build.VERSION_CODES.TIRAMISU) >= 7)
+
     @Suppress("DEPRECATION")
     private suspend fun resolve(manager: NsdManager, info: NsdServiceInfo): NsdServiceInfo? {
+        val supportsStop = canStopServiceResolution()
         // Older systems may still be finishing the previous scan's non-cancellable resolution.
-        val retries = if (Build.VERSION.SDK_INT < 33) 20 else 3
+        val retries = if (supportsStop) 3 else 20
         for (attempt in 0..retries) {
             val result = withTimeoutOrNull(5000) {
                 suspendCancellableCoroutine<Pair<NsdServiceInfo?, Int>> { cont ->
@@ -165,7 +180,7 @@ internal class LanDiscoveryManager(private val context: Context, private val sco
                         override fun onServiceResolved(serviceInfo: NsdServiceInfo) = cont.resume(serviceInfo to 0)
                     }
                     manager.resolveService(info, listener)
-                    if (Build.VERSION.SDK_INT >= 33) cont.invokeOnCancellation {
+                    if (supportsStop) cont.invokeOnCancellation {
                         runCatching { manager.stopServiceResolution(listener) }
                     }
                 }

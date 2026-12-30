@@ -15,7 +15,7 @@ suspend fun AppPersistenceRepository.reconcileScan(scan: LocalMediaScanner.ScanR
 
 internal fun reconcileIdentity(state: AppPersistenceRepository.PersistedState, proven: Map<String, String>, visible: Set<String>): AppPersistenceRepository.PersistedState {
     val groups = mutableMapOf<String, MutableSet<String>>()
-    for ((alias, target) in state.aliases.entries + proven.entries) {
+    fun union(alias: String, target: String) {
         val a = groups.getOrPut(alias) { mutableSetOf(alias) }
         val b = groups.getOrPut(target) { mutableSetOf(target) }
         if (a !== b) {
@@ -23,6 +23,20 @@ internal fun reconcileIdentity(state: AppPersistenceRepository.PersistedState, p
             val smaller = if (larger === a) b else a
             for (uri in smaller) { larger.add(uri); groups[uri] = larger }
         }
+    }
+    // Current scan proof takes precedence over historical aliases.
+    for ((alias, target) in proven) union(alias, target)
+    // Retain historical equivalence only when the alias was not remapped by the current scan
+    // and merging does not collapse two distinct currently-visible media items together.
+    for ((alias, target) in state.aliases) {
+        if (alias in proven) continue
+        val groupA = groups[alias]
+        val groupB = groups[target]
+        if (groupA != null && groupA === groupB) continue
+        val aHasVisible = groupA?.any { it in visible } ?: (alias in visible)
+        val bHasVisible = groupB?.any { it in visible } ?: (target in visible)
+        if (aHasVisible && bHasVisible) continue
+        union(alias, target)
     }
     val aliases = mutableMapOf<String, String>()
     val scanTargets = proven.values.toSet()

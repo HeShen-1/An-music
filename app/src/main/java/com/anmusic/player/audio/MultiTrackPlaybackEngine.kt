@@ -160,7 +160,10 @@ class MultiTrackPlaybackEngine(
     private var globalStereoBalance: Float = 0.0f
 
     private var globalPauseSnapshot: Set<String>? = null
+    private var pendingResumeSnapshot: Set<String>? = null
     private val soloPausedIds = mutableSetOf<String>()
+    private val lastActiveTickByTrack = mutableMapOf<String, Long>()
+    private var activeTickCounter = 0L
     private val waiting = foreground.waiting
     private var released = false
     private var replacingScene = false
@@ -243,7 +246,9 @@ class MultiTrackPlaybackEngine(
                     publishState()
                     tickCount++
                     if (tickCount % 20 == 0) {
-                        flushListeningStats(positions(captureAllPlayingIds()))
+                        val activeIds = captureAllPlayingIds()
+                        activeIds.forEach { lastActiveTickByTrack[it] = ++activeTickCounter }
+                        flushListeningStats(positionsOf(activeIds))
                     }
                 }
             }
@@ -260,7 +265,7 @@ class MultiTrackPlaybackEngine(
 
     fun updateDefaultVideoBackgroundAudio(enabled: Boolean) {
         defaultVideoBackground = enabled
-        if (videoChannel == null) videoBackgroundAudioEnabled = enabled
+        videoBackgroundAudioEnabled = enabled
         publishState()
     }
 
@@ -395,6 +400,16 @@ class MultiTrackPlaybackEngine(
         }
         val id = "overlay_${UUID.randomUUID()}"
         ensureEngineActive()
+        if (autoPlay) {
+            val route = selectedRoute()
+            val mode = persistence.load().settings.speakerGuardMode
+            val preGate = AudioOutputGuard.gate(route.route, mode, SpeakerRequest(++nextRequestId, setOf(id)))
+            if (!preGate.isAllowed) {
+                gateState.value = preGate
+                publishState()
+                return OverlayStart(null, preGate)
+            }
+        }
         val resumePos = explicitStartPositionMs ?: persistence.playbackBookmark(media.uri)
         val normalizedQueue = queue.ifEmpty { listOf(media) }
         val safeIndex = startIndex.coerceIn(0, normalizedQueue.lastIndex)
@@ -430,13 +445,37 @@ class MultiTrackPlaybackEngine(
             return OverlayStart(null, PlaybackGate.OverlayCreationFailed)
         }
 
+        val previousSnapshot = globalPauseSnapshot
+        val previousPendingResume = pendingResumeSnapshot
+        val previousSoloIds = audioChannels().filter { it.isSolo }.map { it.trackId }.toSet()
+        val previousSoloPaused = soloPausedIds.toSet()
+
         overlayCounter++
         overlayChannels.add(channel)
         val outcome = if (autoPlay) {
             if (!solo) clearSoloIfNonSoloStarted(setOf(id))
             globalPauseSnapshot = null
+            pendingResumeSnapshot = null
             requestPlayback(setOf(id))
         } else PlaybackGate.Allowed
+        if (autoPlay && !outcome.isAllowed) {
+            overlayChannels.remove(channel)
+            overlayCounter = (overlayCounter - 1).coerceAtLeast(0)
+            guard.forget(id)
+            awaitingService.remove(id)
+            waiting.remove(id)
+            lastActiveTickByTrack.remove(id)
+            channel.release()
+            globalPauseSnapshot = previousSnapshot
+            pendingResumeSnapshot = previousPendingResume
+            audioChannels().forEach { it.setSolo(it.trackId in previousSoloIds) }
+            soloPausedIds.clear()
+            soloPausedIds.addAll(previousSoloPaused)
+            reapplyAllEffectiveGains()
+            publishState()
+            return OverlayStart(null, outcome)
+        }
+        lastActiveTickByTrack[id] = ++activeTickCounter
         reapplyAllEffectiveGains()
         publishState()
         return OverlayStart(id, outcome)
@@ -447,7 +486,9 @@ class MultiTrackPlaybackEngine(
         if (idx < 0) return null
         val inSnapshot = trackId in globalPauseSnapshot.orEmpty()
         globalPauseSnapshot = globalPauseSnapshot?.minus(trackId)
+        pendingResumeSnapshot = pendingResumeSnapshot?.minus(trackId)
         soloPausedIds.remove(trackId)
+        lastActiveTickByTrack.remove(trackId)
         val channel = overlayChannels.removeAt(idx)
         guard.forget(trackId)
         awaitingService.remove(trackId)
@@ -504,6 +545,20 @@ class MultiTrackPlaybackEngine(
         val id = result.trackId ?: return result.gate
         findAudioChannel(id)?.setAbLoop(memento.abLoop)
         if (memento.inPauseSnapshot) globalPauseSnapshot = globalPauseSnapshot.orEmpty() + id
+        if (memento.isSolo) {
+            val otherPlaying = audioChannels()
+                .filter { it.trackId != id && !it.isSolo && (it.wantsPlayback() || it.trackId in waiting) }
+                .map { it.trackId }
+                .toSet()
+            if (otherPlaying.isNotEmpty()) {
+                waiting.removeAll(otherPlaying)
+                awaitingService.keys.removeAll(otherPlaying)
+                pauseSpecificChannels(otherPlaying)
+                persistPositions(otherPlaying)
+                flushListeningStats()
+                soloPausedIds.addAll(otherPlaying)
+            }
+        }
         publishState()
         return if (memento.wasPlaying) {
             if (!memento.isSolo) clearSoloIfNonSoloStarted(setOf(id))
@@ -584,7 +639,8 @@ class MultiTrackPlaybackEngine(
             allAudioTrackIds = audioIds,
             soloTrackIds = soloIds,
             playingTrackIds = playingAudioIds,
-            currentSoloPausedIds = soloPausedIds
+            currentSoloPausedIds = soloPausedIds,
+            globalPaused = globalPauseSnapshot != null && playingAudioIds.isEmpty()
         )
 
         soloPausedIds.clear()
@@ -848,6 +904,7 @@ class MultiTrackPlaybackEngine(
 
     private fun pauseChannels() {
         val playingIds = captureAllPlayingIds() + waiting
+        pendingResumeSnapshot = null
         if (playingIds.isNotEmpty() || globalPauseSnapshot == null) globalPauseSnapshot = playingIds
         foreground.interrupted(playingIds, transient = false)
         pauseSpecificChannels(playingIds)
@@ -862,7 +919,8 @@ class MultiTrackPlaybackEngine(
         if (allIds.isEmpty()) return PlaybackGate.Allowed
         val audio = audioChannels()
         val anySolo = audio.any { it.isSolo }
-        val rawTargets = MixerMath.resolveResumeTargets(allIds, globalPauseSnapshot)
+        val savedSnapshot = globalPauseSnapshot
+        val rawTargets = MixerMath.resolveResumeTargets(allIds, savedSnapshot)
         val targets = if (anySolo) {
             val nonSoloAudioIds = audio.filterNot { it.isSolo }.map { it.trackId }.toSet()
             rawTargets - nonSoloAudioIds
@@ -870,7 +928,11 @@ class MultiTrackPlaybackEngine(
             rawTargets
         }
         val outcome = requestPlayback(targets)
-        if (outcome.isAllowed) globalPauseSnapshot = null
+        if (outcome.isAllowed) {
+            // Retain the snapshot until foreground service and audio focus actually grant playback.
+            pendingResumeSnapshot = savedSnapshot
+            globalPauseSnapshot = null
+        }
         reapplyAllEffectiveGains()
         publishState()
         return outcome
@@ -889,7 +951,7 @@ class MultiTrackPlaybackEngine(
     fun captureCurrentMixPreset(name: String): MixPreset? = captureCurrentMixPresetWithMedia(name)?.preset
 
     internal fun captureCurrentMixPresetWithMedia(name: String): CapturedMixPreset? =
-        captureMixPreset(name, audioChannels().map { it.snapshot() }, globalPauseSnapshot.orEmpty(), waiting)
+        captureMixPreset(name, audioChannels().map { it.snapshot() }, globalPauseSnapshot.orEmpty(), waiting, soloPausedIds)
 
     fun restoreMixPreset(
         preset: MixPreset,
@@ -970,7 +1032,11 @@ class MultiTrackPlaybackEngine(
         soloPausedIds.clear()
         val anyRestoredSolo = staged.any { it.first.isSolo }
         val startIds = if (anyRestoredSolo) {
-            soloPausedIds.addAll(staged.filter { it.second && !it.first.isSolo }.map { it.first.trackId })
+            soloPausedIds.addAll(
+                staged.zip(resolved)
+                    .filter { (pair, res) -> !pair.first.isSolo && (pair.second || res.first.pausedBySolo) }
+                    .map { it.first.first.trackId }
+            )
             staged.filter { it.second && it.first.isSolo }.map { it.first.trackId }.toSet()
         } else {
             staged.filter { it.second }.map { it.first.trackId }.toSet()
@@ -986,10 +1052,12 @@ class MultiTrackPlaybackEngine(
 
     private fun updateLedger() {
         val channels = allChannels()
+        val persisted = persistence.load()
         val live = mutableSetOf<ListeningLedger.Occurrence>()
         val audible = mutableSetOf<ListeningLedger.Occurrence>()
         for (ch in channels) {
-            val key = ListeningLedger.Occurrence(ch.trackId, ch.occurrence, ch.currentMedia.uri)
+            val canonicalUri = persisted.canonicalUri(ch.currentMedia.uri)
+            val key = ListeningLedger.Occurrence(ch.trackId, ch.occurrence, canonicalUri)
             live.add(key)
             if (ch.rendersAudio && !ch.isMuted && ch.volumePercent > 0) audible.add(key)
         }
@@ -1183,7 +1251,18 @@ class MultiTrackPlaybackEngine(
 
     internal fun foregroundFailed(): PlaybackGate {
         val targets = foreground.finish().keys
+        restorePendingResumeSnapshotIfNeeded()
         return block(PlaybackGate.ForegroundUnavailable, validTargets(targets))
+    }
+
+    private fun restorePendingResumeSnapshotIfNeeded() {
+        val pending = pendingResumeSnapshot ?: return
+        pendingResumeSnapshot = null
+        if (globalPauseSnapshot == null) {
+            val existing = allChannels().mapTo(hashSetOf()) { it.trackId }
+            val valid = pending.intersect(existing)
+            if (valid.isNotEmpty()) globalPauseSnapshot = valid
+        }
     }
 
     /** Called on main after startForeground returned successfully. Recheck route, identity and video eligibility. */
@@ -1213,9 +1292,16 @@ class MultiTrackPlaybackEngine(
         if (!outcome.isAllowed) { block(outcome, channels); return }
         val userInitiated = targets.any { batch.getValue(it).userInitiated }
         when (audioFocusCoordinator.requestFocusIfNeeded(userInitiated)) {
-            AppAudioFocusCoordinator.Decision.GRANTED -> resumeSpecificChannels(targets)
+            AppAudioFocusCoordinator.Decision.GRANTED -> {
+                pendingResumeSnapshot = null
+                targets.forEach { lastActiveTickByTrack[it] = ++activeTickCounter }
+                resumeSpecificChannels(targets)
+            }
             AppAudioFocusCoordinator.Decision.WAIT -> { waiting.addAll(targets); pauseSpecificChannels(targets) }
-            AppAudioFocusCoordinator.Decision.DENIED -> block(PlaybackGate.FocusDenied, channels)
+            AppAudioFocusCoordinator.Decision.DENIED -> {
+                restorePendingResumeSnapshotIfNeeded()
+                block(PlaybackGate.FocusDenied, channels)
+            }
         }
         publishState()
     }
@@ -1232,17 +1318,30 @@ class MultiTrackPlaybackEngine(
     }
 
     private fun persistChannelPosition(ch: TrackChannel) {
+        lastActiveTickByTrack[ch.trackId] = ++activeTickCounter
         val owner = allChannels().lastOrNull { it.currentMedia.uri == ch.currentMedia.uri && it.wantsPlayback() } ?: ch
         position(owner)?.let { persistence.enqueuePositions(mapOf(it)) }
     }
 
-    fun persistAllResumePositions() = persistPositions(captureAllPlayingIds())
-
-    private fun persistPositions(preferredIds: Set<String>) {
-        persistence.enqueuePositions(positions(preferredIds))
+    fun persistAllResumePositions() {
+        val ordered = allChannels()
+            .filter { it.player.playbackState != androidx.media3.common.Player.STATE_ENDED }
+            .sortedWith(compareBy<TrackChannel> { it.wantsPlayback() }.thenBy { lastActiveTickByTrack[it.trackId] ?: 0L })
+        persistence.enqueuePositions(ordered.mapNotNull(::position).toMap())
     }
 
-    private fun positions(preferredIds: Set<String>): Map<String, Long> = allChannels().sortedBy { it.trackId in preferredIds }.mapNotNull(::position).toMap()
+    private fun persistPositions(targetIds: Set<String>) {
+        if (targetIds.isEmpty()) return
+        targetIds.forEach { lastActiveTickByTrack[it] = ++activeTickCounter }
+        persistence.enqueuePositions(positionsOf(targetIds))
+    }
+
+    private fun positionsOf(targetIds: Set<String>): Map<String, Long> =
+        allChannels()
+            .filter { it.trackId in targetIds }
+            .sortedBy { lastActiveTickByTrack[it.trackId] ?: 0L }
+            .mapNotNull(::position)
+            .toMap()
 
     private fun publishState() {
         if (replacingScene || released) return
@@ -1321,7 +1420,9 @@ class MultiTrackPlaybackEngine(
         sleepTimerDeadlineElapsedMs = null
         overlayCounter = 0
         globalPauseSnapshot = null
+        pendingResumeSnapshot = null
         soloPausedIds.clear()
+        lastActiveTickByTrack.clear()
         persistAllResumePositions()
         flushListeningStats()
         audioFocusCoordinator.release()
@@ -1347,7 +1448,11 @@ class MultiTrackPlaybackEngine(
 internal data class CapturedMixPreset(val preset: MixPreset, val remoteMedia: Map<String, LocalMediaItem>)
 
 internal fun captureMixPreset(
-    name: String, tracks: List<TrackState>, paused: Set<String>, waiting: Set<String>
+    name: String,
+    tracks: List<TrackState>,
+    paused: Set<String>,
+    waiting: Set<String>,
+    soloPaused: Set<String> = emptySet()
 ): CapturedMixPreset? {
     if (tracks.isEmpty()) return null
     val remote = mutableMapOf<String, LocalMediaItem>()
@@ -1366,8 +1471,10 @@ internal fun captureMixPreset(
             positionMs = snap.positionMs,
             queueUris = snap.queue.map { it.uri },
             queueIndex = snap.queueIndex,
-            abLoop = snap.abLoop, inPauseSnapshot = snap.trackId in paused,
-            wasPlaying = snap.playWhenReady || snap.trackId in waiting
+            abLoop = snap.abLoop,
+            inPauseSnapshot = snap.trackId in paused,
+            wasPlaying = snap.playWhenReady || snap.trackId in waiting,
+            pausedBySolo = snap.trackId in soloPaused
         )
     }
     return CapturedMixPreset(MixPreset(name = name.trim().ifBlank { "未命名混音场景" }, tracks = snapshots), remote)

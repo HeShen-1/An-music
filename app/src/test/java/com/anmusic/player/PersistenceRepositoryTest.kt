@@ -179,4 +179,62 @@ class PersistenceRepositoryTest {
         assertEquals(emptyMap<String, String>(), credentials.values)
         assertEquals(true, file.isFile)
     }
+
+    @Test fun malformedPlaybackCheckpointWithMatchingRevisionDoesNotWipePrimaryStats() = runBlocking {
+        val dir = tempFolder.newFolder()
+        val repo = AppPersistenceRepository(dir)
+        repo.update {
+            it.copy(
+                mediaStats = mapOf("u" to com.anmusic.player.model.MediaStat("u", playCount = 2, totalListenMs = 90_000L, lastPlayedAtMs = 1000L)),
+                resumePositionsMs = mapOf("u" to 40_000L)
+            )
+        }
+        val mainJson = JSONObject(File(dir, "anmusic_state_v1.json").readText())
+        val rev = mainJson.getString("revision")
+        // Write a truncated/missing-fields playback checkpoint with the same revision
+        File(dir, "anmusic_playback_v1.json").writeText(JSONObject().put("revision", rev).toString())
+        val reopened = AppPersistenceRepository(dir, credentials = TestCredentials()).load()
+        assertEquals(2, reopened.mediaStats["u"]?.playCount)
+        assertEquals(40_000L, reopened.resumePositionsMs["u"])
+    }
+
+    @Test fun failedLegacyCredentialMigrationPreservesOriginalFileOnDisk() {
+        val dir = tempFolder.newFolder()
+        val legacyFile = File(dir, "anmusic_state_v1.json")
+        val legacy = JSONObject()
+            .put("settings", JSONObject().put("themeMode", "DARK"))
+            .put("playlists", org.json.JSONArray())
+            .put("mixPresets", org.json.JSONArray())
+            .put("webDavSources", org.json.JSONArray().put(
+                JSONObject()
+                    .put("id", "src1")
+                    .put("name", "NAS")
+                    .put("baseUrl", "https://nas.example")
+                    .put("username", "user")
+                    .put("password", "legacy-secret")
+                    .put("rootPath", "/")
+            ))
+        legacyFile.writeText(legacy.toString())
+        val failingStore = object : com.anmusic.player.security.CredentialStore {
+            override fun put(ref: String, password: String) { throw java.io.IOException("Keystore unavailable") }
+            override fun get(ref: String): String? = null
+            override fun delete(ref: String) {}
+            override fun prune(liveRefs: Set<String>) {}
+        }
+        val loaded = AppPersistenceRepository(dir, credentials = failingStore).load()
+        // In-memory plaintext is scrubbed and marked unmigrated, while disk keeps the legacy file intact for retry.
+        assertEquals("", loaded.webDavSources.single().password)
+        org.junit.Assert.assertTrue(legacyFile.readText().contains("legacy-secret"))
+    }
+
+    @Test fun pausedBySoloFlagRoundTripsInMixPresetJson() {
+        val trackA = MixTrackSnapshot("a", "A", true, 100, 1f, LoopMode.LIST, false, solo = true, wasPlaying = true)
+        val trackB = MixTrackSnapshot("b", "B", false, 100, 1f, LoopMode.ONE, false, solo = false, wasPlaying = false, pausedBySolo = true)
+        val trackC = MixTrackSnapshot("c", "C", false, 100, 1f, LoopMode.ONE, false, solo = false, wasPlaying = false, pausedBySolo = false)
+        val state = AppPersistenceRepository.PersistedState(
+            mixPresets = listOf(MixPreset(name = "SoloScene", tracks = listOf(trackA, trackB, trackC)))
+        )
+        val roundTripped = AppPersistenceRepository.fromJson(AppPersistenceRepository.toJson(state)).mixPresets.single()
+        assertEquals(listOf(false, true, false), roundTripped.tracks.map { it.pausedBySolo })
+    }
 }

@@ -28,6 +28,25 @@ object LanPairing {
     internal fun isSupersededAddress(saved: WebDavSource?, address: String): Boolean =
         saved?.endpointSuperseded == true && normalizedBaseUrl(saved.baseUrl) == normalizedBaseUrl(address)
 
+    /** Transient conflict signal when discovery observes a different PC occupying a saved PC's address. */
+    internal fun findConflictingPeer(
+        source: WebDavSource,
+        discoveredPeers: List<LanDiscoveredPeer>
+    ): LanDiscoveredPeer? {
+        if (!source.isLanPc) return null
+        val expectedId = deviceId(source.deviceId) ?: return null
+        val srcBase = normalizedBaseUrl(source.baseUrl)
+        if (discoveredPeers.any { peer ->
+                normalizedBaseUrl(peer.baseUrl) == srcBase &&
+                    deviceId(peer.deviceId)?.equals(expectedId, ignoreCase = true) == true
+            }
+        ) return null
+        return discoveredPeers.firstOrNull { peer ->
+            normalizedBaseUrl(peer.baseUrl) == srcBase &&
+                deviceId(peer.deviceId)?.let { !it.equals(expectedId, ignoreCase = true) } == true
+        }
+    }
+
     fun parse(raw: String): Result<LanPairingInput> = runCatching {
         val text = raw.trim()
         require(text.isNotBlank() && text.none(Char::isISOControl)) { "请输入有效的电脑地址或配对码" }
@@ -80,12 +99,20 @@ object LanPairing {
     private val reservedSchemes = setOf("javascript", "file", "data", "ftp", "https", "http", SCHEME)
     private val escape = Regex("%[0-9a-fA-F]{2}")
 
-    internal fun mdnsPeer(name: String?, host: String, port: Int, txt: Map<String, ByteArray>) =
-        LanDiscoveredPeer(cleanName(name, host), host, port,
-            rootPath = runCatching {
-                checkedRoot(txt["root"]?.decodeToString(throwOnInvalidSequence = true) ?: "/")
-            }.getOrDefault("/"),
-            deviceId = deviceId(txt["id"]?.toString(Charsets.UTF_8)))
+    internal fun mdnsPeer(name: String?, host: String, port: Int, txt: Map<String, ByteArray>): LanDiscoveredPeer {
+        val rawRoot = txt["root"]?.decodeToString(throwOnInvalidSequence = true)
+        val root = if (rawRoot == null) "/" else checkedRoot(rawRoot)
+        val version = txt["version"]?.decodeToString(throwOnInvalidSequence = true)?.trim()?.toIntOrNull() ?: 1
+        require(version >= 1) { "不支持的局域网发现版本" }
+        val keyRequired = txt["key"]?.decodeToString(throwOnInvalidSequence = true)?.trim() != "0"
+        return LanDiscoveredPeer(
+            cleanName(name, host), host, port,
+            rootPath = root,
+            version = version,
+            keyRequired = keyRequired,
+            deviceId = deviceId(txt["id"]?.toString(Charsets.UTF_8))
+        )
+    }
 
     fun parseDiscoveryReply(json: String, senderHost: String): LanDiscoveredPeer? = runCatching {
         val reply = JSONObject(json)

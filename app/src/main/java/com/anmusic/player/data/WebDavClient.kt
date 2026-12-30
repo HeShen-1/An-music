@@ -39,7 +39,12 @@ object WebDavClient {
         suspendCancellableCoroutine { cont ->
             cont.invokeOnCancellation { call.cancel() }
             call.enqueue(object : Callback {
-                override fun onFailure(call: Call, e: IOException) { cont.resume(ListResult(emptyList(), "目录连接失败")) }
+                override fun onFailure(call: Call, e: IOException) {
+                    val message = e.message?.takeIf {
+                        it == "电脑设备标识无效" || it == "电脑设备标识不匹配，请重新确认地址" || it == LanPairing.SUPERSEDED_MESSAGE
+                    } ?: "目录连接失败"
+                    cont.resume(ListResult(emptyList(), message))
+                }
                 override fun onResponse(call: Call, response: Response) {
                     val result = try {
                         response.use {
@@ -57,6 +62,12 @@ object WebDavClient {
                             val ids = it.headers("X-AnMusic-Device-Id")
                             val deviceId = LanPairing.deviceId(ids.singleOrNull())
                             check(!source.isLanPc || ids.isEmpty() || deviceId != null) { "电脑设备标识无效" }
+                            val expectedId = LanPairing.deviceId(source.deviceId)
+                            if (source.isLanPc && expectedId != null) {
+                                check(deviceId != null && deviceId.equals(expectedId, ignoreCase = true)) {
+                                    "电脑设备标识不匹配，请重新确认地址"
+                                }
+                            }
                             ListResult(entries, deviceId = deviceId)
                         }
                     } catch (e: Exception) { ListResult(emptyList(), e.message ?: "目录无效") }

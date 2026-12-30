@@ -27,6 +27,7 @@ class SecurityStore(private val file: File, private val clock: () -> Long = Syst
     val status = current.asStateFlow()
     private var state: JSONObject? = null
     private var recovery: Pair<String, Long>? = null
+    private var lockedUntilMonotonicMs: Long = 0L
 
     internal fun hasDurableState() = file.isFile
 
@@ -63,6 +64,9 @@ class SecurityStore(private val file: File, private val clock: () -> Long = Syst
     private fun clampLockout(data: JSONObject, now: Long): Boolean {
         val until = data.getLong("until")
         val capped = minOf(until, now + MAX_BACKOFF_MS)
+        if (lockedUntilMonotonicMs > 0L) {
+            lockedUntilMonotonicMs = minOf(lockedUntilMonotonicMs, monotonic() + MAX_BACKOFF_MS)
+        }
         if (capped == until) return false
         commit(data.put("until", capped))
         return true
@@ -107,18 +111,26 @@ class SecurityStore(private val file: File, private val clock: () -> Long = Syst
     ): AuthResult {
         if (!data.getBoolean("configured")) return AuthResult.Invalid
         val now = clock()
+        val nowMono = monotonic()
         clampLockout(data, now)
         val until = data.getLong("until")
-        if (until > now) return AuthResult.LockedUntil(until)
+        val monoRemaining = (lockedUntilMonotonicMs - nowMono).coerceAtLeast(0L)
+        if (until > now || monoRemaining > 0L) {
+            val effectiveUntil = maxOf(until, now + monoRemaining)
+            return AuthResult.LockedUntil(effectiveUntil)
+        }
         val hash = data.getString(type + "Hash")
         if (!SecurityUtils.verifySecret(input, data.getString(type + "Salt"), hash)) {
             recovery = null
             val failures = (data.getInt("failures") + 1).coerceAtMost(20)
-            val next = if (failures < 3) 0 else now + minOf(1000L shl (failures - 3), MAX_BACKOFF_MS)
+            val backoffMs = if (failures < 3) 0L else minOf(1000L shl (failures - 3), MAX_BACKOFF_MS)
+            val next = if (backoffMs == 0L) 0L else now + backoffMs
+            lockedUntilMonotonicMs = if (backoffMs == 0L) 0L else nowMono + backoffMs
             commit(data.put("failures", failures).put("until", next))
             return if (next > 0) AuthResult.LockedUntil(next) else AuthResult.Invalid
         }
-        val needsUpgrade = !hash.startsWith(SecurityUtils.CURRENT_HASH_PREFIX)
+        lockedUntilMonotonicMs = 0L
+        val needsUpgrade = SecurityUtils.needsUpgrade(hash)
         val dirty = needsUpgrade || data.getInt("failures") != 0 || until != 0L
         if (needsUpgrade) setSecret(data, type, input)
         return success(data.put("failures", 0).put("until", 0), dirty)
@@ -154,6 +166,7 @@ class SecurityStore(private val file: File, private val clock: () -> Long = Syst
         val grant = recovery ?: return@run AuthResult.Invalid
         if (token != grant.first || monotonic() >= grant.second || !SecurityUtils.isValidFourDigitPin(newPin)) return@run AuthResult.Invalid
         recovery = null
+        lockedUntilMonotonicMs = 0L
         setSecret(data, "pin", newPin)
         commit(data.put("failures", 0).put("until", 0))
     }

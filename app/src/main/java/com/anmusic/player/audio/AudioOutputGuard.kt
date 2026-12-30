@@ -24,18 +24,17 @@ sealed interface PlaybackGate {
 }
 
 object AudioOutputGuard {
-    fun classify(types: List<Int>, allOutputTypes: List<Int> = emptyList()): OutputRoute {
+    fun classify(types: List<Int>, @Suppress("UNUSED_PARAMETER") allOutputTypes: List<Int> = emptyList()): OutputRoute {
         if (types.any { it == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER || it == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER_SAFE ||
                 it == AudioDeviceInfo.TYPE_BLE_SPEAKER }) return OutputRoute.SPEAKER
-        // A2DP alone can be a Bluetooth speaker.
-        if (AudioDeviceInfo.TYPE_BLUETOOTH_A2DP in types && AudioDeviceInfo.TYPE_BLUETOOTH_SCO !in allOutputTypes)
-            return OutputRoute.AMBIGUOUS_EXTERNAL
+        // Classic Bluetooth A2DP cannot prove private headset output (car stereos, Bluetooth
+        // speakers, and unrelated paired headsets can all expose SCO simultaneously).
         if (types.isNotEmpty() && types.all { it in privateTypes }) return OutputRoute.PRIVATE_HEADSET
         return OutputRoute.AMBIGUOUS_EXTERNAL
     }
     private val privateTypes = setOf(AudioDeviceInfo.TYPE_WIRED_HEADSET, AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
         AudioDeviceInfo.TYPE_USB_HEADSET, AudioDeviceInfo.TYPE_BLE_HEADSET, AudioDeviceInfo.TYPE_HEARING_AID,
-        AudioDeviceInfo.TYPE_BUILTIN_EARPIECE, AudioDeviceInfo.TYPE_BLUETOOTH_A2DP)
+        AudioDeviceInfo.TYPE_BUILTIN_EARPIECE)
 
     // API 26–32 before rendering: built-in outputs are always enumerated, even with a headset.
     internal fun classifyIdleOutputs(types: List<Int>, remote: Boolean): OutputRoute {

@@ -188,8 +188,27 @@ class BackendSecurityTest {
         assertEquals(AuthResult.Invalid, auth.verifyPin("0000"))
         assertTrue(JSONObject(file.readText()).getString("pinHash").startsWith("pbkdf2-sha256-v1:"))
         assertEquals(AuthResult.Committed, auth.verifyPin("2468"))
-        assertTrue(JSONObject(file.readText()).getString("pinHash").startsWith("pbkdf2-sha256-v2:"))
+        // Higher-cost V1 (600,000 iterations) must be preserved rather than downgraded to V2 (20,000).
+        assertTrue(JSONObject(file.readText()).getString("pinHash").startsWith("pbkdf2-sha256-v1:"))
         assertEquals(AuthResult.Committed, auth.verifyPin("2468"))
+    }
+
+    @Test fun forwardWallClockJumpCannotBypassInProcessMonotonicBackoff() = runBlocking {
+        val file = File(temp.newFolder(), "auth")
+        var wall = 1_000_000L
+        var mono = 500_000L
+        val store = SecurityStore(file, clock = { wall }, monotonic = { mono })
+        store.initialize(null, false)
+        assertEquals(AuthResult.Committed, store.enrollPin("0429", "q", "answer"))
+        repeat(2) { assertEquals(AuthResult.Invalid, store.verifyPin("0000")) }
+        assertTrue(store.verifyPin("0000") is AuthResult.LockedUntil)
+        // Jump wall clock ahead by 1 hour while monotonic clock only advanced 100ms.
+        wall += 3_600_000L
+        mono += 100L
+        assertTrue(store.verifyPin("0429") is AuthResult.LockedUntil)
+        // Once monotonic deadline passes, valid PIN succeeds.
+        mono += 1_000L
+        assertEquals(AuthResult.Committed, store.verifyPin("0429"))
     }
 
     @Test fun backwardClockJumpClampsInMemoryAndDurablyWithoutSlidingDeadline() = runBlocking {

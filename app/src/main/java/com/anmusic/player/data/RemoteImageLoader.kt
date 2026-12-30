@@ -23,8 +23,14 @@ import kotlin.coroutines.resume
 internal class RemoteImageLoader(
     private val scope: CoroutineScope,
     private val sources: () -> List<WebDavSource>,
-    private val sourceForAccess: (WebDavSource) -> WebDavSource
+    private val sourceForAccess: (WebDavSource) -> WebDavSource,
+    private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L }
 ) {
+    sealed interface BlockReason {
+        data object AuthFailed : BlockReason
+        data class RateLimited(val remainingSec: Long) : BlockReason
+    }
+
     private var cache: LruCache<String, Bitmap>? = null
     private fun createCache() = object : LruCache<String, Bitmap>(
         minOf(24 * 1024, (Runtime.getRuntime().maxMemory() / 1024 / 8).toInt())
@@ -34,7 +40,28 @@ internal class RemoteImageLoader(
     private val permits = Semaphore(3)
     private class Flight(val task: Deferred<Bitmap?>, var callers: Int = 0)
     private val flights = mutableMapOf<String, Flight>()
-    private val blockedSources = mutableSetOf<String>()
+    private val authBlockedSources = mutableSetOf<String>()
+    private val rateLimitedUntilMs = mutableMapOf<String, Long>()
+
+    private fun isBlockedLocked(sourceId: String): Boolean {
+        if (sourceId in authBlockedSources) return true
+        val until = rateLimitedUntilMs[sourceId] ?: return false
+        if (clockMs() < until) return true
+        rateLimitedUntilMs.remove(sourceId)
+        return false
+    }
+
+    fun blockReason(sourceId: String): BlockReason? = synchronized(flights) {
+        if (sourceId in authBlockedSources) return@synchronized BlockReason.AuthFailed
+        val until = rateLimitedUntilMs[sourceId] ?: return@synchronized null
+        val remainingMs = until - clockMs()
+        if (remainingMs <= 0L) {
+            rateLimitedUntilMs.remove(sourceId)
+            null
+        } else {
+            BlockReason.RateLimited(((remainingMs + 999L) / 1000L).coerceAtLeast(1L))
+        }
+    }
 
     suspend fun load(sourceId: String, fullUrl: String, maxDimensionPx: Int): Bitmap? {
         if (maxDimensionPx <= 0) return null
@@ -44,7 +71,7 @@ internal class RemoteImageLoader(
             val source = sources().singleOrNull { it.id == sourceId } ?: return null
             val url = scopedUrl(source, fullUrl) ?: return null
             cache?.get(key)?.let { return it }
-            if (sourceId in blockedSources) return null
+            if (isBlockedLocked(sourceId)) return null
             flights.getOrPut(key) {
                 Flight(scope.async(Dispatchers.IO, start = CoroutineStart.LAZY) {
                     try {
@@ -53,7 +80,7 @@ internal class RemoteImageLoader(
                             // blocked source's queue has been cancelled under this lock.
                             synchronized(flights) {
                                 ensureActive()
-                                if (sourceId in blockedSources) return@withPermit null
+                                if (isBlockedLocked(sourceId)) return@withPermit null
                             }
                             if (source !in sources()) return@withPermit null
                             val bytes = fetch(sourceForAccess(source), url) ?: return@withPermit null
@@ -94,7 +121,8 @@ internal class RemoteImageLoader(
     }
 
     fun evictSource(sourceId: String) = synchronized(flights) {
-        blockedSources.remove(sourceId)
+        authBlockedSources.remove(sourceId)
+        rateLimitedUntilMs.remove(sourceId)
         cache?.let { images ->
             images.snapshot().keys.filter { it.startsWith("$sourceId|") }.forEach(images::remove)
         }
@@ -113,9 +141,18 @@ internal class RemoteImageLoader(
             override fun onResponse(call: Call, response: Response) {
                 val bytes = try {
                     response.use {
-                        if (it.code == 401 || it.code == 429) synchronized(flights) {
+                        if (it.code == 401) synchronized(flights) {
                             // A cancelled response from before a key change must not block the new key.
-                            if (cont.isActive && blockedSources.add(source.id)) cancelFlights(source.id)
+                            if (cont.isActive && authBlockedSources.add(source.id)) cancelFlights(source.id)
+                        } else if (it.code == 429) synchronized(flights) {
+                            if (cont.isActive) {
+                                val retrySec = it.header("Retry-After")?.trim()?.toLongOrNull()
+                                    ?.coerceIn(1L, 300L) ?: DEFAULT_RATE_LIMIT_SEC
+                                val until = clockMs() + retrySec * 1000L
+                                val prev = rateLimitedUntilMs[source.id] ?: Long.MIN_VALUE
+                                if (until > prev) rateLimitedUntilMs[source.id] = until
+                                cancelFlights(source.id)
+                            }
                         }
                         val body = it.body
                         if (!it.isSuccessful || body == null || !cont.isActive) null
@@ -151,6 +188,7 @@ internal class RemoteImageLoader(
 
     companion object {
         internal const val MAX_IMAGE_BYTES = 20L * 1024 * 1024
+        internal const val DEFAULT_RATE_LIMIT_SEC = 30L
 
         internal suspend fun awaitImage(task: Deferred<Bitmap?>): Bitmap? = try {
             task.await()

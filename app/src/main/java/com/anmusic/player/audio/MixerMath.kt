@@ -46,12 +46,16 @@ object MixerMath {
      */
     fun applyGainWithSoftLimit(normalizedSample: Float, gain: Float): Float {
         val amplified = normalizedSample * gain
+        if (gain <= 1.0f) return amplified.coerceIn(-1f, 1f)
         val absVal = abs(amplified)
         if (absVal <= 0.85f) return amplified
         val sign = if (amplified >= 0f) 1f else -1f
         val excess = absVal - 0.85f
-        val compressed = 0.85f + 0.15f * tanh((excess / 0.15f).toDouble()).toFloat()
-        return (sign * compressed).coerceIn(-1f, 1f)
+        val limited = (sign * (0.85f + 0.15f * tanh((excess / 0.15f).toDouble()).toFloat())).coerceIn(-1f, 1f)
+        // Smoothly introduce soft-limiting above unity so crossing 100% never causes a sharp peak jump.
+        val blend = ((gain - 1.0f) / 0.15f).coerceIn(0f, 1f)
+        val linearClamped = amplified.coerceIn(-1f, 1f)
+        return (linearClamped * (1f - blend) + limited * blend).coerceIn(-1f, 1f)
     }
 
     /**
@@ -111,7 +115,8 @@ object MixerMath {
         allAudioTrackIds: Set<String>,
         soloTrackIds: Set<String>,
         playingTrackIds: Set<String>,
-        currentSoloPausedIds: Set<String>
+        currentSoloPausedIds: Set<String>,
+        globalPaused: Boolean = false
     ): SoloTransition {
         val validSoloPaused = currentSoloPausedIds.intersect(allAudioTrackIds)
         val audioPlaying = playingTrackIds.intersect(allAudioTrackIds)
@@ -119,13 +124,23 @@ object MixerMath {
         return if (nowSolo) {
             val toPause = audioPlaying.filter { it !in soloTrackIds }.toSet()
             val nextSoloPaused = (validSoloPaused + toPause) - toggledTrackId
-            val shouldResumeToggled = toggledTrackId in validSoloPaused ||
-                (toggledTrackId !in audioPlaying && toPause.isNotEmpty())
-            SoloTransition(
-                tracksToPause = toPause,
-                tracksToResume = if (shouldResumeToggled) setOf(toggledTrackId) else emptySet(),
-                nextSoloPausedIds = nextSoloPaused
-            )
+            if (globalPaused && audioPlaying.isEmpty()) {
+                val moveToGlobal = if (toggledTrackId in validSoloPaused) setOf(toggledTrackId) else emptySet()
+                SoloTransition(
+                    tracksToPause = emptySet(),
+                    tracksToResume = emptySet(),
+                    nextSoloPausedIds = nextSoloPaused,
+                    moveToGlobalPauseSnapshot = moveToGlobal
+                )
+            } else {
+                val shouldResumeToggled = toggledTrackId in validSoloPaused ||
+                    (toggledTrackId !in audioPlaying && toPause.isNotEmpty())
+                SoloTransition(
+                    tracksToPause = toPause,
+                    tracksToResume = if (shouldResumeToggled) setOf(toggledTrackId) else emptySet(),
+                    nextSoloPausedIds = nextSoloPaused
+                )
+            }
         } else if (soloTrackIds.isNotEmpty()) {
             val toPause = if (toggledTrackId in audioPlaying) setOf(toggledTrackId) else emptySet()
             SoloTransition(

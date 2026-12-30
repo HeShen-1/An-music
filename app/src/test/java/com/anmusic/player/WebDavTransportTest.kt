@@ -182,4 +182,28 @@ class WebDavTransportTest {
             withTimeout(1000) { job.cancelAndJoin() }
         } finally { finish.countDown(); http.stop(0) }
     }
+
+    @Test fun asyncUnsafeRedirectFailsWithIoErrorInsteadOfCrashingDispatcherThread() = runBlocking {
+        val http = server()
+        http.createContext("/") { ex ->
+            ex.responseHeaders.add("Location", "/music/#fragment")
+            ex.sendResponseHeaders(302, -1)
+            ex.close()
+        }
+        http.start()
+        val uncaught = mutableListOf<Throwable>()
+        val previous = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { _, e -> synchronized(uncaught) { uncaught.add(e) } }
+        try {
+            val src = source(url(http))
+            val listResult = WebDavClient.listDirectory(src, "/")
+            assertNotNull(listResult.errorMessage)
+            val loader = RemoteImageLoader(this, { listOf(src) }, { it })
+            assertNull(loader.load(src.id, "${src.baseUrl}/cover.jpg", 128))
+            assertTrue("Unexpected uncaught exception on OkHttp dispatcher: $uncaught", uncaught.isEmpty())
+        } finally {
+            Thread.setDefaultUncaughtExceptionHandler(previous)
+            http.stop(0)
+        }
+    }
 }

@@ -68,6 +68,11 @@ internal class DavMediaStream(
     private var position = 0L
     private var transferred = false
     private var retried = false
+    private var boundSourceId: String? = null
+    private var boundUrl: String? = null
+    private var entityTag: String? = null
+    private var lastModified: String? = null
+    private var knownTotalLength: Long? = null
 
     fun open(start: Long, length: Long, range: String? = null): Long {
         remaining = length
@@ -85,10 +90,32 @@ internal class DavMediaStream(
         return remaining
     }
 
+    private fun parseContentRange(header: String?): Triple<Long, Long, Long?>? {
+        val m = header?.let(CONTENT_RANGE_REGEX::matchEntire) ?: return null
+        val start = m.groupValues[1].toLongOrNull() ?: return null
+        val end = m.groupValues[2].toLongOrNull() ?: return null
+        val total = m.groupValues[3].takeIf { it != "*" }?.toLongOrNull()
+        if (end < start) return null
+        if (total != null && end >= total) return null
+        return Triple(start, end, total)
+    }
+
+    private fun strongEtag(header: String?): String? {
+        val trimmed = header?.trim() ?: return null
+        return trimmed.takeIf { it.length >= 2 && it.startsWith('"') && it.endsWith('"') }
+    }
+
     private fun connect(range: String?) {
         val (source, url) = DavTransport.resolveMedia(uri, sources())
+        if (retried && (source.id != boundSourceId || url.toString() != boundUrl)) {
+            throw IOException("网盘媒体来源已变更")
+        }
         val builder = Request.Builder().header("Accept-Encoding", "identity")
         if (range != null) builder.header("Range", range)
+        val validator = if (retried) entityTag ?: lastModified else null
+        if (validator != null && range != null) {
+            builder.header("If-Range", validator)
+        }
         val result = DavTransport.call(builder, resolve(source), url, listing = false, streaming = true).execute()
         response = result
         try {
@@ -98,12 +125,53 @@ internal class DavMediaStream(
                 return
             }
             if (!result.isSuccessful) throw IOException("WebDAV HTTP ${result.code}")
+            val body = result.body ?: throw EOFException()
+            val responseEtag = strongEtag(result.header("ETag"))
+            val responseLastMod = result.header("Last-Modified")?.trim()?.takeIf { it.isNotEmpty() }
+            var responseTotal: Long? = null
+            var deliveredLength: Long? = null
+            var hitResourceEnd = false
+
             if (result.code == 206) {
-                if (contentRange?.startsWith("bytes $position-") != true) {
-                    throw IOException("网盘返回了错误的音频范围")
+                val parsed = parseContentRange(contentRange)
+                    ?: throw IOException("网盘返回了错误的音频范围")
+                val (start, end, total) = parsed
+                if (start != position) throw IOException("网盘返回了错误的音频范围")
+                val span = end - start + 1
+                if (body.contentLength() >= 0 && body.contentLength() != span) {
+                    throw IOException("网盘返回了长度不匹配的音频范围")
+                }
+                deliveredLength = span
+                responseTotal = total
+                hitResourceEnd = total != null && end == total - 1
+            } else if (result.code == 200) {
+                if (retried && validator != null) {
+                    throw IOException("媒体文件已更新，无法续传")
+                }
+                if (body.contentLength() >= 0) {
+                    responseTotal = body.contentLength()
+                    hitResourceEnd = true
                 }
             }
-            val body = result.body ?: throw EOFException()
+
+            if (!retried) {
+                boundSourceId = source.id
+                boundUrl = url.toString()
+                entityTag = responseEtag
+                lastModified = responseLastMod
+                knownTotalLength = responseTotal
+            } else {
+                if (entityTag != null && responseEtag != entityTag) {
+                    throw IOException("媒体文件已更新，无法续传")
+                }
+                if (entityTag == null && lastModified != null && responseLastMod != lastModified) {
+                    throw IOException("媒体文件已更新，无法续传")
+                }
+                if (knownTotalLength != null && responseTotal != null && responseTotal != knownTotalLength) {
+                    throw IOException("媒体文件大小已变化，无法续传")
+                }
+            }
+
             val stream = body.byteStream()
             val skip = if (result.code == 200) position else 0L
             var left = skip
@@ -114,7 +182,17 @@ internal class DavMediaStream(
                     left--
                 }
             }
-            if (remaining < 0 && body.contentLength() >= 0) remaining = (body.contentLength() - skip).coerceAtLeast(0)
+            val available = when {
+                deliveredLength != null -> deliveredLength
+                body.contentLength() >= 0 -> (body.contentLength() - skip).coerceAtLeast(0)
+                else -> null
+            }
+            if (remaining < 0 && available != null) {
+                remaining = available
+            } else if (remaining > 0 && hitResourceEnd && available != null && available < remaining) {
+                // Bounded range legitimately reached EOF before requested length; clamp remaining.
+                remaining = available
+            }
             input = stream
         } catch (e: Exception) {
             close()
@@ -150,5 +228,9 @@ internal class DavMediaStream(
         input = null
         response?.close()
         response = null
+    }
+
+    private companion object {
+        val CONTENT_RANGE_REGEX = Regex("""^bytes (\d+)-(\d+)/(\d+|\*)$""")
     }
 }

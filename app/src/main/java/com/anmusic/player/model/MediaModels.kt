@@ -197,7 +197,8 @@ data class MixTrackSnapshot(
     val queueIndex: Int = 0,
     val wasPlaying: Boolean = true,
     val abLoop: AbLoopRange? = null,
-    val inPauseSnapshot: Boolean = false
+    val inPauseSnapshot: Boolean = false,
+    val pausedBySolo: Boolean = false
 )
 
 data class MixPreset(

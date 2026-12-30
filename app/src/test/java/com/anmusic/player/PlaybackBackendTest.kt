@@ -63,6 +63,22 @@ class PlaybackBackendTest {
         assertTrue(ledger.drain().isEmpty())
     }
 
+    @Test fun ledgerPreservesSessionAcrossCanonicalMigrationAndNeverDoubleCounts() {
+        val ledger = ListeningLedger()
+        // Track 1 starts under SAF URI, then scan migrates it to canonical MediaStore URI while Track 2 overlaps.
+        val t1Before = ListeningLedger.Occurrence("main", 1, "content://saf/1")
+        val t1After = ListeningLedger.Occurrence("main", 1, "content://media/1")
+        val t2 = ListeningLedger.Occurrence("overlay", 2, "content://media/1")
+        ledger.observe(0, 0, setOf(t1Before), setOf(t1Before))
+        ledger.observe(15_000, 15_000, setOf(t1After, t2), setOf(t1After, t2))
+        ledger.observe(31_000, 31_000, emptySet(), emptySet())
+        val deltas = ledger.drain()
+        assertEquals(0, deltas["content://saf/1"]?.playCountDelta ?: 0)
+        assertEquals(15_000L, deltas["content://saf/1"]?.listenMsDelta ?: 0L)
+        assertEquals(1, deltas["content://media/1"]?.playCountDelta)
+        assertEquals(16_000L, deltas["content://media/1"]?.listenMsDelta)
+    }
+
     @Test fun shortTransitionsPauseAndSilentIntervals() {
         val ledger = ListeningLedger()
         val a = ListeningLedger.Occurrence("p",1,"a")

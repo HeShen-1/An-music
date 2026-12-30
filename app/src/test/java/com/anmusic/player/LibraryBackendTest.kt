@@ -86,4 +86,38 @@ class LibraryBackendTest {
         assertEquals("/子目录/a+b.mp3",DavTransport.resolveMedia(uri,state.webDavSources).second.toUri().path)
         assertTrue(repo.update { it.copy(webDavSources=emptyList()) }.remoteMedia.isEmpty())
     }
+
+    @Test fun reconcileIdentityDoesNotMergeDistinctVisibleMediaWhenHistoricalSafAliasRemaps() {
+        val doc = "content://com.android.externalstorage.documents/document/primary%3AMusic%2Ftrack.mp3"
+        val a = "content://media/external/audio/media/101"
+        val b = "content://media/external/audio/media/202"
+        val initial = AppPersistenceRepository.PersistedState(
+            aliases = mapOf(doc to a),
+            playlists = listOf(Playlist(name = "Mix", mediaUris = listOf(a, b))),
+            mediaStats = mapOf(
+                a to MediaStat(a, playCount = 2, totalListenMs = 60_000L),
+                b to MediaStat(b, playCount = 7, totalListenMs = 210_000L)
+            ),
+            hiddenMediaUris = setOf(a),
+            favoriteUris = setOf(a)
+        )
+        // Current scan proves doc now points to B while both A and B remain visible.
+        val migrated = reconcileIdentity(initial, proven = mapOf(doc to b), visible = setOf(a, b))
+        assertEquals(mapOf(doc to b), migrated.aliases)
+        assertEquals(listOf(a, b), migrated.playlists.single().mediaUris)
+        assertEquals(2, migrated.mediaStats[a]?.playCount)
+        assertEquals(7, migrated.mediaStats[b]?.playCount)
+        assertEquals(setOf(a), migrated.hiddenMediaUris)
+        assertEquals(setOf(a), migrated.favoriteUris)
+
+        // Even when the historical edge was reversed (A -> doc), visible A and B must remain separate.
+        val reversed = reconcileIdentity(initial.copy(aliases = mapOf(a to doc)), proven = mapOf(doc to b), visible = setOf(a, b))
+        assertEquals(mapOf(doc to b), reversed.aliases)
+        assertEquals(listOf(a, b), reversed.playlists.single().mediaUris)
+
+        // When MediaStore permission temporarily disappears (only doc visible), historical equivalence is preserved.
+        val revoked = reconcileIdentity(initial, proven = emptyMap(), visible = setOf(doc))
+        assertEquals(mapOf(a to doc), revoked.aliases)
+        assertEquals(2, revoked.mediaStats[doc]?.playCount)
+    }
 }

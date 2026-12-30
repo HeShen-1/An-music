@@ -53,7 +53,7 @@ object StatsRecommender {
         val ranking = compareBy<LocalMediaItem>(
                 { statsByUri[it.uri]?.playCount ?: 0 },
                 { statsByUri[it.uri]?.totalListenMs ?: 0L },
-                { statsByUri[it.uri]?.lastPlayedAtMs ?: 0L }
+                { (statsByUri[it.uri]?.lastPlayedAtMs ?: 0L).coerceAtMost(nowMs) }
             )
         val sortedByLeast = pool.sortedWith(ranking)
         val tierSize = ((sortedByLeast.size * 3 + 4) / 5).coerceAtLeast(1)
@@ -63,8 +63,9 @@ object StatsRecommender {
         val weights = tier.map { item ->
             val st = statsByUri[item.uri]
             val plays = (st?.playCount ?: 0).coerceAtLeast(0)
-            val daysSince = if (st != null && st.lastPlayedAtMs > 0L) {
-                ((nowMs - st.lastPlayedAtMs).coerceAtLeast(0L) / 86_400_000.0).coerceAtMost(30.0)
+            val clampedLastPlayed = (st?.lastPlayedAtMs ?: 0L).coerceAtMost(nowMs)
+            val daysSince = if (clampedLastPlayed > 0L) {
+                ((nowMs - clampedLastPlayed).coerceAtLeast(0L) / 86_400_000.0).coerceAtMost(30.0)
             } else {
                 30.0
             }

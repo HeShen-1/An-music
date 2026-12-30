@@ -45,7 +45,7 @@ class V5BackendTest {
         assertEquals(PlaybackGuardState.Change.PAUSE, observe(null, speaker))
     }
 
-    @Test fun a2dpRequiresScoForPrivatePlaybackAndEachSpeakerOverlayStartsMuted() {
+    @Test fun a2dpStaysAmbiguousEvenWithScoAndEachSpeakerOverlayStartsMuted() {
         val a2dp = AudioDeviceInfo.TYPE_BLUETOOTH_A2DP
         val request = SpeakerRequest(1, setOf("one"))
         val route = AudioOutputGuard.classify(listOf(a2dp))
@@ -53,13 +53,16 @@ class V5BackendTest {
         assertEquals(PlaybackGate.BlockedHeadphonesOnly, AudioOutputGuard.gate(route, SpeakerGuardMode.HEADPHONES_ONLY, request))
         assertEquals(PlaybackGate.AllowedAutoMuted(request.trackIds), AudioOutputGuard.gate(route, SpeakerGuardMode.AUTO_MUTE, request))
         val outputs = listOf(a2dp, AudioDeviceInfo.TYPE_BLUETOOTH_SCO)
-        assertEquals(OutputRoute.PRIVATE_HEADSET, AudioOutputGuard.classify(listOf(a2dp), outputs))
+        // Presence of any SCO profile/device does not prove the active A2DP route is private.
+        assertEquals(OutputRoute.AMBIGUOUS_EXTERNAL, AudioOutputGuard.classify(listOf(a2dp), outputs))
         val legacy = PlaybackGuardState()
         for (report in listOf(null, a2dp, null)) {
             val selected = AudioOutputGuard.legacyRoute(listOfNotNull(report), outputs) { false }
-            assertEquals(OutputRoute.PRIVATE_HEADSET, selected)
+            assertEquals(OutputRoute.AMBIGUOUS_EXTERNAL, selected)
             assertEquals(PlaybackGuardState.Change.NONE, legacy.observe(selected, SpeakerGuardMode.AUTO_MUTE, request.trackIds))
         }
+        val bleOutputs = listOf(AudioDeviceInfo.TYPE_BLE_HEADSET)
+        assertEquals(OutputRoute.PRIVATE_HEADSET, AudioOutputGuard.classify(bleOutputs, bleOutputs))
         for (speaker in listOf(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, AudioDeviceInfo.TYPE_BUILTIN_SPEAKER_SAFE,
             AudioDeviceInfo.TYPE_BLE_SPEAKER)) {
             val guard = PlaybackGuardState()
@@ -302,7 +305,8 @@ class V5BackendTest {
             assertTrue(requests.isEmpty())
 
             val updated = repo.migrateLanPcEndpoint(first, peer).webDavSources
-            assertEquals(listOf("/shared/" to WebDavClient.basicAuthHeader("anmusic", "test-key")), requests)
+            // Pre-auth OPTIONS probe must happen without credentials before sending Basic auth.
+            assertEquals(listOf("/shared/" to null, "/shared/" to WebDavClient.basicAuthHeader("anmusic", "test-key")), requests)
             assertEquals(listOf(first.copy(baseUrl = peer.baseUrl, rootPath = peer.rootPath), second), updated)
             val reopened = AppPersistenceRepository(dir, credentials = store)
             assertEquals(updated, reopened.load().webDavSources)
@@ -315,27 +319,36 @@ class V5BackendTest {
 
     @Test fun failedMigrationRejectsWrongOrMalformedIdsAndHttpFailuresWithoutSaving() = runBlocking {
         val dir = temp.newFolder()
-        val repo = AppPersistenceRepository(dir)
-        val original = pc.copy(deviceId = "desktop-1")
-        repo.update { it.copy(webDavSources = listOf(original)) }
+        val key = KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
+        val store = EncryptedCredentialStore(temp.newFolder()) { key }
+        val repo = AppPersistenceRepository(dir, credentials = store)
+        val original = repo.update {
+            it.copy(webDavSources = listOf(pc.copy(deviceId = "desktop-1", password = "secret-key")))
+        }.webDavSources.single()
+        val authedPaths = mutableListOf<String>()
         serve({ ex ->
+            if (ex.requestHeaders.getFirst("Authorization") != null) authedPaths.add(ex.requestURI.path)
             when (ex.requestURI.path) {
                 "/wrong/" -> directory(ex, "desktop-2")
                 "/invalid/" -> directory(ex, "invalid/id")
-                "/legacy/" -> directory(ex, null)
+                "/missing/" -> directory(ex, null)
+                "/denied/" -> {
+                    if (ex.requestMethod == "OPTIONS") ex.responseHeaders.add("X-AnMusic-Device-Id", "desktop-1")
+                    ex.sendResponseHeaders(401, -1)
+                }
                 else -> ex.sendResponseHeaders(401, -1)
             }
         }) { target ->
             val peer = LanDiscoveredPeer("PC", "127.0.0.1", java.net.URI(target.baseUrl).port, deviceId = original.deviceId)
-            for (path in listOf("/wrong", "/invalid", "/denied")) {
+            for (path in listOf("/wrong", "/invalid", "/missing", "/denied")) {
                 val failure = runCatching { repo.migrateLanPcEndpoint(original, peer.copy(rootPath = path)) }.exceptionOrNull()
                 assertTrue(failure is IOException)
                 assertTrue(failure!!.message!!.contains(if (path == "/denied") "401" else "设备标识"))
                 assertEquals(original, repo.load().webDavSources.single())
-                assertEquals(original, AppPersistenceRepository(dir).load().webDavSources.single())
+                assertEquals(original, AppPersistenceRepository(dir, credentials = store).load().webDavSources.single())
             }
-            val legacy = repo.migrateLanPcEndpoint(original, peer.copy(rootPath = "/legacy"))
-            assertEquals(original.copy(baseUrl = peer.baseUrl, rootPath = "/legacy"), legacy.webDavSources.single())
+            // Wrong, malformed, or missing device IDs must NEVER receive Basic credentials.
+            assertEquals(listOf("/denied/"), authedPaths)
         }
     }
 
@@ -376,6 +389,11 @@ class V5BackendTest {
         val requests = AtomicInteger()
         serve({ ex ->
             requests.incrementAndGet()
+            if (ex.requestMethod == "OPTIONS") {
+                ex.responseHeaders.add("X-AnMusic-Device-Id", "A")
+                ex.sendResponseHeaders(401, -1)
+                return@serve
+            }
             ex.responseHeaders.add("Content-Range", "bytes 0-0/4")
             ex.sendResponseHeaders(206, 1)
             ex.responseBody.write(42)
@@ -393,7 +411,7 @@ class V5BackendTest {
                 val bytes = ByteArray(4)
                 playing.open(0, 4)
                 assertEquals(1, playing.read(bytes, 0, 4))
-                assertEquals(1, requests.get())
+                assertEquals(2, requests.get()) // 1 unauthenticated OPTIONS probe + 1 GET
 
                 val other = target.copy(id = "other", deviceId = "B", baseUrl = target.baseUrl + "/", password = "second")
                 repo.update { it.copy(webDavSources = it.webDavSources + other) }
@@ -409,7 +427,46 @@ class V5BackendTest {
                 assertNull(loader.load(original.id, "${original.baseUrl}/cover.jpg", 100))
                 assertEquals(message, assertThrows(IOException::class.java) { stream().use { it.open(0, 4) } }.message)
                 assertEquals(message, assertThrows(IOException::class.java) { playing.read(bytes, 1, 3) }.message)
-                assertEquals(1, requests.get())
+                assertEquals(2, requests.get())
+            }
+        }
+    }
+
+    @Test fun discoveredConflictingPeerBlocksOldCredentialsWithoutPersistingTrustChange() = runBlocking {
+        val requests = AtomicInteger()
+        serve({ ex ->
+            requests.incrementAndGet()
+            directory(ex, "B")
+        }) { target ->
+            val key = KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
+            val store = EncryptedCredentialStore(temp.newFolder()) { key }
+            val repo = AppPersistenceRepository(temp.newFolder(), credentials = store)
+            val original = repo.update {
+                it.copy(webDavSources = listOf(target.copy(deviceId = "A", password = "secret-a")))
+            }.webDavSources.single()
+            val port = java.net.URI(target.baseUrl).port
+            val conflictingPeer = LanDiscoveredPeer("Guest-PC", "127.0.0.1", port, deviceId = "B")
+            // Discovery sees device B at device A's saved address before user ever pairs B.
+            repo.updateDiscoveredLanPeers(listOf(conflictingPeer))
+            assertEquals(LanPairing.SUPERSEDED_MESSAGE, assertThrows(IOException::class.java) { repo.sourceForAccess(original) }.message)
+            assertEquals(LanPairing.SUPERSEDED_MESSAGE, repo.listDirectory(original, "/").errorMessage)
+            val loader = RemoteImageLoader(this, { listOf(original) }, repo::sourceForAccess)
+            assertNull(loader.load(original.id, "${original.baseUrl}/cover.jpg", 100))
+            assertEquals(0, requests.get())
+            // Transient discovery signal must not permanently rewrite persisted endpointSuperseded.
+            assertFalse(repo.load().webDavSources.single().endpointSuperseded)
+
+            // Even if discovery list is cleared, pre-auth OPTIONS probe rejects device B with 0 Basic headers sent.
+            repo.updateDiscoveredLanPeers(emptyList())
+            val authedRequests = AtomicInteger()
+            serve({ ex ->
+                if (ex.requestHeaders.getFirst("Authorization") != null) authedRequests.incrementAndGet()
+                directory(ex, "B")
+            }) { reassigned ->
+                val movedSource = original.copy(baseUrl = reassigned.baseUrl)
+                val result = WebDavClient.listDirectory(movedSource.copy(password = "secret-a"), "/")
+                assertTrue(result.errorMessage?.contains("设备标识") == true)
+                assertEquals(0, authedRequests.get())
             }
         }
     }
@@ -458,7 +515,8 @@ class V5BackendTest {
             assertThrows(IOException::class.java) { reopened.sourceForAccess(blocked) }
             assertEquals("first", reopened.sourceForAccess(active).password)
             assertNull(reopened.listDirectory(active, "/").errorMessage)
-            assertEquals(List(2) { WebDavClient.basicAuthHeader("anmusic", "first") }, requests)
+            val basic = WebDavClient.basicAuthHeader("anmusic", "first")
+            assertEquals(listOf(null, basic, null, basic), requests)
             assertEquals(migrated.webDavSources, AppPersistenceRepository(dir, credentials = store).load().webDavSources)
         }
     }
@@ -487,7 +545,7 @@ class V5BackendTest {
             }
             assertEquals(LanPairing.SUPERSEDED_MESSAGE, reconnect(blocked.baseUrl + "/"))
             assertNull(reconnect(target.baseUrl))
-            assertEquals(1, requests.get())
+            assertEquals(2, requests.get()) // 1 unauthenticated OPTIONS probe + 1 PROPFIND
             val saved = repo.load().webDavSources
             assertEquals(blocked.id, saved.first().id)
             assertFalse(saved.first().endpointSuperseded)
@@ -642,6 +700,77 @@ class V5BackendTest {
         }
     }
 
+    @Test fun streamingReconnectAbortsInsteadOfSplicingWhenEtagChangesOrIfRangeFails() = runBlocking {
+        // Case 1: Server ignores If-Range and serves a different ETag on reconnect -> must fail.
+        var reqCount = 0
+        val seenIfRanges = mutableListOf<String?>()
+        serve({ ex ->
+            reqCount++
+            seenIfRanges.add(ex.requestHeaders.getFirst("If-Range"))
+            if (reqCount == 1) {
+                ex.responseHeaders.add("ETag", "\"v1\"")
+                ex.responseHeaders.add("Content-Range", "bytes 0-1/4")
+                ex.sendResponseHeaders(206, 2)
+                ex.responseBody.write("AA".toByteArray())
+            } else {
+                ex.responseHeaders.add("ETag", "\"v2\"")
+                ex.responseHeaders.add("Content-Range", "bytes 2-3/4")
+                ex.sendResponseHeaders(206, 2)
+                ex.responseBody.write("BB".toByteArray())
+            }
+        }) { source ->
+            DavMediaStream(DavTransport.mediaUri(source.id, "/a.mp3"), { listOf(source) }, { it }).use { media ->
+                media.open(0, 4)
+                val buf = ByteArray(4)
+                assertEquals(2, media.read(buf, 0, 4))
+                assertThrows(IOException::class.java) { media.read(buf, 2, 2) }
+                assertEquals(listOf(null, "\"v1\""), seenIfRanges)
+            }
+        }
+
+        // Case 2: Bounded Range crossing EOF clamps remaining and finishes cleanly without 416.
+        var eofRequests = 0
+        serve({ ex ->
+            eofRequests++
+            ex.responseHeaders.add("Content-Range", "bytes 8-9/10")
+            ex.sendResponseHeaders(206, 2)
+            ex.responseBody.write("89".toByteArray())
+        }) { source ->
+            DavMediaStream(DavTransport.mediaUri(source.id, "/a.mp3"), { listOf(source) }, { it }).use { media ->
+                assertEquals(2L, media.open(8, 5))
+                val buf = ByteArray(5)
+                assertEquals(2, media.read(buf, 0, 5))
+                assertEquals("89", String(buf, 0, 2))
+                assertEquals(C.RESULT_END_OF_INPUT, media.read(buf, 2, 3))
+                assertEquals(1, eofRequests)
+            }
+        }
+    }
+
+    @Test fun imageRateLimit429RecoversAfterRetryAfterCooldownWhile401StaysBlocked() = runBlocking {
+        var nowMs = 1_000L
+        val calls = AtomicInteger()
+        serve({ ex ->
+            calls.incrementAndGet()
+            ex.responseHeaders.add("Retry-After", "5")
+            ex.sendResponseHeaders(429, -1)
+        }) { source ->
+            val loader = RemoteImageLoader(this, { listOf(source) }, { it }, clockMs = { nowMs })
+            assertNull(loader.load(source.id, "${source.baseUrl}/1.jpg", 100))
+            assertEquals(1, calls.get())
+            assertTrue(loader.blockReason(source.id) is RemoteImageLoader.BlockReason.RateLimited)
+            // Blocked during cooldown
+            nowMs += 4_000L
+            assertNull(loader.load(source.id, "${source.baseUrl}/2.jpg", 100))
+            assertEquals(1, calls.get())
+            // Automatically recovers once Retry-After expires
+            nowMs += 1_500L
+            assertNull(loader.blockReason(source.id))
+            assertNull(loader.load(source.id, "${source.baseUrl}/3.jpg", 100))
+            assertEquals(2, calls.get())
+        }
+    }
+
     @Test fun streamingRetriesAtMostOnceAndRejectsWrongResumeOffset() = runBlocking {
         for (wrongOffset in listOf(false, true)) {
             val calls = AtomicInteger()
@@ -673,10 +802,11 @@ class V5BackendTest {
         assertNull(legacy.deviceId)
         assertEquals("/", legacy.rootPath)
         assertThrows(IllegalArgumentException::class.java) { LanPairing.checkedRoot("/../unsafe") }
+        // Explicit invalid root values must be rejected consistently with UDP discovery instead of widening to "/".
         for (bad in listOf("/../unsafe".toByteArray(), "/%2e%2e".toByteArray(), byteArrayOf(-1))) {
-            val fallback = LanPairing.mdnsPeer(null, peer.host, peer.port, txt + ("root" to bad))
-            assertEquals("/", fallback.rootPath)
-            assertEquals("pc-3", fallback.deviceId)
+            assertThrows(Exception::class.java) {
+                LanPairing.mdnsPeer(null, peer.host, peer.port, txt + ("root" to bad))
+            }
         }
     }
 

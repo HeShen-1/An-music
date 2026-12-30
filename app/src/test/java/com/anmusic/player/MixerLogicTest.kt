@@ -152,6 +152,20 @@ class MixerLogicTest {
         )
         assertEquals(emptySet<String>(), disableWhilePaused.tracksToResume)
         assertEquals(setOf("overlay_1"), disableWhilePaused.moveToGlobalPauseSnapshot)
+
+        // Adding another Solo track while globally paused must NOT auto-start playback
+        val addSoloWhilePaused = MixerMath.resolveSoloTransition(
+            toggledTrackId = "overlay_1",
+            nowSolo = true,
+            allAudioTrackIds = all,
+            soloTrackIds = setOf("primary", "overlay_1"),
+            playingTrackIds = emptySet(),
+            currentSoloPausedIds = setOf("overlay_1"),
+            globalPaused = true
+        )
+        assertEquals(emptySet<String>(), addSoloWhilePaused.tracksToResume)
+        assertEquals(emptySet<String>(), addSoloWhilePaused.nextSoloPausedIds)
+        assertEquals(setOf("overlay_1"), addSoloWhilePaused.moveToGlobalPauseSnapshot)
     }
 
     @Test

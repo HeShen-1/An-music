@@ -141,39 +141,79 @@ class AppPersistenceRepository(private val storageDir: File, privateDir: File = 
         val chosen = (primary ?: previous ?: PersistedState()).let { base ->
             if (revision == null || !playbackFile.isFile) base else try {
                 val json = JSONObject(playbackFile.readText())
-                if (json.getString("revision") != revision) base else {
-                    val playback = fromJson(json)
-                    base.copy(mediaStats = playback.mediaStats, resumePositionsMs = playback.resumePositionsMs)
+                val rev = json.optString("revision", "")
+                if (rev != revision) base else {
+                    val statsObj = json.optJSONObject("mediaStats")
+                    val resumeObj = json.optJSONObject("resumePositionsMs")
+                    if (statsObj == null || resumeObj == null || !isValidPlaybackCheckpoint(statsObj, resumeObj)) {
+                        damaged.add(playbackFile)
+                        base
+                    } else {
+                        val playback = fromJson(json)
+                        base.copy(mediaStats = playback.mediaStats, resumePositionsMs = playback.resumePositionsMs)
+                    }
                 }
-            } catch (_: Exception) { base }
+            } catch (_: Exception) {
+                damaged.add(playbackFile)
+                base
+            }
         }
         security.initialize(primary?.settings, requiresSecurityStore || stateFile in damaged || (primary == null && backup.exists()) ||
             (primary != null && !primary.settings.pinConfigured && previous?.settings?.pinConfigured == true))
         val status = security.status.value
         val loaded = chosen.copy(settings = chosen.settings.copy(pinConfigured = status.configured,
             securityQuestion = status.question, pinHash = "", pinSalt = "", securityAnswerHash = "", securityAnswerSalt = ""))
+        var allCredentialsMigrated = true
         val sources = try {
             val migrated = loaded.webDavSources.map { source ->
-                try { secureSource(source) } catch (_: Exception) { source.copy(password = "", credentialRef = UUID.randomUUID().toString()) }
+                try {
+                    secureSource(source)
+                } catch (_: Exception) {
+                    allCredentialsMigrated = false
+                    // Keep the legacy disk copy untouched when Keystore write fails; block unauthenticated
+                    // fallback in memory until a retry succeeds or the user re-enters the password.
+                    source.copy(password = "", credentialRef = source.credentialRef ?: "unmigrated-${source.id}")
+                }
             }
-            for ((file, original) in listOf(stateFile to primary, backup to previous)) {
-                if (original == null) continue
-                if (file in legacyFiles && security.hasDurableState()) {
-                    val sanitized = original.webDavSources.map { old ->
-                        old.copy(password = "", credentialRef = migrated.find { it.id == old.id && it.baseUrl == old.baseUrl && it.rootPath == old.rootPath && it.username == old.username }?.credentialRef ?: old.credentialRef)
+            if (allCredentialsMigrated) {
+                for ((file, original) in listOf(stateFile to primary, backup to previous)) {
+                    if (original == null) continue
+                    if (file in legacyFiles && security.hasDurableState()) {
+                        val sanitized = original.webDavSources.map { old ->
+                            old.copy(password = "", credentialRef = migrated.find { it.id == old.id && it.baseUrl == old.baseUrl && it.rootPath == old.rootPath && it.username == old.username }?.credentialRef ?: old.credentialRef)
+                        }
+                        atomicWrite(file, toJson(original.copy(webDavSources = sanitized)).toString().toByteArray())
                     }
-                    atomicWrite(file, toJson(original.copy(webDavSources = sanitized)).toString().toByteArray())
                 }
             }
             migrated
-        } catch (_: Exception) { loaded.webDavSources.map { it.copy(password = "", credentialRef = it.credentialRef ?: it.id) } }
+        } catch (_: Exception) {
+            allCredentialsMigrated = false
+            loaded.webDavSources.map { it.copy(password = "", credentialRef = it.credentialRef ?: it.id) }
+        }
         if (security.hasDurableState()) damaged.filter(File::isFile).forEach { file ->
             runCatching { quarantine(file); damaged.remove(file) }
         }
         listOf("anmusic_state_v1.tmp", "anmusic_backup.tmp").forEach { File(storageDir, it).takeIf(File::isFile)?.delete() }
         storageDir.listFiles()?.filter { it.name.startsWith("anmusic_state_v1.json") && ".corrupt-" in it.name }?.forEach { runCatching { quarantine(it) } }
-        if (primary != null || previous != null) runCatching { credentials.prune(sources.mapNotNull { it.credentialRef }.toSet()) }
+        if (allCredentialsMigrated && (primary != null || previous != null)) runCatching { credentials.prune(sources.mapNotNull { it.credentialRef }.toSet()) }
         return publish(restoreLegacyRemoteRefs(loaded.copy(webDavSources = sources)))
+    }
+
+    private fun isValidPlaybackCheckpoint(statsObj: JSONObject, resumeObj: JSONObject): Boolean {
+        val statsKeys = statsObj.keys()
+        while (statsKeys.hasNext()) {
+            val entry = statsObj.optJSONObject(statsKeys.next()) ?: return false
+            if (entry.opt("playCount") !is Number ||
+                entry.opt("totalListenMs") !is Number ||
+                entry.opt("lastPlayedAtMs") !is Number
+            ) return false
+        }
+        val resumeKeys = resumeObj.keys()
+        while (resumeKeys.hasNext()) {
+            if (resumeObj.opt(resumeKeys.next()) !is Number) return false
+        }
+        return true
     }
 
     // Damaged legacy bytes may still contain passwords. Archive them encrypted before removing the original.
@@ -215,14 +255,22 @@ class AppPersistenceRepository(private val storageDir: File, privateDir: File = 
         if (source.password.isEmpty()) return source
         val ref = UUID.randomUUID().toString()
         credentials.put(ref, source.password)
+        check(credentials.get(ref) == source.password) { "凭据存储回读校验失败" }
         return source.copy(password = "", credentialRef = ref)
+    }
+
+    @Volatile private var discoveredLanPeers: List<LanDiscoveredPeer> = emptyList()
+
+    fun updateDiscoveredLanPeers(peers: List<LanDiscoveredPeer>) {
+        discoveredLanPeers = peers
     }
 
     fun sourceForAccess(source: WebDavSource): WebDavSource {
         val live = load().webDavSources.firstOrNull { it.id == source.id } ?: source
         // An old stream snapshot must stay blocked even after the PC has moved elsewhere.
         if (source.endpointSuperseded || live.endpointSuperseded ||
-            (live.isLanPc && live.baseUrl != source.baseUrl)
+            (live.isLanPc && live.baseUrl != source.baseUrl) ||
+            LanPairing.findConflictingPeer(live, discoveredLanPeers) != null
         ) throw java.io.IOException(LanPairing.SUPERSEDED_MESSAGE)
         return resolveCredential(source)
     }
@@ -313,7 +361,7 @@ class AppPersistenceRepository(private val storageDir: File, privateDir: File = 
         }
         val result = WebDavClient.listDirectory(access, moved.rootPath)
         result.errorMessage?.let { throw java.io.IOException(it) }
-        if (result.deviceId != null && result.deviceId != expectedId) {
+        if (result.deviceId == null || !result.deviceId.equals(expectedId, ignoreCase = true)) {
             throw java.io.IOException("电脑设备标识不匹配，请重新确认地址")
         }
         return mutate(playbackOnly = false, verifiedMove = moved) { state ->
@@ -606,6 +654,7 @@ class AppPersistenceRepository(private val storageDir: File, privateDir: File = 
                             .put("queueIndex", tr.queueIndex)
                             .put("wasPlaying", tr.wasPlaying)
                             .put("inPauseSnapshot", tr.inPauseSnapshot)
+                            .put("pausedBySolo", tr.pausedBySolo)
                             .put("a", tr.abLoop?.startMs).put("b", tr.abLoop?.endMs)
                     )
                 }
@@ -759,7 +808,10 @@ class AppPersistenceRepository(private val storageDir: File, privateDir: File = 
                                     fallbackTitle = t.optString("fallbackTitle", "未知音轨"),
                                     isPrimary = t.optBoolean("isPrimary", false),
                                     volumePercent = t.optInt("volumePercent", 100),
-                                    speed = t.optDouble("speed", 1.0).toFloat(),
+                                    speed = t.optDouble("speed", 1.0).let { raw ->
+                                        if (raw.isFinite()) raw.toFloat().coerceIn(com.anmusic.player.audio.MixerMath.MIN_SPEED, com.anmusic.player.audio.MixerMath.MAX_SPEED)
+                                        else 1.0f
+                                    },
                                     loopMode = runCatching {
                                         LoopMode.valueOf(t.optString("loopMode", LoopMode.ONE.name))
                                     }.getOrDefault(LoopMode.ONE),
@@ -772,6 +824,7 @@ class AppPersistenceRepository(private val storageDir: File, privateDir: File = 
                                     queueIndex = t.optInt("queueIndex", 0),
                                     wasPlaying = t.optBoolean("wasPlaying", true),
                                     inPauseSnapshot = t.optBoolean("inPauseSnapshot"),
+                                    pausedBySolo = t.optBoolean("pausedBySolo", false),
                                     abLoop = if (t.isNull("a")) null else AbLoopRange(
                                         t.getLong("a"), if (t.isNull("b")) null else t.getLong("b")
                                     )

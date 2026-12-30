@@ -21,7 +21,8 @@ internal data class SessionSnapshot(
     val videoBuffering: Boolean,
     val hasHealthyVideo: Boolean,
     val audioBuffering: Boolean,
-    val hasHealthyAudio: Boolean
+    val hasHealthyAudio: Boolean,
+    val canSkipPrimary: Boolean = false
 )
 
 internal fun MixerUiState.sessionSnapshot(): SessionSnapshot {
@@ -29,6 +30,7 @@ internal fun MixerUiState.sessionSnapshot(): SessionSnapshot {
     return SessionSnapshot(
         activeTrackCount, audibleAudioCount, anyMediaPlaying, hasPlayIntent, representativeTitle(this, audio),
         videoTrack.isAudible, videoTrack.isBuffering, videoTrack.media != null && videoTrack.errorMessage == null,
-        audio.any { it.isBuffering }, audio.any { it.errorMessage == null }
+        audio.any { it.isBuffering }, audio.any { it.errorMessage == null },
+        canSkipPrimary = (primaryTrack?.queue?.size ?: 0) > 1
     )
 }

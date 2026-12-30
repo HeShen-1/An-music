@@ -334,6 +334,12 @@ class LocalMediaScanner(private val context: Context) {
                 val parentPath = DocumentsContract.buildDocumentUriUsingTree(tree, parent).toString()
                 val children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, parent)
                 context.contentResolver.query(children, columns, null, null, null)?.use { cursor ->
+                    val extras = runCatching { cursor.extras }.getOrNull()
+                    if (extras?.getBoolean(DocumentsContract.EXTRA_LOADING, false) == true ||
+                        !extras?.getString(DocumentsContract.EXTRA_ERROR).isNullOrBlank()
+                    ) {
+                        status = SourceStatus.PARTIAL
+                    }
                     while (cursor.moveToNext()) {
                         coroutineContext.ensureActive()
                         val id = cursor.getString(0) ?: continue

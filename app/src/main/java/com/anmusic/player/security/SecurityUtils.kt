@@ -15,6 +15,10 @@ object SecurityUtils {
     private const val PBKDF2_V1_ITERATIONS = 600_000
     private const val PBKDF2_V2_ITERATIONS = 20_000
 
+    /** Upgrade only legacy plain SHA-256 records; never downgrade higher-iteration PBKDF2 V1 hashes. */
+    internal fun needsUpgrade(hash: String): Boolean =
+        !hash.startsWith(PBKDF2_V2_PREFIX) && !hash.startsWith(PBKDF2_V1_PREFIX)
+
     fun isValidFourDigitPin(pin: String): Boolean {
         return pin.length == 4 && pin.all { it in '0'..'9' }
     }

@@ -103,6 +103,7 @@ class TrackChannel(
     private companion object { val serials = java.util.concurrent.atomic.AtomicLong() }
     var occurrence = 0L
         private set
+    private var endedSession = false
     private var loopMessage: androidx.media3.exoplayer.PlayerMessage? = null
     val rendersAudio get() = player.isPlaying && player.currentTracks.isTypeSelected(C.TRACK_TYPE_AUDIO) && player.volume > 0f
 
@@ -190,7 +191,13 @@ class TrackChannel(
                 if (playbackState == Player.STATE_ENDED) {
                     val range = abLoop
                     if (range?.isActive == true && player.playWhenReady) player.seekTo(queueIndex, range.startMs)
-                    else onCompleted(currentMedia.uri)
+                    else {
+                        // Clear playWhenReady on audio tracks so seeking after natural completion
+                        // cannot auto-resume past guards/focus; video completion handles its own loop/pause.
+                        endedSession = true
+                        if (audioOnly) player.playWhenReady = false
+                        onCompleted(currentMedia.uri)
+                    }
                 }
                 onStateChanged()
             }
@@ -239,6 +246,7 @@ class TrackChannel(
         startPositionMs: Long = 0L
     ) {
         if (newQueue.isEmpty()) return
+        endedSession = false
         occurrence = serials.incrementAndGet()
         videoWidth = 0
         videoHeight = 0
@@ -263,6 +271,7 @@ class TrackChannel(
 
     fun switchToQueueIndex(index: Int, resumePosMs: Long = 0L) {
         if (index !in queue.indices) return
+        endedSession = false
         occurrence = serials.incrementAndGet()
         queueIndex = index
         currentMedia = queue[index]
@@ -273,14 +282,20 @@ class TrackChannel(
     }
 
     fun play() {
+        var restarted = false
         retryPlayback(player.playbackState, player.playerError != null,
             clearError = { errorMessage = null },
             restart = {
+                restarted = true
                 occurrence = serials.incrementAndGet()
                 player.seekTo(abLoop?.startMs ?: 0L)
             },
             prepare = { player.prepare() }
         )
+        if (endedSession) {
+            endedSession = false
+            if (!restarted) occurrence = serials.incrementAndGet()
+        }
         player.playWhenReady = true
         onStateChanged()
     }

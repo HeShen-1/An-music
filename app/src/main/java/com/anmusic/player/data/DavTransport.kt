@@ -17,6 +17,25 @@ internal object DavTransport {
         .addInterceptor { chain ->
             var request = chain.request()
             val policy = requireNotNull(request.tag(Policy::class.java))
+            if (policy.source.isLanPc) {
+                val expectedId = LanPairing.deviceId(policy.source.deviceId)
+                if (expectedId != null) {
+                    val probe = Request.Builder()
+                        .url(request.url)
+                        .method("OPTIONS", null)
+                        .build()
+                    chain.proceed(probe).use { probeResponse ->
+                        val ids = probeResponse.headers("X-AnMusic-Device-Id")
+                        if (ids.size > 1) throw IOException("电脑设备标识无效")
+                        val raw = ids.singleOrNull()
+                        val actualId = LanPairing.deviceId(raw)
+                        if (raw != null && actualId == null) throw IOException("电脑设备标识无效")
+                        if (actualId == null || !actualId.equals(expectedId, ignoreCase = true)) {
+                            throw IOException("电脑设备标识不匹配，请重新确认地址")
+                        }
+                    }
+                }
+            }
             var mayAuthorize = true
             var hops = 0
             while (true) {
@@ -26,12 +45,12 @@ internal object DavTransport {
                     if (++hops > 5) throw IOException("重定向次数过多")
                     val location = it.header("Location") ?: throw IOException("缺少重定向地址")
                     val next = request.url.resolve(location) ?: throw IOException("无效的重定向地址")
-                    requireSafeUrl(next)
+                    if (!isSafeUrl(next)) throw IOException("无效的重定向地址")
                     checkRedirect(request.url, next)
                     mayAuthorize = mayAuthorize && inScope(policy.source, next)
                     if (policy.listing && !inScope(policy.source, next)) throw IOException("目录重定向超出范围")
                     val builder = request.newBuilder().url(next).removeHeader("Authorization")
-                    request = (if (mayAuthorize) authorized(builder, policy.source, next) else builder).build()
+                    request = (if (mayAuthorize) authorizedOrIo(builder, policy.source, next) else builder).build()
                 }
             }
             @Suppress("UNREACHABLE_CODE")
@@ -46,9 +65,12 @@ internal object DavTransport {
         if (from.isHttps && !to.isHttps) throw IOException("禁止 HTTPS 降级")
     }
 
+    private fun isSafeUrl(url: HttpUrl): Boolean =
+        url.encodedUsername.isEmpty() && url.encodedPassword.isEmpty() && url.fragment == null &&
+            url.pathSegments.none { '/' in it || '\\' in it || it.any(Char::isISOControl) || it == "." || it == ".." }
+
     private fun requireSafeUrl(url: HttpUrl) {
-        require(url.encodedUsername.isEmpty() && url.encodedPassword.isEmpty() && url.fragment == null)
-        require(url.pathSegments.none { '/' in it || '\\' in it || it.any(Char::isISOControl) || it == "." || it == ".." })
+        require(isSafeUrl(url))
     }
 
     fun collection(base: String, path: String): HttpUrl {
@@ -89,6 +111,13 @@ internal object DavTransport {
         }
         return builder
     }
+
+    private fun authorizedOrIo(builder: Request.Builder, source: WebDavSource, url: HttpUrl): Request.Builder =
+        try {
+            authorized(builder, source, url)
+        } catch (e: IllegalArgumentException) {
+            throw IOException(e.message ?: "WebDAV 凭据无效", e)
+        }
 
     fun call(builder: Request.Builder, source: WebDavSource, url: HttpUrl, listing: Boolean, streaming: Boolean = false): Call {
         require(inScope(source, url)) { "WebDAV 地址超出范围或需要 HTTPS" }

@@ -6,8 +6,9 @@ import com.anmusic.player.data.StatsRecommender
 /** Monotonic wall time is charged to the previous rendering interval. Seek distance never enters the ledger. */
 internal class ListeningLedger {
     data class Occurrence(val trackId: String, val serial: Long, val uri: String)
+    private data class TrackKey(val trackId: String, val serial: Long)
     private class Session(var elapsed: Long = 0, var counted: Boolean = false)
-    private val sessions = mutableMapOf<Occurrence, Session>()
+    private val sessions = mutableMapOf<TrackKey, Session>()
     private var active = emptyMap<String, Session>()
     private var last: Long? = null
     private val pending = mutableMapOf<String, StatDelta>()
@@ -23,10 +24,13 @@ internal class ListeningLedger {
             val old = pending[uri]
             pending[uri] = StatDelta((old?.playCountDelta ?: 0) + if (count) 1 else 0, (old?.listenMsDelta ?: 0) + delta, wall)
         }
-        sessions.keys.retainAll(live)
+        val liveKeys = live.mapTo(hashSetOf()) { TrackKey(it.trackId, it.serial) }
+        sessions.keys.retainAll(liveKeys)
         val next = audible.groupBy { it.uri }.mapValues { (_, occurrences) ->
-            val session = occurrences.mapNotNull(sessions::get).maxByOrNull { it.elapsed } ?: Session()
-            occurrences.forEach { sessions[it] = session }
+            val existing = occurrences.mapNotNull { sessions[TrackKey(it.trackId, it.serial)] }
+            val session = existing.maxByOrNull { it.elapsed } ?: Session()
+            if (existing.any { it.counted }) session.counted = true
+            occurrences.forEach { sessions[TrackKey(it.trackId, it.serial)] = session }
             session
         }
         val ended = active.any { (uri, session) -> next[uri] !== session }
