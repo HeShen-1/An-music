@@ -188,6 +188,16 @@ internal fun shouldAutoStartLanDiscovery(
     userRequestedScan: Boolean
 ): Boolean = !hasSavedLanPcs || userRequestedScan
 
+internal class LanScanState {
+    var userRequestedScan by mutableStateOf(false)
+    var started by mutableStateOf(false)
+
+    fun stop() {
+        userRequestedScan = false
+        started = false
+    }
+}
+
 private fun normalizeDeviceId(deviceId: String?): String? =
     deviceId?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() }
 
@@ -210,6 +220,15 @@ internal fun findMatchingLanSource(
             src.baseUrl.trimEnd('/').lowercase(Locale.ROOT) == peerBase
         }
     }
+}
+
+internal data class LanEndpointChange(val source: WebDavSource, val peer: LanDiscoveredPeer)
+
+internal fun lanEndpointChange(source: WebDavSource, peer: LanDiscoveredPeer): LanEndpointChange? {
+    val id = normalizeDeviceId(source.deviceId) ?: return null
+    if (!source.isLanPc || id != normalizeDeviceId(peer.deviceId) ||
+        source.baseUrl.trimEnd('/').equals(peer.baseUrl, ignoreCase = true)) return null
+    return LanEndpointChange(source, peer)
 }
 
 internal fun isLanSourceOnline(
@@ -521,6 +540,7 @@ fun LibraryScreen(
     onStartLanDiscovery: () -> Unit,
     onStopLanDiscovery: () -> Unit,
     onRefreshLanDiscovery: () -> Unit,
+    onMigrateLanPcEndpoint: suspend (WebDavSource, LanDiscoveredPeer) -> String?,
     onConnectLanPc: suspend (String, String, String, String, String?, String?) -> String?,
     onUpdateWebDavPassword: suspend (String, String) -> String?,
     onLoadRemoteImage: suspend (String, String, Int) -> Bitmap?,
@@ -1552,6 +1572,7 @@ fun LibraryScreen(
                         onStopLanDiscovery = onStopLanDiscovery,
                         onRefreshLanDiscovery = onRefreshLanDiscovery,
                         onOpenSource = onOpenWebDavSource,
+                        onMigrateLanPcEndpoint = onMigrateLanPcEndpoint,
                         onOpenLanPair = { showLanPairDialog = true },
                         onConnectDiscoveredPeer = { peer ->
                             lanKeyConnectTarget = LanKeyConnectTarget(
@@ -2319,10 +2340,13 @@ private fun WebDavSourceDialog(
     LaunchedEffect(original) { missingPassword = original?.let { credentialNeedsEntry(it) } == true }
 
     fun validate(): WebDavSource? {
-        val draft = WebDavSource(draftId, name.trim().ifBlank { "WebDAV" }, baseUrl.trim().trimEnd('/'),
-            username.trim(), password, rootPath.trim().ifBlank { "/" },
+        val address = baseUrl.trim().trimEnd('/')
+        val root = rootPath.trim().ifBlank { "/" }
+        val draft = WebDavSource(draftId, name.trim().ifBlank { "WebDAV" }, address,
+            username.trim(), password, root,
             allowInsecureHttp = usesHttp && allowInsecure, credentialRef = original?.credentialRef,
-            isLanPc = original?.isLanPc == true)
+            isLanPc = original?.isLanPc == true,
+            deviceId = original?.takeIf { it.baseUrl == address && it.rootPath == root }?.deviceId)
         addressError = if (usesHttp && !allowInsecure) "请明确允许 HTTP 后再继续"
             else runCatching { WebDavClient.validateSource(draft.copy(rootPath = "/")) }.exceptionOrNull()
                 ?.let { "请输入有效的 WebDAV 地址（协议、主机、端口与路径）" }
@@ -2397,6 +2421,7 @@ private fun RemoteSourceListContent(
     onOpenSource: (String) -> Unit,
     onOpenLanPair: () -> Unit,
     onConnectDiscoveredPeer: (LanDiscoveredPeer) -> Unit,
+    onMigrateLanPcEndpoint: suspend (WebDavSource, LanDiscoveredPeer) -> String?,
     onUpdateKey: (WebDavSource) -> Unit,
     onAddCloudSource: () -> Unit,
     onEditSource: (WebDavSource) -> Unit,
@@ -2406,26 +2431,25 @@ private fun RemoteSourceListContent(
     val lifecycleOwner = LocalLifecycleOwner.current
     val partitionedSources = remember(sources) { partitionRemoteSources(sources) }
     val hasSavedLanPcs = partitionedSources.lanPcs.isNotEmpty()
-    var userRequestedScan by remember { mutableStateOf(false) }
-    var discoveryStarted by remember { mutableStateOf(false) }
+    val scan = remember { LanScanState() }
+    var pendingChange by remember { mutableStateOf<LanEndpointChange?>(null) }
 
     val latestStartDiscovery by rememberUpdatedState(onStartLanDiscovery)
     val latestStopDiscovery by rememberUpdatedState(onStopLanDiscovery)
     val latestHasSavedLanPcs by rememberUpdatedState(hasSavedLanPcs)
-    val latestUserRequestedScan by rememberUpdatedState(userRequestedScan)
 
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_START -> {
-                    if (shouldAutoStartLanDiscovery(latestHasSavedLanPcs, latestUserRequestedScan)) {
+                    if (shouldAutoStartLanDiscovery(latestHasSavedLanPcs, scan.userRequestedScan)) {
                         latestStartDiscovery()
-                        discoveryStarted = true
+                        scan.started = true
                     }
                 }
                 Lifecycle.Event.ON_STOP -> {
                     latestStopDiscovery()
-                    discoveryStarted = false
+                    scan.stop()
                 }
                 else -> Unit
             }
@@ -2434,30 +2458,34 @@ private fun RemoteSourceListContent(
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
             latestStopDiscovery()
-            discoveryStarted = false
+            scan.stop()
         }
     }
 
     LaunchedEffect(hasSavedLanPcs) {
-        if (!hasSavedLanPcs && !discoveryStarted &&
+        if (!hasSavedLanPcs && !scan.started &&
             lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
         ) {
             latestStartDiscovery()
-            discoveryStarted = true
+            scan.started = true
         }
     }
 
     fun triggerManualScan() {
-        userRequestedScan = true
-        if (discoveryStarted) {
+        scan.userRequestedScan = true
+        if (scan.started) {
             onRefreshLanDiscovery()
         } else {
             onStartLanDiscovery()
-            discoveryStarted = true
+            scan.started = true
         }
     }
 
-    val showDiscoverySection = shouldAutoStartLanDiscovery(hasSavedLanPcs, userRequestedScan)
+    pendingChange?.let { change ->
+        LanEndpointChangeDialog(change, onMigrateLanPcEndpoint) { pendingChange = null }
+    }
+
+    val showDiscoverySection = shouldAutoStartLanDiscovery(hasSavedLanPcs, scan.userRequestedScan)
     val largeFont = LocalDensity.current.fontScale >= 1.35f
 
     LazyColumn(
@@ -2534,10 +2562,12 @@ private fun RemoteSourceListContent(
             }
             items(partitionedSources.lanPcs, key = { "lan_saved:${it.id}" }) { src ->
                 val isOnline = showDiscoverySection && isLanSourceOnline(src, discoveredPeers)
+                val change = if (isOnline) discoveredPeers.firstNotNullOfOrNull { lanEndpointChange(src, it) } else null
                 SavedLanPcRow(
                     source = src,
                     isOnline = isOnline,
-                    onOpen = { onOpenSource(src.id) },
+                    addressChanged = change != null,
+                    onOpen = { if (change != null) pendingChange = change else onOpenSource(src.id) },
                     onUpdateKey = { onUpdateKey(src) },
                     onEdit = { onEditSource(src) },
                     onDelete = { onDeleteSource(src) }
@@ -2584,6 +2614,7 @@ private fun RemoteSourceListContent(
                 }
                 items(discoveredPeers, key = { "lan_peer:${it.addressKey}" }) { peer ->
                     val savedMatch = findMatchingLanSource(peer, partitionedSources.lanPcs)
+                    val change = savedMatch?.let { lanEndpointChange(it, peer) }
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -2591,10 +2622,17 @@ private fun RemoteSourceListContent(
                             .clip(RoundedCornerShape(10.dp))
                             .clickable(
                                 role = Role.Button,
-                                onClickLabel = if (savedMatch != null) "打开局域网电脑 ${peer.name}" else "连接局域网电脑 ${peer.name}"
+                                onClickLabel = when {
+                                    change != null -> "确认更新电脑地址"
+                                    savedMatch != null -> "打开局域网电脑 ${peer.name}"
+                                    else -> "连接局域网电脑 ${peer.name}"
+                                }
                             ) {
-                                if (savedMatch != null) onOpenSource(savedMatch.id)
-                                else onConnectDiscoveredPeer(peer)
+                                when {
+                                    change != null -> pendingChange = change
+                                    savedMatch != null -> onOpenSource(savedMatch.id)
+                                    else -> onConnectDiscoveredPeer(peer)
+                                }
                             }
                             .padding(vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically
@@ -2633,7 +2671,11 @@ private fun RemoteSourceListContent(
                         }
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = if (savedMatch != null) "已保存" else "连接",
+                            text = when {
+                                change != null -> "地址已变更"
+                                savedMatch != null -> "已保存"
+                                else -> "连接"
+                            },
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = if (savedMatch != null) FontWeight.Normal else FontWeight.SemiBold,
                             color = if (savedMatch != null) colors.textSecondary else colors.accent,
@@ -3154,9 +3196,47 @@ private fun RemoteDirectoryBrowserContent(
 }
 
 @Composable
+private fun LanEndpointChangeDialog(
+    change: LanEndpointChange,
+    onMigrate: suspend (WebDavSource, LanDiscoveredPeer) -> String?,
+    onDismiss: () -> Unit
+) {
+    val (source, peer) = change
+    val scope = rememberCoroutineScope()
+    var busy by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    AlertDialog(
+        onDismissRequest = { if (!busy) onDismiss() },
+        title = { Text("确认更新电脑地址") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                Text("发现已保存电脑「${source.name}」的新局域网地址：\n原地址：${source.baseUrl}\n新地址：${peer.baseUrl}\n\n确认更新地址并沿用已保存密钥连接？")
+                if (busy) Text("正在验证连接…")
+                error?.let { Text(it, color = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }) }
+            }
+        },
+        confirmButton = {
+            TextButton(enabled = !busy, onClick = {
+                busy = true
+                error = null
+                scope.launch {
+                    try {
+                        error = onMigrate(source, peer)
+                        if (error == null) onDismiss()
+                    } finally { busy = false }
+                }
+            }) { Text("确认更新并连接") }
+        },
+        dismissButton = { TextButton(enabled = !busy, onClick = onDismiss) { Text("取消") } }
+    )
+}
+
+@Composable
 private fun SavedLanPcRow(
     source: WebDavSource,
     isOnline: Boolean,
+    addressChanged: Boolean,
     onOpen: () -> Unit,
     onUpdateKey: () -> Unit,
     onEdit: () -> Unit,
@@ -3169,7 +3249,7 @@ private fun SavedLanPcRow(
         modifier = Modifier
             .fillMaxWidth()
             .sizeIn(minHeight = 56.dp)
-            .clickable(role = Role.Button, onClickLabel = "打开局域网电脑 ${source.name}", onClick = onOpen)
+            .clickable(role = Role.Button, onClickLabel = if (addressChanged) "确认更新电脑地址" else "打开局域网电脑 ${source.name}", onClick = onOpen)
             .padding(vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -3209,7 +3289,7 @@ private fun SavedLanPcRow(
                     )
                     Spacer(modifier = Modifier.width(4.dp))
                     Text(
-                        text = "在线",
+                        text = if (addressChanged) "地址已变更 · 点此更新" else "在线",
                         style = MaterialTheme.typography.labelSmall,
                         color = colors.textPrimary,
                         maxLines = 1

@@ -379,6 +379,7 @@ fun AnMusicRoot(
                     onStopLanDiscovery = viewModel::stopLanDiscovery,
                     onRefreshLanDiscovery = viewModel::refreshLanDiscovery,
                     onConnectLanPc = viewModel::connectLanPc,
+                    onMigrateLanPcEndpoint = viewModel::migrateLanPcEndpoint,
                     onUpdateWebDavPassword = viewModel::updateWebDavPassword,
                     onLoadRemoteImage = viewModel::loadRemoteImage
                 )

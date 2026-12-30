@@ -12,6 +12,8 @@ import com.anmusic.player.ui.components.MAX_OVERLAY_TRACKS
 import com.anmusic.player.ui.components.isAuthErrorMessage
 import com.anmusic.player.ui.components.planOverlayBatch
 import com.anmusic.player.ui.screens.LanPairFormState
+import com.anmusic.player.ui.screens.LanScanState
+import com.anmusic.player.ui.screens.lanEndpointChange
 import com.anmusic.player.ui.screens.buildTrackRoleBadges
 import com.anmusic.player.ui.screens.findMatchingLanSource
 import com.anmusic.player.ui.screens.isLanSourceOnline
@@ -93,6 +95,17 @@ class V5FrontendUiTest {
     }
 
     @Test
+    fun stoppingManualScanRequiresAnotherTapWhenSavedPcsExist() {
+        val scan = LanScanState()
+        scan.userRequestedScan = true
+        scan.started = true
+        scan.stop()
+        assertFalse(scan.started)
+        assertFalse(shouldAutoStartLanDiscovery(true, scan.userRequestedScan))
+        assertTrue(shouldAutoStartLanDiscovery(false, scan.userRequestedScan))
+    }
+
+    @Test
     fun lanMatchingPrefersDeviceIdEvenWhenIpOrPortChanged() {
         val deviceA = "a1b2c3d4e5f60718293a4b5c6d7e8f90"
         val deviceB = "0f9e8d7c6b5a4938271605f4e3d2c1b0"
@@ -129,7 +142,15 @@ class V5FrontendUiTest {
             port = 9999,
             deviceId = deviceA.uppercase()
         )
-        assertEquals("lan-a", findMatchingLanSource(movedPeerA, sources)?.id)
+        val match = requireNotNull(findMatchingLanSource(movedPeerA, sources))
+        assertEquals("lan-a", match.id)
+        val change = requireNotNull(lanEndpointChange(match, movedPeerA))
+        assertEquals("http://192.168.1.10:9836", change.source.baseUrl)
+        assertEquals("http://192.168.1.88:9999", change.peer.baseUrl)
+        assertEquals(savedPcA, sources[1])
+        val sameAddress = movedPeerA.copy(host = "192.168.1.10", port = 9836)
+        assertEquals(savedPcA, findMatchingLanSource(sameAddress, sources))
+        assertNull(lanEndpointChange(match, sameAddress))
         assertTrue(isLanSourceOnline(savedPcA, listOf(movedPeerA)))
         assertFalse(isLanSourceOnline(cloudDrive, listOf(movedPeerA)))
 
@@ -141,6 +162,7 @@ class V5FrontendUiTest {
             deviceId = deviceB
         )
         assertNull(findMatchingLanSource(differentPcOnOldIp, sources))
+        assertNull(lanEndpointChange(savedPcA, differentPcOnOldIp))
         assertFalse(isLanSourceOnline(savedPcA, listOf(differentPcOnOldIp)))
 
         // Legacy peer without deviceId falls back to normalized baseUrl

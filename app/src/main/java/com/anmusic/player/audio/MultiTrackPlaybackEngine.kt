@@ -830,12 +830,17 @@ class MultiTrackPlaybackEngine(
     // ==================== GLOBAL PAUSE / RESUME ====================
 
     internal fun onServiceDestroyed() {
-        pauseAll()
+        // Service shutdown can follow a failed start. Keep the failure visible until acknowledged.
+        pauseChannels()
         foreground.destroyed()
     }
 
     fun pauseAll() {
         dismissSpeakerRequest()
+        pauseChannels()
+    }
+
+    private fun pauseChannels() {
         val playingIds = captureAllPlayingIds() + waiting
         if (playingIds.isNotEmpty() || globalPauseSnapshot == null) globalPauseSnapshot = playingIds
         foreground.interrupted(playingIds, transient = false)

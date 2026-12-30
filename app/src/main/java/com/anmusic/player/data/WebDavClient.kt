@@ -54,7 +54,10 @@ object WebDavClient {
                             val entries = parse(source, it.request.url, data.byteStream(), data.contentType()?.charset()?.name()) {
                                 check(cont.isActive && System.nanoTime() - startedAt < 25_000_000_000L) { "目录请求已取消或超时" }
                             }
-                            ListResult(entries, deviceId = LanPairing.deviceId(it.header("X-AnMusic-Device-Id")))
+                            val ids = it.headers("X-AnMusic-Device-Id")
+                            val deviceId = LanPairing.deviceId(ids.singleOrNull())
+                            check(!source.isLanPc || ids.isEmpty() || deviceId != null) { "电脑设备标识无效" }
+                            ListResult(entries, deviceId = deviceId)
                         }
                     } catch (e: Exception) { ListResult(emptyList(), e.message ?: "目录无效") }
                     cont.resume(result)
