@@ -1,5 +1,6 @@
 package com.anmusic.player
 
+import android.app.Notification
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import androidx.media3.common.C
@@ -211,5 +212,44 @@ class PlaybackBackendTest {
         assertEquals(listOf("clear", "restart", "prepare"), actions(Player.STATE_ENDED, true))
         assertTrue(actions(Player.STATE_BUFFERING, false).isEmpty())
         assertTrue(actions(Player.STATE_READY, false).isEmpty())
+    }
+
+    @Test fun activePlaybackNotificationSanitizesDeleteIntentAndOngoingFlag() {
+        var cleared = false
+        var updatedFlags = Notification.FLAG_FOREGROUND_SERVICE or Notification.FLAG_ONLY_ALERT_ONCE
+        sanitizeMediaNotification(
+            playWhenReady = true,
+            flags = updatedFlags,
+            clearDeleteIntent = { cleared = true },
+            setFlags = { updatedFlags = it }
+        )
+        assertTrue(cleared)
+        assertTrue((updatedFlags and Notification.FLAG_ONGOING_EVENT) != 0)
+        assertTrue((updatedFlags and Notification.FLAG_FOREGROUND_SERVICE) != 0)
+
+        var pausedCleared = false
+        var pausedFlags = Notification.FLAG_ONLY_ALERT_ONCE
+        sanitizeMediaNotification(
+            playWhenReady = false,
+            flags = pausedFlags,
+            clearDeleteIntent = { pausedCleared = true },
+            setFlags = { pausedFlags = it }
+        )
+        assertFalse(pausedCleared)
+        assertEquals(Notification.FLAG_ONLY_ALERT_ONCE, pausedFlags)
+    }
+
+    @Test fun preparePlaybackTitleRespectsPrivacyMaskAndStopPausesWithoutRelease() {
+        assertEquals("AnMusic", resolvePreparePlaybackTitle(AppPersistenceRepository.PrivacyMask(false, "Hidden")))
+        assertEquals("专注白噪音", resolvePreparePlaybackTitle(AppPersistenceRepository.PrivacyMask(true, "   ")))
+        assertEquals("夜听雨声", resolvePreparePlaybackTitle(AppPersistenceRepository.PrivacyMask(true, "  夜听雨声  ")))
+
+        val steps = mutableListOf<String>()
+        handleSessionStop(
+            pauseAll = { steps += "pauseAll" },
+            stopForeground = { steps += "stopForeground" },
+            stopSelf = { steps += "stopSelf" }
+        )
+        assertEquals(listOf("pauseAll", "stopForeground", "stopSelf"), steps)
     }
 }

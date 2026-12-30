@@ -5,17 +5,22 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Intent
+import android.os.Bundle
 import android.os.Looper
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Player
 import androidx.media3.common.SimpleBasePlayer
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.session.CommandButton
+import androidx.media3.session.DefaultMediaNotificationProvider
+import androidx.media3.session.MediaNotification
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
 import com.anmusic.player.AnMusicApp
 import com.anmusic.player.MainActivity
 import com.anmusic.player.data.AppPersistenceRepository
+import com.google.common.collect.ImmutableList
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
 import kotlinx.coroutines.CoroutineScope
@@ -26,6 +31,31 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
+internal inline fun sanitizeMediaNotification(
+    playWhenReady: Boolean,
+    flags: Int,
+    clearDeleteIntent: () -> Unit,
+    setFlags: (Int) -> Unit
+) {
+    if (playWhenReady) {
+        clearDeleteIntent()
+        setFlags(flags or Notification.FLAG_ONGOING_EVENT)
+    }
+}
+
+internal fun resolvePreparePlaybackTitle(mask: AppPersistenceRepository.PrivacyMask): String =
+    if (mask.enabled) mask.title.trim().ifBlank { "专注白噪音" } else "AnMusic"
+
+internal inline fun handleSessionStop(
+    pauseAll: () -> Unit,
+    stopForeground: () -> Unit,
+    stopSelf: () -> Unit
+) {
+    pauseAll()
+    stopForeground()
+    stopSelf()
+}
+
 /**
  * Media3 MediaSessionService backing background playback, lockscreen controls,
  * notification media card, Bluetooth headset buttons, and lockscreen privacy masking.
@@ -35,6 +65,7 @@ class PlaybackForegroundService : MediaSessionService() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var mediaSession: MediaSession? = null
+    private var sessionContentIntent: PendingIntent? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -45,8 +76,11 @@ class PlaybackForegroundService : MediaSessionService() {
             engine = engine,
             persistence = app.persistenceRepository
         ) {
-            engine.release()
-            stopSelf()
+            handleSessionStop(
+                pauseAll = engine::pauseAll,
+                stopForeground = { stopForeground(STOP_FOREGROUND_REMOVE) },
+                stopSelf = ::stopSelf
+            )
         }
 
         val launchIntent = Intent(this, MainActivity::class.java).apply {
@@ -58,6 +92,56 @@ class PlaybackForegroundService : MediaSessionService() {
             launchIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
+        sessionContentIntent = sessionActivity
+
+        val baseProvider = DefaultMediaNotificationProvider(this)
+        setMediaNotificationProvider(object : MediaNotification.Provider {
+            private fun sanitize(
+                session: MediaSession,
+                mediaNotification: MediaNotification
+            ): MediaNotification {
+                // OEM SystemUIs (e.g. MIUI/HyperOS) may cancel a MediaStyle shade row with
+                // REASON_CANCEL while migrating/updating the player card. Suppress deleteIntent
+                // and keep FLAG_ONGOING_EVENT while playback is active so that cancel cannot
+                // dispatch a spurious KEYCODE_MEDIA_STOP.
+                sanitizeMediaNotification(
+                    playWhenReady = session.player.playWhenReady,
+                    flags = mediaNotification.notification.flags,
+                    clearDeleteIntent = { mediaNotification.notification.deleteIntent = null },
+                    setFlags = { mediaNotification.notification.flags = it }
+                )
+                return mediaNotification
+            }
+
+            override fun createNotification(
+                mediaSession: MediaSession,
+                customLayout: ImmutableList<CommandButton>,
+                actionFactory: MediaNotification.ActionFactory,
+                onNotificationChangedCallback: MediaNotification.Provider.Callback
+            ): MediaNotification {
+                val wrappedCallback = MediaNotification.Provider.Callback { updated ->
+                    onNotificationChangedCallback.onNotificationChanged(sanitize(mediaSession, updated))
+                }
+                return sanitize(
+                    mediaSession,
+                    baseProvider.createNotification(
+                        mediaSession,
+                        customLayout,
+                        actionFactory,
+                        wrappedCallback
+                    )
+                )
+            }
+
+            override fun handleCustomCommand(
+                session: MediaSession,
+                action: String,
+                extras: Bundle
+            ): Boolean = baseProvider.handleCustomCommand(session, action, extras)
+
+            override fun getNotificationChannelInfo(): MediaNotification.Provider.NotificationChannelInfo =
+                baseProvider.notificationChannelInfo
+        })
 
         mediaSession = MediaSession.Builder(this, proxyPlayer)
             .setSessionActivity(sessionActivity)
@@ -84,13 +168,22 @@ class PlaybackForegroundService : MediaSessionService() {
         val result = super.onStartCommand(intent, flags, startId)
         if (intent?.action == PREPARE_PLAYBACK) {
             val app = application as AnMusicApp
-            val channel = "playback-start"
+            val channel = DefaultMediaNotificationProvider.DEFAULT_CHANNEL_ID
             try {
                 getSystemService(NotificationManager::class.java).createNotificationChannel(
-                    NotificationChannel(channel, "媒体播放", NotificationManager.IMPORTANCE_LOW))
-                val notification = Notification.Builder(this, channel).setSmallIcon(android.R.drawable.ic_media_play)
-                    .setContentTitle("AnMusic").setOnlyAlertOnce(true).build()
-                startForeground(androidx.media3.session.DefaultMediaNotificationProvider.DEFAULT_NOTIFICATION_ID, notification)
+                    NotificationChannel(channel, "正在播放", NotificationManager.IMPORTANCE_LOW)
+                )
+                val title = resolvePreparePlaybackTitle(app.persistenceRepository.privacyMask.value)
+                val builder = Notification.Builder(this, channel)
+                    .setSmallIcon(android.R.drawable.ic_media_play)
+                    .setContentTitle(title)
+                    .setOnlyAlertOnce(true)
+                    .setOngoing(true)
+                sessionContentIntent?.let(builder::setContentIntent)
+                mediaSession?.let { session ->
+                    builder.setStyle(Notification.MediaStyle().setMediaSession(session.platformToken))
+                }
+                startForeground(DefaultMediaNotificationProvider.DEFAULT_NOTIFICATION_ID, builder.build())
             } catch (_: RuntimeException) {
                 app.playbackEngine.foregroundFailed()
                 stopSelfResult(startId)
