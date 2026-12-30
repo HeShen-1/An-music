@@ -12,6 +12,18 @@ import (
 
 const maxFolderPayload = 64 << 10
 
+var errInstanceRunning = errors.New("已有另一个 AnMusic 共享实例正在使用此配置运行，请先退出原实例后再执行此操作")
+
+// Folder handoff can only carry paths. Even explicit default values are overrides.
+func hasSecondaryLaunchConflicts(opts options) bool {
+	for _, name := range opts.explicitFlags {
+		if name != "dir" {
+			return true
+		}
+	}
+	return false
+}
+
 func instanceNames(filename string) (mutex, class string) {
 	clean := filepath.Clean(strings.ReplaceAll(filename, `\`, "/"))
 	sum := sha256.Sum256([]byte(strings.ToLower(filepath.ToSlash(clean))))
