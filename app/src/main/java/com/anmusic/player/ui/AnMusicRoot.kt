@@ -58,8 +58,26 @@ import com.anmusic.player.ui.theme.AnMusicColors
 import com.anmusic.player.viewmodel.AnMusicViewModel
 import com.anmusic.player.viewmodel.MainDestination
 import com.anmusic.player.viewmodel.SystemAuthPurpose
+import com.anmusic.player.viewmodel.UserFeedbackEvent
 import com.anmusic.player.viewmodel.failureMessage
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.yield
+
+internal const val UNDO_SNACKBAR_TIMEOUT_MS = 6_000L
+
+internal fun snackbarDurationFor(event: UserFeedbackEvent): SnackbarDuration =
+    if (event.undoLabel != null) SnackbarDuration.Long else SnackbarDuration.Short
+
+internal fun shouldPreemptFeedback(
+    current: UserFeedbackEvent,
+    queue: List<UserFeedbackEvent>
+): Boolean = queue.firstOrNull() !== current || queue.size > 1
+
+internal fun shouldConsumeFeedbackOnCancel(event: UserFeedbackEvent): Boolean =
+    event.undoLabel == null
 
 @Composable
 fun AnMusicRoot(
@@ -125,14 +143,56 @@ fun AnMusicRoot(
         LaunchedEffect(viewModel, lifecycle, snackbarHostState) {
             lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
                 while (true) {
-                    val event = viewModel.feedback.first { it.isNotEmpty() }.first()
-                    val result = snackbarHostState.showSnackbar(
-                        message = event.message,
-                        actionLabel = event.undoLabel,
-                        withDismissAction = event.undoLabel != null,
-                        duration = if (event.undoLabel != null) SnackbarDuration.Indefinite else SnackbarDuration.Short
-                    )
-                    viewModel.completeFeedback(event, result == SnackbarResult.ActionPerformed)
+                    val queue = viewModel.feedback.first { it.isNotEmpty() }
+                    val event = queue.first()
+                    if (shouldPreemptFeedback(event, queue)) {
+                        viewModel.completeFeedback(event, undo = false)
+                        continue
+                    }
+                    var completed = false
+                    try {
+                        val result = coroutineScope {
+                            val preemptJob = launch {
+                                viewModel.feedback.first { shouldPreemptFeedback(event, it) }
+                                while (true) {
+                                    val current = snackbarHostState.currentSnackbarData
+                                    if (current != null) {
+                                        current.dismiss()
+                                        break
+                                    }
+                                    yield()
+                                }
+                            }
+                            val timeoutJob = if (event.undoLabel != null) {
+                                launch {
+                                    delay(UNDO_SNACKBAR_TIMEOUT_MS)
+                                    snackbarHostState.currentSnackbarData?.dismiss()
+                                }
+                            } else {
+                                null
+                            }
+                            try {
+                                snackbarHostState.showSnackbar(
+                                    message = event.message,
+                                    actionLabel = event.undoLabel,
+                                    withDismissAction = event.undoLabel != null,
+                                    duration = snackbarDurationFor(event)
+                                )
+                            } finally {
+                                preemptJob.cancel()
+                                timeoutJob?.cancel()
+                            }
+                        }
+                        completed = true
+                        viewModel.completeFeedback(event, result == SnackbarResult.ActionPerformed)
+                    } finally {
+                        if (!completed) {
+                            snackbarHostState.currentSnackbarData?.dismiss()
+                            if (shouldConsumeFeedbackOnCancel(event)) {
+                                viewModel.completeFeedback(event, undo = false)
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -392,7 +452,7 @@ fun AnMusicRoot(
                     onRetryVideo = viewModel::retryVideo,
                     onCloseVideo = {
                         if (isFullscreenVideo) onToggleFullscreenVideo()
-                        viewModel.closeVideo()
+                        viewModel.closeVideoAndReturn()
                     },
                     onToggleAudioTrackPlay = viewModel::toggleTrackPlay,
                     onSetAudioTrackVolume = viewModel::setTrackVolume,

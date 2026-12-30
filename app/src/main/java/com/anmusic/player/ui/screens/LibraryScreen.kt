@@ -96,6 +96,8 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
@@ -142,6 +144,7 @@ import com.anmusic.player.ui.theme.AnMusicColors
 import com.anmusic.player.viewmodel.AppUiState
 import com.anmusic.player.viewmodel.LibraryTab
 import com.anmusic.player.viewmodel.LibraryPlayback
+import com.anmusic.player.viewmodel.folderItems
 import kotlinx.coroutines.launch
 import java.util.Locale
 
@@ -180,13 +183,32 @@ internal fun partitionRemoteSources(sources: List<WebDavSource>): PartitionedRem
     return PartitionedRemoteSources(lanPcs = lanPcs, cloudDrives = cloudDrives)
 }
 
+internal fun shouldAutoStartLanDiscovery(
+    hasSavedLanPcs: Boolean,
+    userRequestedScan: Boolean
+): Boolean = !hasSavedLanPcs || userRequestedScan
+
+private fun normalizeDeviceId(deviceId: String?): String? =
+    deviceId?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() }
+
 internal fun findMatchingLanSource(
     peer: LanDiscoveredPeer,
     sources: List<WebDavSource>
 ): WebDavSource? {
+    val lanSources = sources.filter { it.isLanPc }
+    val peerDeviceId = normalizeDeviceId(peer.deviceId)
+    if (peerDeviceId != null) {
+        val byDeviceId = lanSources.firstOrNull { normalizeDeviceId(it.deviceId) == peerDeviceId }
+        if (byDeviceId != null) return byDeviceId
+    }
     val peerBase = peer.baseUrl.trimEnd('/').lowercase(Locale.ROOT)
-    return sources.firstOrNull { src ->
-        src.isLanPc && src.baseUrl.trimEnd('/').lowercase(Locale.ROOT) == peerBase
+    return lanSources.firstOrNull { src ->
+        val srcDeviceId = normalizeDeviceId(src.deviceId)
+        if (peerDeviceId != null && srcDeviceId != null && srcDeviceId != peerDeviceId) {
+            false
+        } else {
+            src.baseUrl.trimEnd('/').lowercase(Locale.ROOT) == peerBase
+        }
     }
 }
 
@@ -195,8 +217,19 @@ internal fun isLanSourceOnline(
     discoveredPeers: List<LanDiscoveredPeer>
 ): Boolean {
     if (!source.isLanPc) return false
+    val srcDeviceId = normalizeDeviceId(source.deviceId)
+    if (srcDeviceId != null && discoveredPeers.any { normalizeDeviceId(it.deviceId) == srcDeviceId }) {
+        return true
+    }
     val srcBase = source.baseUrl.trimEnd('/').lowercase(Locale.ROOT)
-    return discoveredPeers.any { it.baseUrl.trimEnd('/').lowercase(Locale.ROOT) == srcBase }
+    return discoveredPeers.any { peer ->
+        val peerDeviceId = normalizeDeviceId(peer.deviceId)
+        if (srcDeviceId != null && peerDeviceId != null && srcDeviceId != peerDeviceId) {
+            false
+        } else {
+            peer.baseUrl.trimEnd('/').lowercase(Locale.ROOT) == srcBase
+        }
+    }
 }
 
 internal fun filterRemoteImages(
@@ -241,7 +274,8 @@ private data class LanKeyConnectTarget(
     val peerName: String,
     val baseUrl: String,
     val rootPath: String = "/",
-    val existingSourceId: String? = null
+    val existingSourceId: String? = null,
+    val deviceId: String? = null
 )
 
 internal data class LanPairFormState(
@@ -252,6 +286,7 @@ internal data class LanPairFormState(
     val pcName: String = "",
     val rootPath: String = "/",
     val accessKey: String = "",
+    val deviceId: String? = null,
     val derivedFromCode: Boolean = false,
     val submitError: String? = null
 ) {
@@ -263,7 +298,8 @@ internal data class LanPairSubmission(
     val name: String,
     val baseUrl: String,
     val accessKey: String,
-    val rootPath: String
+    val rootPath: String,
+    val deviceId: String? = null
 )
 
 private fun canonicalLanEndpointKey(
@@ -292,6 +328,7 @@ internal fun onLanPairingCodeChanged(
                 pcName = "",
                 rootPath = "/",
                 accessKey = "",
+                deviceId = null,
                 derivedFromCode = false,
                 submitError = null
             )
@@ -314,6 +351,7 @@ internal fun onLanPairingCodeChanged(
                 pcName = parsed.name,
                 rootPath = parsed.rootPath.ifBlank { "/" },
                 accessKey = parsed.key,
+                deviceId = parsed.deviceId?.trim()?.takeIf { it.isNotEmpty() },
                 derivedFromCode = true,
                 submitError = null
             )
@@ -329,6 +367,7 @@ internal fun onLanPairingCodeChanged(
                     pcName = "",
                     rootPath = "/",
                     accessKey = "",
+                    deviceId = null,
                     derivedFromCode = false,
                     submitError = null
                 )
@@ -361,6 +400,7 @@ internal fun onLanManualAddressChanged(
         pcName = if (switchingFromCode) "" else state.pcName,
         rootPath = "/",
         accessKey = if (endpointChanged) "" else state.accessKey,
+        deviceId = if (endpointChanged || switchingFromCode) null else state.deviceId,
         derivedFromCode = false,
         submitError = null
     )
@@ -382,12 +422,15 @@ internal fun resolveLanPairSubmission(
     if (parsedFromCode != null && rawAddr == parsedFromCode.baseUrl) {
         val resolvedName = state.pcName.trim().ifBlank { parsedFromCode.name }.ifBlank { "局域网电脑" }
         val resolvedRoot = parsedFromCode.rootPath.ifBlank { "/" }
+        val resolvedDeviceId = state.deviceId?.trim()?.takeIf { it.isNotEmpty() }
+            ?: parsedFromCode.deviceId?.trim()?.takeIf { it.isNotEmpty() }
         return Result.success(
             LanPairSubmission(
                 name = resolvedName,
                 baseUrl = parsedFromCode.baseUrl,
                 accessKey = state.accessKey,
-                rootPath = resolvedRoot
+                rootPath = resolvedRoot,
+                deviceId = resolvedDeviceId
             )
         )
     }
@@ -395,12 +438,15 @@ internal fun resolveLanPairSubmission(
         onSuccess = { manual ->
             val resolvedName = state.pcName.trim().ifBlank { manual.name }.ifBlank { "局域网电脑" }
             val resolvedRoot = manual.rootPath.ifBlank { "/" }
+            val resolvedDeviceId = manual.deviceId?.trim()?.takeIf { it.isNotEmpty() }
+                ?: state.deviceId?.trim()?.takeIf { it.isNotEmpty() }
             Result.success(
                 LanPairSubmission(
                     name = resolvedName,
                     baseUrl = manual.baseUrl,
                     accessKey = state.accessKey,
-                    rootPath = resolvedRoot
+                    rootPath = resolvedRoot,
+                    deviceId = resolvedDeviceId
                 )
             )
         },
@@ -475,7 +521,7 @@ fun LibraryScreen(
     onStartLanDiscovery: () -> Unit,
     onStopLanDiscovery: () -> Unit,
     onRefreshLanDiscovery: () -> Unit,
-    onConnectLanPc: suspend (String, String, String, String, String?) -> String?,
+    onConnectLanPc: suspend (String, String, String, String, String?, String?) -> String?,
     onUpdateWebDavPassword: suspend (String, String) -> String?,
     onLoadRemoteImage: suspend (String, String, Int) -> Bitmap?,
     modifier: Modifier = Modifier
@@ -506,7 +552,6 @@ fun LibraryScreen(
     var batchMoreMenuExpanded by remember { mutableStateOf(false) }
     var folderBatchMoreExpanded by remember { mutableStateOf(false) }
     var overlayCapacityWarning by remember { mutableStateOf<Pair<OverlayCapacityDecision<LocalMediaItem>, Boolean>?>(null) }
-    var overlayAlreadyLoadedNotice by remember { mutableStateOf(false) }
 
     val haptic = LocalHapticFeedback.current
     val focusManager = LocalFocusManager.current
@@ -559,7 +604,7 @@ fun LibraryScreen(
     }
 
     val primaryUri = playback.primaryUri
-    val overlayUris = playback.overlayUris
+    val overlayCounts = playback.overlayCounts
     val allTags = remember(appState.tagsByUri) {
         appState.tagsByUri.values.flatten().distinct().sorted()
     }
@@ -1012,7 +1057,7 @@ fun LibraryScreen(
                 MediaListContent(
                     items = items,
                     primaryUri = primaryUri,
-                    overlayUris = overlayUris,
+                    overlayCounts = overlayCounts,
                     playingUris = playback.playingUris,
                     selectionMode = selectionMode,
                     selectedUris = selectedUris,
@@ -1060,7 +1105,7 @@ fun LibraryScreen(
                     MediaListContent(
                         items = items,
                         primaryUri = primaryUri,
-                        overlayUris = overlayUris,
+                        overlayCounts = overlayCounts,
                         playingUris = playback.playingUris,
                         selectionMode = selectionMode,
                         selectedUris = selectedUris,
@@ -1092,7 +1137,7 @@ fun LibraryScreen(
                 MediaListContent(
                     items = items,
                     primaryUri = primaryUri,
-                    overlayUris = overlayUris,
+                    overlayCounts = overlayCounts,
                     playingUris = playback.playingUris,
                     selectionMode = selectionMode,
                     selectedUris = selectedUris,
@@ -1223,7 +1268,7 @@ fun LibraryScreen(
                         MediaListContent(
                             items = categoryItems,
                             primaryUri = primaryUri,
-                            overlayUris = overlayUris,
+                            overlayCounts = overlayCounts,
                             playingUris = playback.playingUris,
                             selectionMode = selectionMode,
                             selectedUris = selectedUris,
@@ -1382,7 +1427,7 @@ fun LibraryScreen(
                         MediaListContent(
                             items = folderItems,
                             primaryUri = primaryUri,
-                            overlayUris = overlayUris,
+                            overlayCounts = overlayCounts,
                             playingUris = playback.playingUris,
                             selectionMode = selectionMode,
                             selectedUris = selectedUris,
@@ -1473,7 +1518,7 @@ fun LibraryScreen(
                         MediaListContent(
                             items = plItems,
                             primaryUri = primaryUri,
-                            overlayUris = overlayUris,
+                            overlayCounts = overlayCounts,
                             playingUris = playback.playingUris,
                             selectionMode = selectionMode,
                             selectedUris = selectedUris,
@@ -1513,7 +1558,8 @@ fun LibraryScreen(
                                 peerName = peer.name,
                                 baseUrl = peer.baseUrl,
                                 rootPath = peer.rootPath,
-                                existingSourceId = null
+                                existingSourceId = null,
+                                deviceId = peer.deviceId
                             )
                         },
                         onUpdateKey = { updateKeySource = it },
@@ -1527,7 +1573,7 @@ fun LibraryScreen(
                         appState = appState,
                         playback = playback,
                         primaryUri = primaryUri,
-                        overlayUris = overlayUris,
+                        overlayCounts = overlayCounts,
                         selectionMode = selectionMode,
                         selectedUris = selectedUris,
                         webDavDirectories = webDavDirectories,
@@ -1570,19 +1616,13 @@ fun LibraryScreen(
             }
             val largeFont = LocalDensity.current.fontScale >= 1.4f
             fun handleFolderBatchOverlay() {
-                val folderMedia = targetFolderPaths.flatMap { path ->
-                    val members = appState.folderMembers[path].orEmpty()
-                    appState.allMedia.filter { it.uri in members }
-                }.distinctBy { it.uri }
-                val candidates = folderMedia.filterNot { it.uri in overlayUris }
-                if (candidates.isEmpty()) {
-                    if (folderMedia.isNotEmpty()) overlayAlreadyLoadedNotice = true
+                val folderMedia = appState.folderItems(targetFolderPaths)
+                if (folderMedia.isEmpty()) {
+                    onAddFoldersAsOverlay(targetFolderPaths)
                     selectedFolderPaths = emptySet()
                     return
                 }
-                val currentOverlayCount = (playback.audioTrackCount - if (playback.primaryUri != null) 1 else 0)
-                    .coerceAtLeast(overlayUris.size)
-                val decision = planOverlayBatch(candidates, currentOverlayCount, MAX_OVERLAY_TRACKS)
+                val decision = planOverlayBatch(folderMedia, playback.overlayTrackCount, MAX_OVERLAY_TRACKS)
                 if (decision.requiresWarning) {
                     overlayCapacityWarning = decision to true
                 } else {
@@ -1674,15 +1714,11 @@ fun LibraryScreen(
             val activePlaylist = if (appState.libraryTab == LibraryTab.PLAYLISTS) selectedPlaylist else null
             val largeFont = LocalDensity.current.fontScale >= 1.4f
             fun handleMediaBatchOverlay() {
-                val candidates = selectedItems.filterNot { it.uri in overlayUris }
-                if (candidates.isEmpty()) {
-                    overlayAlreadyLoadedNotice = true
+                if (selectedItems.isEmpty()) {
                     selectedUris = emptySet()
                     return
                 }
-                val currentOverlayCount = (playback.audioTrackCount - if (playback.primaryUri != null) 1 else 0)
-                    .coerceAtLeast(overlayUris.size)
-                val decision = planOverlayBatch(candidates, currentOverlayCount, MAX_OVERLAY_TRACKS)
+                val decision = planOverlayBatch(selectedItems, playback.overlayTrackCount, MAX_OVERLAY_TRACKS)
                 if (decision.requiresWarning) {
                     overlayCapacityWarning = decision to false
                 } else {
@@ -1920,6 +1956,7 @@ fun LibraryScreen(
             baseUrl = target.baseUrl,
             rootPath = target.rootPath,
             existingSourceId = target.existingSourceId,
+            deviceId = target.deviceId,
             onConnect = onConnectLanPc,
             onDismiss = { lanKeyConnectTarget = null }
         )
@@ -2254,26 +2291,6 @@ fun LibraryScreen(
             }
         )
     }
-
-    if (overlayAlreadyLoadedNotice) {
-        AlertDialog(
-            onDismissRequest = { overlayAlreadyLoadedNotice = false },
-            containerColor = colors.background,
-            title = { Text("已在混音台中", color = colors.textPrimary) },
-            text = {
-                Text(
-                    text = "所选音轨均已加载在当前混音台叠音列表中。",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = colors.textSecondary
-                )
-            },
-            confirmButton = {
-                TextButton(onClick = { overlayAlreadyLoadedNotice = false }) {
-                    Text("知道了", color = colors.textPrimary, fontWeight = FontWeight.SemiBold)
-                }
-            }
-        )
-    }
 }
 
 @Composable
@@ -2387,13 +2404,29 @@ private fun RemoteSourceListContent(
 ) {
     val colors = AnMusicColors.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    val partitionedSources = remember(sources) { partitionRemoteSources(sources) }
+    val hasSavedLanPcs = partitionedSources.lanPcs.isNotEmpty()
+    var userRequestedScan by remember { mutableStateOf(false) }
+    var discoveryStarted by remember { mutableStateOf(false) }
+
     val latestStartDiscovery by rememberUpdatedState(onStartLanDiscovery)
     val latestStopDiscovery by rememberUpdatedState(onStopLanDiscovery)
+    val latestHasSavedLanPcs by rememberUpdatedState(hasSavedLanPcs)
+    val latestUserRequestedScan by rememberUpdatedState(userRequestedScan)
+
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
-                Lifecycle.Event.ON_START -> latestStartDiscovery()
-                Lifecycle.Event.ON_STOP -> latestStopDiscovery()
+                Lifecycle.Event.ON_START -> {
+                    if (shouldAutoStartLanDiscovery(latestHasSavedLanPcs, latestUserRequestedScan)) {
+                        latestStartDiscovery()
+                        discoveryStarted = true
+                    }
+                }
+                Lifecycle.Event.ON_STOP -> {
+                    latestStopDiscovery()
+                    discoveryStarted = false
+                }
                 else -> Unit
             }
         }
@@ -2401,10 +2434,30 @@ private fun RemoteSourceListContent(
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
             latestStopDiscovery()
+            discoveryStarted = false
         }
     }
 
-    val partitionedSources = remember(sources) { partitionRemoteSources(sources) }
+    LaunchedEffect(hasSavedLanPcs) {
+        if (!hasSavedLanPcs && !discoveryStarted &&
+            lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+        ) {
+            latestStartDiscovery()
+            discoveryStarted = true
+        }
+    }
+
+    fun triggerManualScan() {
+        userRequestedScan = true
+        if (discoveryStarted) {
+            onRefreshLanDiscovery()
+        } else {
+            onStartLanDiscovery()
+            discoveryStarted = true
+        }
+    }
+
+    val showDiscoverySection = shouldAutoStartLanDiscovery(hasSavedLanPcs, userRequestedScan)
     val largeFont = LocalDensity.current.fontScale >= 1.35f
 
     LazyColumn(
@@ -2416,7 +2469,8 @@ private fun RemoteSourceListContent(
             Column(modifier = Modifier.fillMaxWidth()) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     Text(
                         text = "局域网电脑",
@@ -2428,13 +2482,13 @@ private fun RemoteSourceListContent(
                             .weight(1f)
                             .semantics { heading() }
                     )
-                    MinimalIconButton(
-                        icon = Icons.Rounded.Refresh,
-                        contentDescription = "刷新局域网电脑列表",
-                        tint = colors.textSecondary,
-                        onClick = onRefreshLanDiscovery
-                    )
                     if (!largeFont) {
+                        MinimalActionChip(
+                            label = "扫描局域网",
+                            compact = true,
+                            accessibilityLabel = "扫描同一 Wi-Fi 下的局域网电脑",
+                            onClick = ::triggerManualScan
+                        )
                         MinimalActionChip(
                             label = "+ 配对连接",
                             selected = true,
@@ -2449,6 +2503,12 @@ private fun RemoteSourceListContent(
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         MinimalActionChip(
+                            label = "扫描局域网",
+                            compact = true,
+                            accessibilityLabel = "扫描同一 Wi-Fi 下的局域网电脑",
+                            onClick = ::triggerManualScan
+                        )
+                        MinimalActionChip(
                             label = "+ 配对连接",
                             selected = true,
                             compact = true,
@@ -2456,118 +2516,24 @@ private fun RemoteSourceListContent(
                         )
                     }
                 }
-                if (isDiscoveringPeers) {
-                    Text(
-                        text = "正在自动发现同一 Wi-Fi 下的电脑…",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = colors.textSecondary,
-                        modifier = Modifier.padding(top = 2.dp, bottom = 6.dp)
-                    )
-                    LinearProgressIndicator(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(2.dp),
-                        color = colors.accent,
-                        trackColor = colors.divider
-                    )
-                    Spacer(modifier = Modifier.height(6.dp))
-                } else {
-                    Spacer(modifier = Modifier.height(4.dp))
-                }
+                Spacer(modifier = Modifier.height(4.dp))
             }
         }
 
-        if (discoveredPeers.isNotEmpty()) {
-            items(discoveredPeers, key = { "lan_peer:${it.addressKey}" }) { peer ->
-                val savedMatch = findMatchingLanSource(peer, partitionedSources.lanPcs)
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .sizeIn(minHeight = 56.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .clickable(
-                            role = Role.Button,
-                            onClickLabel = if (savedMatch != null) "打开局域网电脑 ${peer.name}" else "连接局域网电脑 ${peer.name}"
-                        ) {
-                            if (savedMatch != null) onOpenSource(savedMatch.id)
-                            else onConnectDiscoveredPeer(peer)
-                        }
-                        .padding(vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(40.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(colors.surface),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Computer,
-                            contentDescription = null,
-                            tint = colors.accent,
-                            modifier = Modifier.size(20.dp)
-                        )
-                    }
-                    Spacer(modifier = Modifier.width(12.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = peer.name,
-                            style = MaterialTheme.typography.bodyMedium,
-                            fontWeight = FontWeight.Medium,
-                            color = colors.textPrimary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Text(
-                            text = "${peer.host}:${peer.port}",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = colors.textSecondary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = if (savedMatch != null) "已保存" else "连接",
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = if (savedMatch != null) FontWeight.Normal else FontWeight.SemiBold,
-                        color = if (savedMatch != null) colors.textSecondary else colors.accent,
-                        maxLines = 1,
-                        modifier = Modifier.padding(horizontal = 6.dp)
-                    )
-                }
-                HairlineDivider()
-            }
-        } else if (!isDiscoveringPeers) {
-            item(key = "lan_empty_hint") {
-                Text(
-                    text = "同一 Wi-Fi 下在电脑运行 anmusic-share.exe 将自动显示，或点「+ 配对连接」粘贴配对码。",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = colors.textSecondary,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(colors.surface)
-                        .padding(horizontal = 12.dp, vertical = 10.dp)
-                )
-                Spacer(modifier = Modifier.height(6.dp))
-            }
-        }
-
-        if (partitionedSources.lanPcs.isNotEmpty()) {
+        // Saved LAN PCs ALWAYS displayed first for immediate one-tap access without waiting for scan
+        if (hasSavedLanPcs) {
             item(key = "lan_saved_subheader") {
                 Text(
                     text = "已保存的电脑",
                     style = MaterialTheme.typography.labelSmall,
                     color = colors.textSecondary,
                     modifier = Modifier
-                        .padding(top = 10.dp, bottom = 2.dp)
+                        .padding(top = 4.dp, bottom = 2.dp)
                         .semantics { heading() }
                 )
             }
             items(partitionedSources.lanPcs, key = { "lan_saved:${it.id}" }) { src ->
-                val isOnline = isLanSourceOnline(src, discoveredPeers)
+                val isOnline = showDiscoverySection && isLanSourceOnline(src, discoveredPeers)
                 SavedLanPcRow(
                     source = src,
                     isOnline = isOnline,
@@ -2577,6 +2543,125 @@ private fun RemoteSourceListContent(
                     onDelete = { onDeleteSource(src) }
                 )
                 HairlineDivider()
+            }
+        }
+
+        // Discovery progress & discovered peers shown ONLY when zero saved PCs or after explicit user scan
+        if (showDiscoverySection) {
+            if (isDiscoveringPeers) {
+                item(key = "lan_discovering_indicator") {
+                    Column(modifier = Modifier.fillMaxWidth().padding(top = if (hasSavedLanPcs) 10.dp else 2.dp)) {
+                        Text(
+                            text = "正在扫描同一 Wi-Fi 下的电脑…",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.textSecondary,
+                            modifier = Modifier.padding(bottom = 6.dp)
+                        )
+                        LinearProgressIndicator(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(2.dp),
+                            color = colors.accent,
+                            trackColor = colors.divider
+                        )
+                        Spacer(modifier = Modifier.height(6.dp))
+                    }
+                }
+            }
+
+            if (discoveredPeers.isNotEmpty()) {
+                if (hasSavedLanPcs) {
+                    item(key = "lan_discovered_subheader") {
+                        Text(
+                            text = "扫描发现的电脑",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.textSecondary,
+                            modifier = Modifier
+                                .padding(top = 10.dp, bottom = 2.dp)
+                                .semantics { heading() }
+                        )
+                    }
+                }
+                items(discoveredPeers, key = { "lan_peer:${it.addressKey}" }) { peer ->
+                    val savedMatch = findMatchingLanSource(peer, partitionedSources.lanPcs)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .sizeIn(minHeight = 56.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable(
+                                role = Role.Button,
+                                onClickLabel = if (savedMatch != null) "打开局域网电脑 ${peer.name}" else "连接局域网电脑 ${peer.name}"
+                            ) {
+                                if (savedMatch != null) onOpenSource(savedMatch.id)
+                                else onConnectDiscoveredPeer(peer)
+                            }
+                            .padding(vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(40.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(colors.surface),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Computer,
+                                contentDescription = null,
+                                tint = colors.accent,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = peer.name,
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium,
+                                color = colors.textPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = "${peer.host}:${peer.port}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.textSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = if (savedMatch != null) "已保存" else "连接",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = if (savedMatch != null) FontWeight.Normal else FontWeight.SemiBold,
+                            color = if (savedMatch != null) colors.textSecondary else colors.accent,
+                            maxLines = 1,
+                            modifier = Modifier.padding(horizontal = 6.dp)
+                        )
+                    }
+                    HairlineDivider()
+                }
+            } else if (!isDiscoveringPeers) {
+                item(key = "lan_empty_hint") {
+                    Text(
+                        text = if (hasSavedLanPcs) {
+                            "未发现新的局域网电脑，请确认电脑已启动共享且在同一 Wi-Fi 下，或使用「+ 配对连接」。"
+                        } else {
+                            "同一 Wi-Fi 下在电脑运行 anmusic-share.exe 将自动显示，或点「+ 配对连接」粘贴配对码。"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.textSecondary,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = if (hasSavedLanPcs) 8.dp else 0.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(colors.surface)
+                            .padding(horizontal = 12.dp, vertical = 10.dp)
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                }
             }
         }
 
@@ -2693,7 +2778,7 @@ private fun RemoteDirectoryBrowserContent(
     appState: AppUiState,
     playback: LibraryPlayback,
     primaryUri: String?,
-    overlayUris: Set<String>,
+    overlayCounts: Map<String, Int>,
     selectionMode: Boolean,
     selectedUris: Set<String>,
     webDavDirectories: List<WebDavEntry>,
@@ -2916,7 +3001,7 @@ private fun RemoteDirectoryBrowserContent(
                     MediaListRow(
                         item = item,
                         isPrimary = item.uri == primaryUri,
-                        isInOverlay = item.uri in overlayUris,
+                        overlayCount = overlayCounts[item.uri] ?: 0,
                         isPlaying = item.uri in playback.playingUris,
                         selectionMode = selectionMode,
                         isSelected = item.uri in selectedUris,
@@ -3289,7 +3374,8 @@ private fun LanKeyConnectDialog(
     baseUrl: String,
     rootPath: String,
     existingSourceId: String?,
-    onConnect: suspend (String, String, String, String, String?) -> String?,
+    deviceId: String?,
+    onConnect: suspend (String, String, String, String, String?, String?) -> String?,
     onDismiss: () -> Unit
 ) {
     val colors = AnMusicColors.current
@@ -3351,7 +3437,7 @@ private fun LanKeyConnectDialog(
                     error = null
                     scope.launch {
                         try {
-                            val err = onConnect(peerName, baseUrl, accessKey, rootPath, existingSourceId)
+                            val err = onConnect(peerName, baseUrl, accessKey, rootPath, existingSourceId, deviceId)
                             if (err == null) {
                                 accessKey = ""
                                 onDismiss()
@@ -3377,7 +3463,7 @@ private fun LanKeyConnectDialog(
 
 @Composable
 private fun LanPairDialog(
-    onConnect: suspend (String, String, String, String, String?) -> String?,
+    onConnect: suspend (String, String, String, String, String?, String?) -> String?,
     onDismiss: () -> Unit
 ) {
     val colors = AnMusicColors.current
@@ -3394,7 +3480,14 @@ private fun LanPairDialog(
         form = form.copy(submitError = null)
         scope.launch {
             try {
-                val err = onConnect(resolved.name, resolved.baseUrl, resolved.accessKey, resolved.rootPath, null)
+                val err = onConnect(
+                    resolved.name,
+                    resolved.baseUrl,
+                    resolved.accessKey,
+                    resolved.rootPath,
+                    null,
+                    resolved.deviceId
+                )
                 if (err == null) {
                     form = LanPairFormState()
                     onDismiss()
@@ -3644,7 +3737,7 @@ private fun BatchBarAction(
 private fun MediaListContent(
     items: List<LocalMediaItem>,
     primaryUri: String?,
-    overlayUris: Set<String>,
+    overlayCounts: Map<String, Int>,
     playingUris: Set<String>,
     selectionMode: Boolean,
     selectedUris: Set<String>,
@@ -3684,7 +3777,7 @@ private fun MediaListContent(
             MediaListRow(
                 item = item,
                 isPrimary = item.uri == primaryUri,
-                isInOverlay = item.uri in overlayUris,
+                overlayCount = overlayCounts[item.uri] ?: 0,
                 isPlaying = item.uri in playingUris,
                 selectionMode = selectionMode,
                 isSelected = item.uri in selectedUris,
@@ -3757,7 +3850,7 @@ private fun AutoCategoryCard(
 private fun MediaListRow(
     item: LocalMediaItem,
     isPrimary: Boolean,
-    isInOverlay: Boolean,
+    overlayCount: Int,
     isPlaying: Boolean,
     selectionMode: Boolean,
     isSelected: Boolean,
@@ -3889,18 +3982,56 @@ private fun MediaListRow(
         }
 
         if (!selectionMode) {
-            MinimalIconButton(
-                icon = Icons.Rounded.Add,
-                contentDescription = if (item.kind == MediaKind.VIDEO) {
-                    "仅提取声音加入混音台同步播放：${item.title}"
-                } else {
-                    "加入混音台同步播放：${item.title}"
-                },
-                tint = if (isInOverlay) colors.accent else colors.textSecondary,
-                containerColor = if (isInOverlay) colors.accentSubtle else androidx.compose.ui.graphics.Color.Transparent,
-                stateDescriptionText = if (isInOverlay) "已在混音台" else null,
-                onClick = onAddOverlay
-            )
+            val addOverlayDescription = if (item.kind == MediaKind.VIDEO) {
+                "仅提取声音加入混音台同步播放：${item.title}"
+            } else {
+                "加入混音台同步播放：${item.title}"
+            }
+            if (overlayCount > 0) {
+                Box(
+                    modifier = Modifier
+                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                        .clickable(role = Role.Button, onClick = onAddOverlay)
+                        .semantics {
+                            contentDescription = addOverlayDescription
+                            stateDescription = "已在混音台 $overlayCount 轨"
+                        }
+                        .padding(horizontal = 4.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(colors.accent)
+                            .padding(horizontal = 8.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Add,
+                            contentDescription = null,
+                            tint = colors.onAccent,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Text(
+                            text = "×$overlayCount",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = colors.onAccent,
+                            maxLines = 1,
+                            modifier = Modifier.clearAndSetSemantics {}
+                        )
+                    }
+                }
+            } else {
+                MinimalIconButton(
+                    icon = Icons.Rounded.Add,
+                    contentDescription = addOverlayDescription,
+                    tint = colors.textSecondary,
+                    containerColor = androidx.compose.ui.graphics.Color.Transparent,
+                    onClick = onAddOverlay
+                )
+            }
 
             Box {
                 MinimalIconButton(
