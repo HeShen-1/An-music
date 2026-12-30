@@ -99,7 +99,9 @@ data class LibraryPlayback(
     val overlayUris: Set<String> = emptySet(),
     val playingUris: Set<String> = emptySet(),
     val activeTrackCount: Int = 0,
-    val audioTrackCount: Int = 0
+    val audioTrackCount: Int = 0,
+    val overlayCounts: Map<String, Int> = emptyMap(),
+    val overlayTrackCount: Int = 0
 )
 
 fun PlaybackGate.failureMessage(): String? = when (this) {
@@ -183,14 +185,17 @@ data class AppUiState(
 
 internal fun libraryPlaybackOf(mixer: MixerUiState): LibraryPlayback {
     val audio = mixer.allAudioTracks
+    val overlayCounts = mixer.overlayTracks.groupingBy { it.media.uri }.eachCount()
     return LibraryPlayback(
         primaryUri = mixer.primaryTrack?.media?.uri,
-        overlayUris = mixer.overlayTracks.mapTo(hashSetOf()) { it.media.uri },
+        overlayUris = overlayCounts.keys,
         playingUris = audio.filter { it.isPlaying }.mapTo(hashSetOf()) { it.media.uri }.apply {
             if (mixer.videoTrack.isPlaying) mixer.videoTrack.media?.let { add(it.uri) }
         },
         activeTrackCount = mixer.activeTrackCount,
-        audioTrackCount = audio.size
+        audioTrackCount = audio.size,
+        overlayCounts = overlayCounts,
+        overlayTrackCount = mixer.overlayTracks.size
     )
 }
 
@@ -1037,7 +1042,8 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
         baseUrl: String,
         accessKey: String,
         rootPath: String = "/",
-        existingSourceId: String? = null
+        existingSourceId: String? = null,
+        deviceId: String? = null
     ): String? {
         if (accessKey.isBlank()) return "请输入访问密钥"
         val address = LanPairing.parse(baseUrl).getOrNull() ?: return "电脑地址或端口无效"
@@ -1212,6 +1218,8 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
     fun reportPipFailure() = emitFeedback("无法进入画中画，请检查系统的画中画权限。")
     fun reportSafPickerFailure() = emitFeedback("设备上没有可用的文件夹选择器")
     fun closeVideo() = engine.closeVideo()
+
+    fun closeVideoAndReturn() { closeVideo() }
 
     fun openVideo(item: LocalMediaItem, contextQueue: List<LocalMediaItem> = listOf(item)) {
         presentPlayback(engine.openVideo(item, contextQueue), showVideo = true)

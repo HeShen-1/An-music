@@ -252,7 +252,8 @@ data class WebDavSource(
     val rootPath: String = "/",
     val allowInsecureHttp: Boolean = false,
     val credentialRef: String? = null,
-    val isLanPc: Boolean = false
+    val isLanPc: Boolean = false,
+    val deviceId: String? = null
 ) {
     override fun toString() = "WebDavSource(id=$id, name=$name)"
 }
@@ -276,7 +277,8 @@ data class LanDiscoveredPeer(
     val port: Int,
     val rootPath: String = "/",
     val version: Int = 1,
-    val keyRequired: Boolean = true
+    val keyRequired: Boolean = true,
+    val deviceId: String? = null
 ) {
     val addressKey: String get() = "$host:$port"
     val baseUrl: String get() = "http://$host:$port"
@@ -288,7 +290,8 @@ data class LanPairingInput(
     val rootPath: String = "/",
     val key: String = "",
     val host: String = "",
-    val port: Int = 9836
+    val port: Int = 9836,
+    val deviceId: String? = null
 )
 
 data class AppSettings(
