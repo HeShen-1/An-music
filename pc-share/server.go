@@ -1,10 +1,19 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
 	"net/http"
 	"os"
 	"path"
 	"strings"
+	"time"
+)
+
+const (
+	maxConcurrentRequests = 64
+	writeStallTimeout     = 30 * time.Second
 )
 
 var mediaTypes = map[string]string{
@@ -24,11 +33,29 @@ type share struct {
 	*shareStore
 	auth     auth
 	deviceID string
+	sem      chan struct{}
 }
 
 func newShare(store *shareStore, key string) *share {
-	return &share{shareStore: store, auth: auth{key: key, attempts: make(map[string]failures)}, deviceID: store.cfg.DeviceID}
+	return &share{
+		shareStore: store,
+		auth:       auth{key: key, attempts: make(map[string]failures)},
+		deviceID:   store.cfg.DeviceID,
+		sem:        make(chan struct{}, maxConcurrentRequests),
+	}
 }
+
+type deadlineWriter struct {
+	http.ResponseWriter
+	rc *http.ResponseController
+}
+
+func (d *deadlineWriter) Write(p []byte) (int, error) {
+	_ = d.rc.SetWriteDeadline(time.Now().Add(writeStallTimeout))
+	return d.ResponseWriter.Write(p)
+}
+
+func (d *deadlineWriter) Unwrap() http.ResponseWriter { return d.ResponseWriter }
 
 func (s *share) resetKey() (string, error) {
 	s.mu.Lock()
@@ -43,6 +70,18 @@ func (s *share) resetKey() (string, error) {
 }
 
 func (s *share) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if s.sem != nil {
+		select {
+		case s.sem <- struct{}{}:
+			defer func() { <-s.sem }()
+		default:
+			w.Header().Set("Retry-After", "5")
+			http.Error(w, "Service Unavailable", http.StatusServiceUnavailable)
+			return
+		}
+	}
+	dw := &deadlineWriter{ResponseWriter: w, rc: http.NewResponseController(w)}
+	w = dw
 	const methods = "OPTIONS, PROPFIND, GET, HEAD"
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	switch r.Method {
@@ -51,6 +90,9 @@ func (s *share) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Allow", methods)
 		http.Error(w, "Method Not Allowed", 405)
 		return
+	}
+	if r.Method == "OPTIONS" && r.Header.Get("Authorization") == "" {
+		w.Header().Set("X-AnMusic-Device-Id", s.deviceID)
 	}
 	if !s.auth.authorize(w, r) {
 		return
@@ -100,11 +142,17 @@ func (s *share) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		defer file.Close()
 		current, err := file.Stat()
-		if err != nil || !current.Mode().IsRegular() {
+		if err != nil || !current.Mode().IsRegular() || !os.SameFile(info, current) {
 			http.Error(w, "Forbidden", 403)
 			return
 		}
 		w.Header().Set("Content-Type", mediaType(path.Clean(r.URL.Path)))
+		w.Header().Set("ETag", fileETag(current))
 		http.ServeContent(w, r, current.Name(), current.ModTime(), file)
 	}
+}
+
+func fileETag(info os.FileInfo) string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s|%d|%d", fileInfoIdentity(info), info.Size(), info.ModTime().UnixNano())))
+	return `"` + hex.EncodeToString(sum[:12]) + `"`
 }

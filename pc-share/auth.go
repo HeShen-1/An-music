@@ -43,12 +43,23 @@ func (a *auth) reset(key string) {
 func (a *auth) check(ip, password string, now time.Time) int {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	f := a.attempts[ip]
-	if !now.Before(f.expires) {
-		f = failures{}
+	f, tracked := a.attempts[ip]
+	if tracked && !now.Before(f.expires) {
+		delete(a.attempts, ip)
+		f, tracked = failures{}, false
 	}
 	if f.count >= maxFailures {
 		return http.StatusTooManyRequests
+	}
+	if !tracked && len(a.attempts) >= maxIPs {
+		for host, prev := range a.attempts {
+			if !now.Before(prev.expires) {
+				delete(a.attempts, host)
+			}
+		}
+		if len(a.attempts) >= maxIPs {
+			return http.StatusTooManyRequests
+		}
 	}
 	if password != "" && subtle.ConstantTimeCompare([]byte(password), []byte(a.key)) == 1 {
 		delete(a.attempts, ip)
@@ -62,16 +73,6 @@ func (a *auth) check(ip, password string, now time.Time) int {
 			return http.StatusUnauthorized
 		}
 	}
-	if len(a.attempts) >= maxIPs {
-		for host, prev := range a.attempts {
-			if !now.Before(prev.expires) {
-				delete(a.attempts, host)
-			}
-		}
-		if _, exists := a.attempts[ip]; !exists && len(a.attempts) >= maxIPs {
-			return http.StatusTooManyRequests
-		}
-	}
 	f.recent[f.count] = guess{hash, now}
 	f.count++
 	f.expires = now.Add(lockTime)
@@ -82,10 +83,28 @@ func (a *auth) check(ip, password string, now time.Time) int {
 	return http.StatusUnauthorized
 }
 
+func (a *auth) isLocked(ip string, now time.Time) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	f := a.attempts[ip]
+	return now.Before(f.expires) && f.count >= maxFailures
+}
+
 func (a *auth) authorize(w http.ResponseWriter, r *http.Request) bool {
 	ip, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		ip = r.RemoteAddr
+	}
+	// Allow zero-credential OPTIONS identity probes without consuming password attempts.
+	if r.Method == "OPTIONS" && r.Header.Get("Authorization") == "" {
+		if a.isLocked(ip, time.Now()) {
+			w.Header().Set("Retry-After", "30")
+			http.Error(w, http.StatusText(http.StatusTooManyRequests), http.StatusTooManyRequests)
+			return false
+		}
+		w.Header().Set("WWW-Authenticate", `Basic realm="AnMusicShare"`)
+		http.Error(w, http.StatusText(http.StatusUnauthorized), http.StatusUnauthorized)
+		return false
 	}
 	_, password, _ := r.BasicAuth()
 	status := a.check(ip, password, time.Now())

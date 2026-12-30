@@ -6,6 +6,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"unicode"
@@ -13,9 +14,10 @@ import (
 )
 
 type sandbox struct {
-	dir  string
-	root *os.Root
-	refs atomic.Int64
+	dir      string
+	identity string
+	root     *os.Root
+	refs     atomic.Int64
 }
 
 func openSandbox(dir string) (*sandbox, error) {
@@ -31,8 +33,41 @@ func openSandbox(dir string) (*sandbox, error) {
 	if err != nil {
 		return nil, err
 	}
-	box := &sandbox{dir: real, root: root}
+	box := &sandbox{dir: real, identity: rootIdentity(root, real), root: root}
 	box.refs.Store(1) // one store reference plus one per in-flight request
+	return box, nil
+}
+
+func sameCanonicalPath(a, b string) bool {
+	ca, cb := filepath.Clean(a), filepath.Clean(b)
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(ca, cb)
+	}
+	return ca == cb
+}
+
+// Re-opening a previously saved folder must not silently follow a newly
+// introduced symlink or share a swapped removable drive / recreated directory.
+func openSavedSandbox(f sharedFolder) (*sandbox, error) {
+	clean := filepath.Clean(f.Path)
+	real, err := filepath.EvalSymlinks(clean)
+	if err != nil {
+		return nil, err
+	}
+	if !sameCanonicalPath(real, clean) {
+		return nil, errors.New("共享目录指向目标已变更，需重新授权")
+	}
+	root, err := os.OpenRoot(real)
+	if err != nil {
+		return nil, err
+	}
+	id := rootIdentity(root, real)
+	if f.Identity != "" && id != "" && id != f.Identity {
+		root.Close()
+		return nil, errors.New("共享目录底层对象已变更，需重新授权")
+	}
+	box := &sandbox{dir: real, identity: id, root: root}
+	box.refs.Store(1)
 	return box, nil
 }
 

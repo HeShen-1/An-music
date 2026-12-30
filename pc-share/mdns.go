@@ -22,9 +22,30 @@ type peer struct {
 	ip                 net.IP
 }
 
+func mdnsInstanceLabel(name, id string) string {
+	suffix := ""
+	if len(id) >= 6 {
+		suffix = "-" + id[:6]
+	} else if id != "" {
+		suffix = "-" + id
+	}
+	maxBase := 63 - len(suffix)
+	var base strings.Builder
+	for _, r := range name {
+		if base.Len()+len(string(r)) > maxBase {
+			break
+		}
+		base.WriteRune(r)
+	}
+	if base.Len() == 0 {
+		return "AnMusic" + suffix
+	}
+	return base.String() + suffix
+}
+
 func newPeer(name string, port int, ip net.IP, id string) peer {
 	ip = ip.To4()
-	return peer{name + "." + service, fmt.Sprintf("anmusic-%x.local.", []byte(ip)), id, uint16(port), ip}
+	return peer{mdnsInstanceLabel(name, id) + "." + service, fmt.Sprintf("anmusic-%x.local.", []byte(ip)), id, uint16(port), ip}
 }
 
 func dnsName(name string) []byte {

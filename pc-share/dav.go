@@ -1,7 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"encoding/xml"
+	"errors"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -9,16 +12,23 @@ import (
 	"strings"
 )
 
+const (
+	maxPropfindBodyBytes = 16 << 10
+	maxPropfindChildren  = 5000
+	maxPropfindBytes     = 3_900_000
+	propfindReadBatch    = 256
+)
+
 type davResponse struct {
 	XMLName  xml.Name `xml:"D:response"`
 	Href     string   `xml:"D:href"`
-	Name     string   `xml:"D:propstat>D:prop>D:displayname"`
-	Length   int64    `xml:"D:propstat>D:prop>D:getcontentlength"`
-	Type     string   `xml:"D:propstat>D:prop>D:getcontenttype"`
+	Name     string   `xml:"D:propstat>prop>displayname"`
+	Length   int64    `xml:"D:propstat>prop>getcontentlength"`
+	Type     string   `xml:"D:propstat>prop>getcontenttype"`
 	Resource struct {
 		Collection *struct{} `xml:"D:collection,omitempty"`
-	} `xml:"D:propstat>D:prop>D:resourcetype"`
-	Status string `xml:"D:propstat>D:status"`
+	} `xml:"D:propstat>prop>resourcetype"`
+	Status string `xml:"D:propstat>status"`
 }
 
 func response(p string, info os.FileInfo) davResponse {
@@ -35,13 +45,23 @@ func response(p string, info os.FileInfo) davResponse {
 }
 
 func (s *share) propfind(w http.ResponseWriter, r *http.Request, box *sandbox, rel string, info os.FileInfo) {
+	if r.Body != nil {
+		limited := http.MaxBytesReader(w, r.Body, maxPropfindBodyBytes)
+		if _, err := io.Copy(io.Discard, limited); err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				http.Error(w, "Request Entity Too Large", http.StatusRequestEntityTooLarge)
+				return
+			}
+		}
+	}
 	depth := r.Header.Get("Depth")
 	if depth != "0" && depth != "1" {
 		http.Error(w, "Depth must be 0 or 1", 403)
 		return
 	}
-	var children []os.DirEntry
 	var parent *os.Root
+	var folder *os.File
 	var aliases []string
 	if depth == "1" && box == nil {
 		aliases = s.active()
@@ -53,40 +73,78 @@ func (s *share) propfind(w http.ResponseWriter, r *http.Request, box *sandbox, r
 			return
 		}
 		defer parent.Close()
-		folder, err := parent.Open(".")
+		folder, err = parent.Open(".")
 		if err != nil {
 			http.Error(w, "Forbidden", 403)
 			return
 		}
 		defer folder.Close()
-		children, err = folder.ReadDir(-1)
-		if err != nil {
-			http.Error(w, "Forbidden", 403)
-			return
-		}
 	}
 	w.Header().Set("Content-Type", "application/xml; charset=utf-8")
 	w.WriteHeader(http.StatusMultiStatus)
-	w.Write([]byte(xml.Header + `<D:multistatus xmlns:D="DAV:">`))
-	enc := xml.NewEncoder(w)
+	header := []byte(xml.Header + `<D:multistatus xmlns:D="DAV:">`)
+	footer := []byte("</D:multistatus>")
+	if _, err := w.Write(header); err != nil {
+		return
+	}
+	written := len(header) + len(footer)
+	var itemBuf bytes.Buffer
+	writeEntry := func(entry davResponse) (ok bool, stop bool) {
+		itemBuf.Reset()
+		if xml.NewEncoder(&itemBuf).Encode(entry) != nil {
+			return false, true
+		}
+		if written+itemBuf.Len() > maxPropfindBytes {
+			return false, true
+		}
+		if _, err := w.Write(itemBuf.Bytes()); err != nil {
+			return false, true
+		}
+		written += itemBuf.Len()
+		return true, false
+	}
+
 	p := path.Clean(r.URL.Path)
-	if enc.Encode(response(p, info)) != nil {
+	if ok, _ := writeEntry(response(p, info)); !ok {
 		return
 	}
 	for _, name := range aliases {
-		if enc.Encode(response("/"+name, nil)) != nil {
-			return
+		if ok, _ := writeEntry(response("/"+name, nil)); !ok {
+			break
 		}
 	}
-	for _, child := range children {
-		if r.Context().Err() != nil {
-			return
-		}
-		childPath := path.Join(p, child.Name())
-		entry, status := box.evalChild(parent, rel, child.Name())
-		if status == 200 && enc.Encode(response(childPath, entry)) != nil {
-			return
+	if folder != nil {
+		emitted := 0
+		for emitted < maxPropfindChildren {
+			if r.Context().Err() != nil {
+				return
+			}
+			batch, err := folder.ReadDir(propfindReadBatch)
+			for _, child := range batch {
+				if r.Context().Err() != nil {
+					return
+				}
+				if emitted >= maxPropfindChildren {
+					break
+				}
+				childPath := path.Join(p, child.Name())
+				entry, status := box.evalChild(parent, rel, child.Name())
+				if status == 200 {
+					ok, stop := writeEntry(response(childPath, entry))
+					if !ok || stop {
+						emitted = maxPropfindChildren
+						break
+					}
+					emitted++
+				}
+			}
+			if err != nil {
+				if !errors.Is(err, io.EOF) {
+					return
+				}
+				break
+			}
 		}
 	}
-	w.Write([]byte("</D:multistatus>"))
+	w.Write(footer)
 }

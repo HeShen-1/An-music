@@ -88,7 +88,7 @@ func mdnsNetworks(networks []network) []network {
 
 func startDiscovery(name string, port int, networks []network, id string) func() {
 	var stops []func()
-	udp, err := startProbe(probePort, name, port, id)
+	udp, err := startProbe(probePort, name, port, id, networks)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "UDP 自动发现不可用：", err)
 	} else {
@@ -109,7 +109,22 @@ func startDiscovery(name string, port int, networks []network, id string) func()
 	}
 }
 
-func startProbe(port int, name string, httpPort int, id string) (*net.UDPConn, error) {
+func probeSenderAllowed(ip net.IP, networks []network) bool {
+	if ip == nil {
+		return false
+	}
+	if ip.IsLoopback() {
+		return true
+	}
+	for _, lan := range networks {
+		if lan.subnet != nil && lan.subnet.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+func startProbe(port int, name string, httpPort int, id string, networks []network) (*net.UDPConn, error) {
 	lc := net.ListenConfig{Control: func(_, _ string, raw syscall.RawConn) error {
 		var optErr error
 		if err := raw.Control(func(fd uintptr) { optErr = setReuseAddr(fd) }); err != nil {
@@ -127,12 +142,25 @@ func startProbe(port int, name string, httpPort int, id string) (*net.UDPConn, e
 	})
 	go func() {
 		var buf [512]byte
+		lastReply := make(map[string]time.Time)
 		for {
 			n, sender, err := c.ReadFromUDP(buf[:])
 			if err != nil {
 				return
 			}
+			if sender == nil || !probeSenderAllowed(sender.IP, networks) {
+				continue
+			}
 			if string(buf[:n]) == probeMagic {
+				now := time.Now()
+				ipKey := sender.IP.String()
+				if prev, ok := lastReply[ipKey]; ok && now.Sub(prev) < 100*time.Millisecond {
+					continue
+				}
+				if len(lastReply) > 512 {
+					clear(lastReply)
+				}
+				lastReply[ipKey] = now
 				c.WriteToUDP(reply, sender)
 			}
 		}

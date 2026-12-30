@@ -296,8 +296,12 @@ func TestDeviceHeaderAndLiveReset(t *testing.T) {
 		rec := httptest.NewRecorder()
 		s.ServeHTTP(rec, r)
 		id := rec.Header().Get("X-AnMusic-Device-Id")
-		if rec.Code != want || want >= 400 && id != "" || want < 400 && id != s.deviceID {
-			t.Fatal(rec.Code, id)
+		wantID := ""
+		if want < 400 || (method == "OPTIONS" && key == "") {
+			wantID = s.deviceID
+		}
+		if rec.Code != want || id != wantID {
+			t.Fatal(method, key, rec.Code, id, "want", want, wantID)
 		}
 	}
 	for _, method := range []string{"OPTIONS", "PROPFIND"} {
@@ -384,6 +388,109 @@ func TestCLIOptions(t *testing.T) {
 	}
 	if _, err := parseOptions([]string{"--key="}); err == nil {
 		t.Fatal("empty key")
+	}
+	for _, misplaced := range [][]string{
+		{"music", "--ephemeral"},
+		{"music", "--no-discovery"},
+		{"music", "--key=test"},
+		{"music", "-e"},
+		{"music", "--port=9999"},
+	} {
+		if _, err := parseOptions(misplaced); err == nil {
+			t.Errorf("misplaced option accepted: %q", misplaced)
+		}
+	}
+	literal, err := parseOptions([]string{"--", "--ephemeral", "-e"})
+	if err != nil || !slices.Equal(literal.dirs, []string{"--ephemeral", "-e"}) || literal.ephemeral {
+		t.Fatalf("explicit -- failed: %+v %v", literal, err)
+	}
+}
+
+func TestSavedFolderTargetDriftBlocksAutoShareUntilReauthorized(t *testing.T) {
+	base := t.TempDir()
+	orig := makeDir(t, base, "media")
+	other := makeDir(t, base, "secret")
+	writeFixture(t, filepath.Join(orig, "a.mp3"))
+	writeFixture(t, filepath.Join(other, "b.mp3"))
+
+	filename := filepath.Join(t.TempDir(), "config.json")
+	cfg, err := loadConfig(filename)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.FixedKey = "test"
+	store, err := openStore(filename, cfg, []string{orig})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(store.active()) != 1 || store.folders()[0].Identity == "" {
+		t.Fatalf("expected recorded identity: %+v", store.folders())
+	}
+	store.close()
+
+	// Case 1: Original directory is replaced by a symlink pointing to another directory.
+	if err := os.RemoveAll(orig); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(other, orig); err != nil {
+		t.Skip(err)
+	}
+	reloaded, err := loadConfig(filename)
+	if err != nil {
+		t.Fatal(err)
+	}
+	driftedLink, err := openStore(filename, reloaded, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(driftedLink.active()) != 0 {
+		driftedLink.close()
+		t.Fatalf("symlink-swapped folder should not auto-share: %v", driftedLink.active())
+	}
+	driftedLink.close()
+
+	// Case 2: Original path is replaced by a brand-new directory with a different identity (e.g. swapped drive).
+	if err := os.Remove(orig); err != nil {
+		t.Fatal(err)
+	}
+	recreated := makeDir(t, base, "media")
+	writeFixture(t, filepath.Join(recreated, "c.mp3"))
+	if pathIdentity(recreated) != reloaded.Folders[0].Identity {
+		reloaded2, err := loadConfig(filename)
+		if err != nil {
+			t.Fatal(err)
+		}
+		driftedDir, err := openStore(filename, reloaded2, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(driftedDir.active()) != 0 {
+			driftedDir.close()
+			t.Fatalf("recreated folder with new identity should not auto-share: %v", driftedDir.active())
+		}
+		// Explicit user re-authorization re-attaches and saves the new identity.
+		if err := driftedDir.add(recreated); err != nil {
+			driftedDir.close()
+			t.Fatal(err)
+		}
+		if len(driftedDir.active()) != 1 || driftedDir.folders()[0].Identity != pathIdentity(recreated) {
+			driftedDir.close()
+			t.Fatalf("re-authorization did not update identity: %+v", driftedDir.folders())
+		}
+		driftedDir.close()
+		// Subsequent restart with the re-authorized directory works cleanly.
+		reloaded3, err := loadConfig(filename)
+		if err != nil {
+			t.Fatal(err)
+		}
+		okStore, err := openStore(filename, reloaded3, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer okStore.close()
+		if len(okStore.active()) != 1 {
+			t.Fatalf("re-authorized folder failed to reopen: %v", okStore.active())
+		}
 	}
 }
 

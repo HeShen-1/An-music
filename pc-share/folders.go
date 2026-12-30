@@ -29,21 +29,40 @@ func openStore(filename string, c config, dirs []string) (*shareStore, error) {
 			}
 		}
 	} else {
-		for _, f := range c.Folders {
-			box, err := openSandbox(f.Path)
+		s.cfg.Folders = slices.Clone(c.Folders)
+		for i, f := range s.cfg.Folders {
+			box, err := openSavedSandbox(f)
 			if err == nil {
 				s.roots[f.Name] = box
+				if s.cfg.Folders[i].Identity == "" && box.identity != "" {
+					s.cfg.Folders[i].Identity = box.identity
+				}
 			}
 		}
 	}
 	if err := s.save(s.cfg); err != nil {
-		if c.identityPending || !slices.Equal(c.Folders, s.cfg.Folders) || !configLockError(err) {
+		if c.identityPending || foldersChangedBeyondIdentityBackfill(c.Folders, s.cfg.Folders) || !configLockError(err) {
 			s.close()
 			return nil, err
 		}
 		s.startupWarning = fmt.Errorf("警告：无法更新上次共享目录，将继续使用已加载的配置。%w", err)
 	}
 	return s, nil
+}
+
+func foldersChangedBeyondIdentityBackfill(old, cur []sharedFolder) bool {
+	if len(old) != len(cur) {
+		return true
+	}
+	for i := range old {
+		if old[i].Name != cur[i].Name || old[i].Path != cur[i].Path {
+			return true
+		}
+		if old[i].Identity != "" && old[i].Identity != cur[i].Identity {
+			return true
+		}
+	}
+	return false
 }
 
 // Mutations publish only after the atomic config write succeeds.
@@ -68,10 +87,20 @@ func (s *shareStore) attach(dir string) error {
 	if err != nil {
 		return err
 	}
-	for _, f := range s.cfg.Folders {
-		if f.Path == box.dir || sameDirectory(f.Path, box.dir) {
+	return s.attachOpened(box)
+}
+
+func (s *shareStore) attachOpened(box *sandbox) error {
+	for i, f := range s.cfg.Folders {
+		same := sameCanonicalPath(f.Path, box.dir) ||
+			(f.Identity != "" && box.identity != "" && f.Identity == box.identity)
+		if same {
 			if s.roots[f.Name] == nil {
 				s.roots[f.Name] = box
+				if box.identity != "" && s.cfg.Folders[i].Identity != box.identity {
+					s.cfg.Folders = slices.Clone(s.cfg.Folders)
+					s.cfg.Folders[i].Identity = box.identity
+				}
 			} else {
 				box.release()
 			}
@@ -80,17 +109,8 @@ func (s *shareStore) attach(dir string) error {
 	}
 	name := folderAlias(box.dir, s.cfg.Folders)
 	s.roots[name] = box
-	s.cfg.Folders = append(s.cfg.Folders, sharedFolder{name, box.dir})
+	s.cfg.Folders = append(s.cfg.Folders, sharedFolder{Name: name, Path: box.dir, Identity: box.identity})
 	return nil
-}
-
-func sameDirectory(a, b string) bool {
-	first, err := os.Stat(a)
-	if err != nil {
-		return false
-	}
-	second, err := os.Stat(b)
-	return err == nil && os.SameFile(first, second)
 }
 
 func (s *shareStore) addDirs(paths []string) error {
@@ -104,20 +124,39 @@ func (s *shareStore) addDirs(paths []string) error {
 }
 
 func (s *shareStore) add(dir string) error {
+	if dir == "" {
+		return errors.New("文件夹路径为空")
+	}
+	// Resolve path and open root before taking the store write lock so offline
+	// or slow network directories never stall concurrent HTTP requests.
+	box, err := openSandbox(dir)
+	if err != nil {
+		return err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	old := s.cfg
-	if err := s.attach(dir); err != nil {
+	oldFolders := slices.Clone(old.Folders)
+	hadActive := make(map[string]bool, len(s.roots))
+	for name := range s.roots {
+		hadActive[name] = true
+	}
+	if err := s.attachOpened(box); err != nil {
+		box.release()
 		return err
 	}
-	if len(old.Folders) == len(s.cfg.Folders) {
+	if slices.Equal(oldFolders, s.cfg.Folders) {
 		return nil
 	}
 	if err := s.save(s.cfg); err != nil {
-		name := s.cfg.Folders[len(old.Folders)].Name
-		s.roots[name].release()
-		delete(s.roots, name)
+		for name, b := range s.roots {
+			if !hadActive[name] {
+				b.release()
+				delete(s.roots, name)
+			}
+		}
 		s.cfg = old
+		s.cfg.Folders = oldFolders
 		return err
 	}
 	return nil

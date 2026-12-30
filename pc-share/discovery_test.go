@@ -91,7 +91,7 @@ func TestMDNSSubnetAndAnnouncements(t *testing.T) {
 }
 
 func TestUDPProbe(t *testing.T) {
-	listener, err := startProbe(0, "客厅", 9840, testDeviceID)
+	listener, err := startProbe(0, "客厅", 9840, testDeviceID, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -120,7 +120,7 @@ func TestUDPProbe(t *testing.T) {
 
 func TestMDNSPacket(t *testing.T) {
 	p := newPeer("房间", 9836, net.IPv4(192, 168, 1, 2), testDeviceID)
-	if p.instance != "房间._anmusic-dav._tcp.local." {
+	if p.instance != "房间-"+testDeviceID[:6]+"._anmusic-dav._tcp.local." {
 		t.Fatal(p)
 	}
 	for _, ttl := range []uint32{120, 0} {
@@ -191,7 +191,7 @@ func TestMDNSQueries(t *testing.T) {
 	if q, _ := p.query(rcode); q != nil {
 		t.Error("matched a query with a non-zero RCODE")
 	}
-	for _, msg := range [][]byte{question(service, 12), question(p.instance, 33), question(p.instance, 16), question(p.host, 1), question("PC._ANMUSIC-DAV._tcp.local.", 255)} {
+	for _, msg := range [][]byte{question(service, 12), question(p.instance, 33), question(p.instance, 16), question(p.host, 1), question("PC-"+testDeviceID[:6]+"._ANMUSIC-DAV._tcp.local.", 255)} {
 		if q, uni := p.query(msg); q == nil || uni {
 			t.Fatal(msg)
 		}
@@ -201,10 +201,13 @@ func TestMDNSQueries(t *testing.T) {
 			}
 		}
 	}
+	label := mdnsInstanceLabel("PC", testDeviceID)
 	msg := question(service, 1)
 	msg[0] = 9
 	msg[5] = 2
-	msg = append(msg, 2, 'P', 'C', 0xc0, 12, 0, 33, 0x80, 1)
+	msg = append(msg, byte(len(label)))
+	msg = append(msg, label...)
+	msg = append(msg, 0xc0, 12, 0, 33, 0x80, 1)
 	q, uni := p.query(msg)
 	if q == nil || !uni {
 		t.Fatal("compressed SRV query")
@@ -235,12 +238,12 @@ func TestPreferLAN(t *testing.T) {
 }
 
 func TestProbeReuse(t *testing.T) {
-	first, err := startProbe(0, "PC", 9836, testDeviceID)
+	first, err := startProbe(0, "PC", 9836, testDeviceID, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer first.Close()
-	second, err := startProbe(first.LocalAddr().(*net.UDPAddr).Port, "PC2", 9838, testDeviceID)
+	second, err := startProbe(first.LocalAddr().(*net.UDPAddr).Port, "PC2", 9838, testDeviceID, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

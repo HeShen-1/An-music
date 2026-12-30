@@ -60,13 +60,18 @@ func parseOptions(args []string) (options, error) {
 	if slices.Contains(opts.explicitFlags, "key") && opts.custom == "" {
 		return opts, errors.New("密钥不能为空")
 	}
-	// Go stops parsing at the first positional path. Never hand off that
-	// folder if a later argument looks like a misplaced security option.
-	for _, arg := range flags.Args() {
-		if strings.HasPrefix(arg, "-") {
-			name, _, _ := strings.Cut(strings.TrimLeft(arg, "-"), "=")
-			if flags.Lookup(name) != nil {
-				opts.explicitFlags = append(opts.explicitFlags, name)
+	// Go stops parsing at the first positional path. Reject misplaced known
+	// options before acquiring locks, saving config, or starting the server
+	// unless "--" explicitly terminated option parsing.
+	restStart := len(args) - flags.NArg()
+	explicitEnd := restStart > 0 && args[restStart-1] == "--"
+	if !explicitEnd {
+		for _, arg := range flags.Args() {
+			if strings.HasPrefix(arg, "-") {
+				name, _, _ := strings.Cut(strings.TrimLeft(arg, "-"), "=")
+				if flags.Lookup(name) != nil {
+					return opts, fmt.Errorf("选项 %s 必须放在文件夹路径之前（如需共享以 - 开头的目录请在其前加 --）", arg)
+				}
 			}
 		}
 	}
@@ -157,10 +162,24 @@ type application struct {
 	*share
 	options
 	key           string
+	actualPort    int
 	hosts         []string
+	networkSig    string
 	server        *http.Server
 	stopDiscovery func()
 	done          chan error
+}
+
+func hostsForNetworks(networks []network, port int) ([]string, string) {
+	var hosts []string
+	for _, lan := range networks {
+		hosts = append(hosts, net.JoinHostPort(lan.ip.String(), strconv.Itoa(port)))
+	}
+	sig := strings.Join(hosts, ",")
+	if len(hosts) == 0 {
+		hosts = []string{net.JoinHostPort("127.0.0.1", strconv.Itoa(port))}
+	}
+	return hosts, sig
 }
 
 func (a *application) start() error {
@@ -169,21 +188,38 @@ func (a *application) start() error {
 		return err
 	}
 	actual := ln.Addr().(*net.TCPAddr).Port
+	a.actualPort = actual
 	networks := lanNetworks()
 	if !a.disableDiscovery {
 		a.stopDiscovery = startDiscovery(a.name, actual, networks, a.deviceID)
 	}
-	for _, lan := range networks {
-		a.hosts = append(a.hosts, net.JoinHostPort(lan.ip.String(), strconv.Itoa(actual)))
-	}
-	if len(a.hosts) == 0 {
-		a.hosts = []string{net.JoinHostPort("127.0.0.1", strconv.Itoa(actual))}
-	}
+	a.hosts, a.networkSig = hostsForNetworks(networks, actual)
 	server := &http.Server{Handler: a.share, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 32 << 10}
 	done := make(chan error, 1)
 	a.server, a.done = server, done
 	go func() { done <- server.Serve(ln) }()
 	return nil
+}
+
+// Reconcile advertised hosts and mDNS/UDP discovery after Wi-Fi switch, DHCP renewal, or sleep/wake.
+func (a *application) refreshNetworks() bool {
+	if a.server == nil || a.actualPort == 0 {
+		return false
+	}
+	networks := lanNetworks()
+	hosts, sig := hostsForNetworks(networks, a.actualPort)
+	if sig == a.networkSig {
+		return false
+	}
+	if a.stopDiscovery != nil {
+		a.stopDiscovery()
+		a.stopDiscovery = nil
+	}
+	a.hosts, a.networkSig = hosts, sig
+	if !a.disableDiscovery {
+		a.stopDiscovery = startDiscovery(a.name, a.actualPort, networks, a.deviceID)
+	}
+	return true
 }
 
 func (a *application) stop() {
@@ -199,7 +235,7 @@ func (a *application) stop() {
 	if err := a.server.Shutdown(ctx); err != nil {
 		a.server.Close()
 	}
-	a.server, a.done, a.hosts = nil, nil, nil
+	a.server, a.done, a.hosts, a.actualPort, a.networkSig = nil, nil, nil, 0, ""
 }
 
 func (a *application) runCLI() error {

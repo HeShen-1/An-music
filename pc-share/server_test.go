@@ -252,3 +252,76 @@ func TestAuthBound(t *testing.T) {
 		t.Fatal(len(a.attempts))
 	}
 }
+
+func TestUnauthenticatedOptionsExposesDeviceIdWithoutLockout(t *testing.T) {
+	s := testShare(t, t.TempDir())
+	for i := 0; i < maxFailures+3; i++ {
+		r := httptest.NewRequest("OPTIONS", "/", nil)
+		r.RemoteAddr = "192.168.1.44:12345"
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, r)
+		if w.Code != http.StatusUnauthorized ||
+			w.Header().Get("X-AnMusic-Device-Id") != s.deviceID ||
+			w.Header().Get("WWW-Authenticate") != `Basic realm="AnMusicShare"` {
+			t.Fatalf("probe %d: code=%d headers=%v", i, w.Code, w.Header())
+		}
+	}
+	// Still enforces lockout after real failed Basic auth attempts.
+	for i := 0; i < maxFailures; i++ {
+		r := httptest.NewRequest("OPTIONS", "/", nil)
+		r.RemoteAddr = "192.168.1.44:12345"
+		r.SetBasicAuth("anmusic", "wrong-"+string(rune('a'+i)))
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, r)
+	}
+	r := httptest.NewRequest("OPTIONS", "/", nil)
+	r.RemoteAddr = "192.168.1.44:12345"
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, r)
+	if w.Code != http.StatusTooManyRequests || w.Header().Get("X-AnMusic-Device-Id") != s.deviceID {
+		t.Fatalf("locked probe: code=%d headers=%v", w.Code, w.Header())
+	}
+}
+
+func TestStrongETagAndIfRange(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "track.mp3")
+	writeFixture(t, file)
+	server := httptest.NewServer(testShare(t, dir))
+	defer server.Close()
+
+	h, _ := request(t, server.URL+"/media", "GET", "/track.mp3", "", "bytes=0-3", 206)
+	etag := h.Get("ETag")
+	if len(etag) < 4 || !strings.HasPrefix(etag, `"`) || !strings.HasSuffix(etag, `"`) {
+		t.Fatalf("expected strong quoted ETag, got %q", etag)
+	}
+	// Matching If-Range returns 206 partial content.
+	r, _ := http.NewRequest("GET", server.URL+"/media/track.mp3", nil)
+	r.SetBasicAuth("anmusic", "test")
+	r.Header.Set("Range", "bytes=4-9")
+	r.Header.Set("If-Range", etag)
+	res, err := http.DefaultClient.Do(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != 206 || res.Header.Get("ETag") != etag {
+		t.Fatalf("matching If-Range got %d etag=%q", res.StatusCode, res.Header.Get("ETag"))
+	}
+	// Modify file: If-Range with old ETag must fall back to 200 with a new ETag.
+	if err := os.WriteFile(file, []byte("ABCDEFGHIJKL"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	r2, _ := http.NewRequest("GET", server.URL+"/media/track.mp3", nil)
+	r2.SetBasicAuth("anmusic", "test")
+	r2.Header.Set("Range", "bytes=4-9")
+	r2.Header.Set("If-Range", etag)
+	res2, err := http.DefaultClient.Do(r2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res2.Body.Close()
+	if res2.StatusCode != 200 || res2.Header.Get("ETag") == etag {
+		t.Fatalf("changed file If-Range got %d etag=%q (old %q)", res2.StatusCode, res2.Header.Get("ETag"), etag)
+	}
+}

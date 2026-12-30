@@ -17,8 +17,9 @@ import (
 )
 
 type sharedFolder struct {
-	Name string `json:"name"`
-	Path string `json:"path"`
+	Name     string `json:"name"`
+	Path     string `json:"path"`
+	Identity string `json:"identity,omitempty"`
 }
 
 type config struct {
@@ -59,7 +60,7 @@ func loadConfig(filename string) (config, error) {
 		if real, err := filepath.EvalSymlinks(dir); err == nil {
 			dir = real
 		}
-		c.Folders = []sharedFolder{{folderAlias(dir, nil), dir}}
+		c.Folders = []sharedFolder{{Name: folderAlias(dir, nil), Path: dir, Identity: pathIdentity(dir)}}
 	}
 	for i, f := range c.Folders {
 		if !filepath.IsAbs(f.Path) || !validAlias(f.Name, c.Folders[:i]) {

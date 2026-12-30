@@ -8,6 +8,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"unsafe"
 )
@@ -97,6 +98,10 @@ type window struct {
 	editing                                                  string
 	tray                                                     bool
 	taskbarCreated                                           uint32
+	addMu                                                    sync.Mutex
+	addErrs                                                  []error
+	addQueue                                                 chan []string
+	netTicks                                                 int
 }
 
 func wide(s string) *uint16 {
@@ -147,7 +152,7 @@ func runGUI(a *application) error {
 	}
 	defer ole32.NewProc("OleUninitialize").Call()
 	_, className := instanceNames(a.filename)
-	w := &window{application: a, className: className}
+	w := &window{application: a, className: className, addQueue: make(chan []string, 16)}
 	w.instance, _, _ = kernel32.NewProc("GetModuleHandleW").Call(0)
 	w.icon, _, _ = user32.NewProc("LoadIconW").Call(0, 32512)
 	cursor, _, _ := user32.NewProc("LoadCursorW").Call(0, 32512)
@@ -172,6 +177,8 @@ func runGUI(a *application) error {
 		return err
 	}
 	w.hwnd = h
+	go w.runFolderWorker()
+	defer close(w.addQueue)
 	if err := w.controls(); err != nil {
 		destroyWindow.Call(h)
 		return err
@@ -311,6 +318,14 @@ func (w *window) proc(h uintptr, msg uint32, wp, lp uintptr) uintptr {
 		case wmActivateShare:
 			w.restore()
 			return 0
+		case wmFoldersUpdated:
+			w.addMu.Lock()
+			errs := w.addErrs
+			w.addErrs = nil
+			w.addMu.Unlock()
+			w.refresh(len(w.folders()) - 1)
+			w.report(errors.Join(errs...))
+			return 0
 		case wmCopyData:
 			return w.receiveFolders(lp)
 		case wmDropFiles:
@@ -327,6 +342,13 @@ func (w *window) proc(h uintptr, msg uint32, wp, lp uintptr) uintptr {
 				w.restore()
 				w.report(err)
 			default:
+				w.netTicks++
+				if w.netTicks >= 5 {
+					w.netTicks = 0
+					if w.refreshNetworks() {
+						w.refresh(w.selected())
+					}
+				}
 			}
 			return 0
 		case wmTray:
@@ -365,7 +387,7 @@ func (w *window) selected() int {
 
 func (w *window) code() string {
 	index, _, _ := sendMessage.Call(w.hostBox, 0x0147, 0, 0) // CB_GETCURSEL
-	if index >= uintptr(len(w.hosts)) {
+	if index >= uintptr(len(w.hosts)) || strings.HasPrefix(w.hosts[index], "127.") {
 		return ""
 	}
 	return pairing(w.hosts[index], w.name, w.key, w.deviceID)
@@ -401,11 +423,16 @@ func (w *window) refresh(selection int) {
 	if w.server != nil {
 		text(w.toggle, "停止共享")
 		status := "共享中"
-		if strings.HasPrefix(w.hosts[0], "127.") {
+		hasLan := len(w.hosts) > 0 && !strings.HasPrefix(w.hosts[0], "127.")
+		if !hasLan {
 			status = "仅检测到本机地址"
 		}
 		text(w.status, fmt.Sprintf("%s   ·   %d 个文件夹   ·   %s", status, len(active), strings.Join(w.hosts, "   ")))
-		enableWindow.Call(w.copyPair, 1)
+		if hasLan {
+			enableWindow.Call(w.copyPair, 1)
+		} else {
+			enableWindow.Call(w.copyPair, 0)
+		}
 	} else {
 		text(w.toggle, "启动共享")
 		text(w.status, fmt.Sprintf("已停止共享   ·   %d 个可用文件夹", len(active)))
@@ -419,10 +446,24 @@ func (w *window) report(err error) {
 	}
 }
 
+func (w *window) runFolderWorker() {
+	for paths := range w.addQueue {
+		err := w.addDirs(paths)
+		if err != nil {
+			w.addMu.Lock()
+			w.addErrs = append(w.addErrs, err)
+			w.addMu.Unlock()
+		}
+		user32.NewProc("PostMessageW").Call(w.hwnd, wmFoldersUpdated, 0, 0)
+	}
+}
+
 func (w *window) addAndRefresh(paths []string) {
-	err := w.addDirs(paths)
-	w.refresh(len(w.folders()) - 1)
-	w.report(err)
+	select {
+	case w.addQueue <- slices.Clone(paths):
+	default:
+		w.report(errors.New("当前正在处理其他文件夹添加任务，请稍候重试"))
+	}
 }
 
 func (w *window) command(id uintptr) {

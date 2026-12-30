@@ -4,16 +4,19 @@ package main
 
 import (
 	"errors"
+	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 	"unsafe"
 )
 
 const (
-	wmCopyData      = 0x004a
-	wmActivateShare = 0x8002     // WM_APP + 2
-	folderMagic     = 0x414D5301 // AMS, version 1
+	wmCopyData       = 0x004a
+	wmActivateShare  = 0x8002     // WM_APP + 2
+	wmFoldersUpdated = 0x8003     // WM_APP + 3
+	folderMagic      = 0x414D5301 // AMS, version 1
 )
 
 // COPYDATASTRUCT. The receiving window may only read data during WM_COPYDATA.
@@ -23,19 +26,32 @@ type copyData struct {
 	data  *byte
 }
 
-// Keep the named object alive without taking thread-affine mutex ownership.
-// The CLI goroutine may close its handle on a different OS thread.
+// Lock a stable sidecar file with zero sharing so processes across different
+// Windows sessions and path aliases sharing the same config are mutually exclusive.
 func acquireSingleInstance(filename string) (func(), error) {
-	mutex, _ := instanceNames(filename)
-	handle, _, err := kernel32.NewProc("CreateMutexW").Call(0, 0, uintptr(unsafe.Pointer(wide(mutex))))
-	if handle == 0 {
+	if err := os.MkdirAll(filepath.Dir(filename), 0700); err != nil {
 		return nil, err
 	}
-	if err == syscall.ERROR_ALREADY_EXISTS {
-		syscall.CloseHandle(syscall.Handle(handle))
-		return nil, errInstanceRunning
+	ptr, err := syscall.UTF16PtrFromString(filename + ".lock")
+	if err != nil {
+		return nil, err
 	}
-	return func() { syscall.CloseHandle(syscall.Handle(handle)) }, nil
+	handle, err := syscall.CreateFile(
+		ptr,
+		syscall.GENERIC_READ|syscall.GENERIC_WRITE,
+		0, // exclusive across sessions
+		nil,
+		syscall.OPEN_ALWAYS,
+		syscall.FILE_ATTRIBUTE_NORMAL,
+		0,
+	)
+	if err != nil {
+		if errors.Is(err, syscall.Errno(32)) || errors.Is(err, syscall.Errno(33)) {
+			return nil, errInstanceRunning
+		}
+		return nil, err
+	}
+	return func() { syscall.CloseHandle(handle) }, nil
 }
 
 func forwardLaunch(class string, dirs []string) error {
@@ -84,7 +100,12 @@ func forwardLaunch(class string, dirs []string) error {
 		return err
 	}
 	packet := copyData{magic: folderMagic, size: uint32(len(data)), data: &data[0]}
-	if ok, _, _ := sendMessage.Call(hwnd, wmCopyData, 0, uintptr(unsafe.Pointer(&packet))); ok == 0 {
+	var result uintptr
+	// Use a bounded timeout so an unresponsive UI never blocks the launcher indefinitely.
+	if ok, _, _ := user32.NewProc("SendMessageTimeoutW").Call(
+		hwnd, wmCopyData, 0, uintptr(unsafe.Pointer(&packet)),
+		0x0002, 3000, uintptr(unsafe.Pointer(&result)),
+	); ok == 0 || result == 0 {
 		return errors.New("无法将文件夹发送到已有的共享窗口")
 	}
 	return nil
@@ -103,10 +124,26 @@ func (w *window) receiveFolders(lp uintptr) uintptr {
 	if err != nil {
 		return 0
 	}
-	// The decoded strings belong to Go. Let the sender exit even if a
-	// directory is offline or the user needs to dismiss a warning.
+	// The decoded strings belong to Go. Reply immediately so the sender exits cleanly.
 	user32.NewProc("ReplyMessage").Call(1)
 	w.restore()
+	if !w.confirmHandoffFolders(paths) {
+		return 1
+	}
 	w.addAndRefresh(paths)
 	return 1
+}
+
+func (w *window) confirmHandoffFolders(paths []string) bool {
+	var b strings.Builder
+	b.WriteString("其他启动请求尝试添加以下共享文件夹，是否允许？\n")
+	for _, p := range paths {
+		b.WriteString("\n• ")
+		b.WriteString(p)
+		if strings.HasPrefix(p, `\\`) {
+			b.WriteString("  [网络路径]")
+		}
+	}
+	// MB_YESNO (0x4) | MB_ICONQUESTION (0x20) | MB_DEFBUTTON2 (0x100)
+	return messageBox(w.hwnd, b.String(), 0x124) == 6
 }

@@ -146,7 +146,7 @@ func TestConfigAtomicReplacement(t *testing.T) {
 	if err := os.WriteFile(filename, []byte("old"), 0644); err != nil {
 		t.Fatal(err)
 	}
-	c := config{DeviceID: testDeviceID, FixedKey: "test", LastDir: dir, Folders: []sharedFolder{{"音乐", dir}}}
+	c := config{DeviceID: testDeviceID, FixedKey: "test", LastDir: dir, Folders: []sharedFolder{{Name: "音乐", Path: dir}}}
 	if err := c.save(filename); err != nil {
 		t.Fatal(err)
 	}
@@ -182,7 +182,7 @@ func TestStartupSavePermissionFailure(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			filename := filepath.Join(dir, "config.json")
-			c := config{DeviceID: tc.id, FixedKey: tc.fixedKey, Folders: []sharedFolder{{"music", media}}}
+			c := config{DeviceID: tc.id, FixedKey: tc.fixedKey, Folders: []sharedFolder{{Name: "music", Path: media}}}
 			if err := c.save(filename); err != nil {
 				t.Fatal(err)
 			}
