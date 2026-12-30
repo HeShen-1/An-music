@@ -11,6 +11,8 @@ import (
 	"unicode/utf8"
 )
 
+const testDeviceID = "0123456789ab4def8123456789abcdef"
+
 func TestConfig(t *testing.T) {
 	filename := filepath.Join(t.TempDir(), "AnMusicShare", "config.json")
 	c, err := loadConfig(filename)
@@ -99,11 +101,11 @@ func TestPromptAndPairing(t *testing.T) {
 		t.Fatal(name)
 	}
 	host := "192.168.0.2:9836"
-	if got := pairing(host, "A +B", ""); got != "anmusic-lan://192.168.0.2:9836?name=A%20%2BB" {
+	if got := pairing(host, "A +B", "", testDeviceID); got != "anmusic-lan://192.168.0.2:9836?name=A%20%2BB&root=/&id="+testDeviceID {
 		t.Fatal(got)
 	}
-	u, err := url.Parse(pairing(host, name, "x &+#"))
-	if err != nil || u.Query().Get("name") != name || u.Query().Get("key") != "x &+#" || u.Query().Get("root") != "/" {
+	u, err := url.Parse(pairing(host, name, "x &+#", testDeviceID))
+	if err != nil || u.Query().Get("name") != name || u.Query().Get("key") != "x &+#" || u.Query().Get("root") != "/" || u.Query().Get("id") != testDeviceID {
 		t.Fatal(u, err)
 	}
 }

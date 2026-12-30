@@ -17,14 +17,14 @@ const (
 )
 
 type peer struct {
-	instance, host string
-	port           uint16
-	ip             net.IP
+	instance, host, id string
+	port               uint16
+	ip                 net.IP
 }
 
-func newPeer(name string, port int, ip net.IP) peer {
+func newPeer(name string, port int, ip net.IP, id string) peer {
 	ip = ip.To4()
-	return peer{name + "." + service, fmt.Sprintf("anmusic-%x.local.", []byte(ip)), uint16(port), ip}
+	return peer{name + "." + service, fmt.Sprintf("anmusic-%x.local.", []byte(ip)), id, uint16(port), ip}
 }
 
 func dnsName(name string) []byte {
@@ -131,7 +131,7 @@ func (p peer) packet(ttl uint32, legacy []byte) []byte {
 	srv := be.AppendUint16(make([]byte, 4), p.port)
 	add(p.instance, typeSRV, append(srv, dnsName(p.host)...))
 	var txt []byte
-	for _, field := range []string{"root=/", "version=1", "key=1"} {
+	for _, field := range []string{"root=/", "version=1", "key=1", "id=" + p.id} {
 		txt = append(txt, byte(len(field)))
 		txt = append(txt, field...)
 	}

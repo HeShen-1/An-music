@@ -2,4 +2,4 @@
 set -eu
 cd "$(dirname "$0")"
 mkdir -p dist
-GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o dist/anmusic-share.exe .
+GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-H=windowsgui -s -w" -o dist/anmusic-share.exe .

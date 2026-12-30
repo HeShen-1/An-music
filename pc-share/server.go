@@ -2,6 +2,7 @@ package main
 
 import (
 	"net/http"
+	"os"
 	"path"
 	"strings"
 )
@@ -20,12 +21,25 @@ var mediaTypes = map[string]string{
 func mediaType(name string) string { return mediaTypes[strings.ToLower(path.Ext(name))] }
 
 type share struct {
-	*sandbox
-	auth auth
+	*shareStore
+	auth     auth
+	deviceID string
 }
 
-func newShare(s *sandbox, key string) *share {
-	return &share{s, auth{key: key, attempts: make(map[string]failures)}}
+func newShare(store *shareStore, key string) *share {
+	return &share{shareStore: store, auth: auth{key: key, attempts: make(map[string]failures)}, deviceID: store.cfg.DeviceID}
+}
+
+func (s *share) resetKey() (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c := s.cfg
+	c.FixedKey = generateKey()
+	if err := s.save(c); err != nil {
+		return "", err
+	}
+	s.auth.reset(c.FixedKey)
+	return c.FixedKey, nil
 }
 
 func (s *share) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -41,10 +55,31 @@ func (s *share) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !s.auth.authorize(w, r) {
 		return
 	}
-	rel, info, status := s.lookup(r.URL.Path)
-	if status != 200 {
-		http.Error(w, http.StatusText(status), status)
+	if r.Method == "OPTIONS" || r.Method == "PROPFIND" {
+		w.Header().Set("X-AnMusic-Device-Id", s.deviceID)
+	}
+	if !validPath(r.URL.Path) {
+		http.Error(w, "Forbidden", 403)
 		return
+	}
+	var box *sandbox
+	var rel string
+	var info os.FileInfo
+	p := path.Clean(r.URL.Path)
+	if p != "/" {
+		name, sub, _ := strings.Cut(p[1:], "/")
+		box = s.acquire(name)
+		if box == nil {
+			http.NotFound(w, r)
+			return
+		}
+		defer box.release()
+		var status int
+		rel, info, status = box.lookup("/" + sub)
+		if status != 200 {
+			http.Error(w, http.StatusText(status), status)
+			return
+		}
 	}
 	switch r.Method {
 	case "OPTIONS":
@@ -52,13 +87,13 @@ func (s *share) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("DAV", "1")
 		w.WriteHeader(200)
 	case "PROPFIND":
-		s.propfind(w, r, rel, info)
+		s.propfind(w, r, box, rel, info)
 	default:
-		if info.IsDir() {
+		if info == nil || info.IsDir() {
 			http.Error(w, "Forbidden", 403)
 			return
 		}
-		file, err := s.root.Open(rel)
+		file, err := box.root.Open(rel)
 		if err != nil {
 			http.Error(w, http.StatusText(pathStatus(err)), pathStatus(err))
 			return

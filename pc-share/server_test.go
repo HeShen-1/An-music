@@ -21,12 +21,11 @@ func writeFixture(t *testing.T, name string) {
 }
 func testShare(t *testing.T, dir string) *share {
 	t.Helper()
-	s, err := openSandbox(dir)
-	if err != nil {
+	s := folderShare(t, dir)
+	if err := s.rename(s.folders()[0].Name, "media"); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { s.root.Close() })
-	return newShare(s, "test")
+	return s
 }
 
 func request(t *testing.T, server, method, p, depth, byteRange string, want int) (http.Header, string) {
@@ -70,11 +69,11 @@ func TestDAV(t *testing.T) {
 	}
 	server := httptest.NewServer(testShare(t, dir))
 	defer server.Close()
-	h, _ := request(t, server.URL, "OPTIONS", "/", "", "", 200)
+	h, _ := request(t, server.URL+"/media", "OPTIONS", "/", "", "", 200)
 	if h.Get("DAV") != "1" || h.Get("Allow") != "OPTIONS, PROPFIND, GET, HEAD" {
 		t.Fatal(h)
 	}
-	h, body := request(t, server.URL, "PROPFIND", "/", "1", "", 207)
+	h, body := request(t, server.URL+"/media", "PROPFIND", "/", "1", "", 207)
 	if h.Get("Content-Type") != "application/xml; charset=utf-8" || !strings.Contains(body, `<D:multistatus xmlns:D="DAV:">`) {
 		t.Fatal(h, body)
 	}
@@ -94,7 +93,13 @@ func TestDAV(t *testing.T) {
 	if err := xml.Unmarshal([]byte(body), &result); err != nil {
 		t.Fatal(err, body)
 	}
-	expected := map[string]string{"/": "httpd/unix-directory", "/my%20albums/": "httpd/unix-directory", "/photo.heic": "image/heic", "/film.mkv": "video/x-matroska", "/%E9%9B%AA%20%2B%23%25&.MP3": "audio/mpeg"}
+	expected := map[string]string{
+		"/media/":                           "httpd/unix-directory",
+		"/media/my%20albums/":               "httpd/unix-directory",
+		"/media/photo.heic":                 "image/heic",
+		"/media/film.mkv":                   "video/x-matroska",
+		"/media/%E9%9B%AA%20%2B%23%25&.MP3": "audio/mpeg",
+	}
 	for _, v := range result.Items {
 		directory := strings.HasSuffix(v.Href, "/")
 		if v.Status != "HTTP/1.1 200 OK" || expected[v.Href] != v.Type || v.Resource == nil || (v.Resource.Collection != nil) != directory || (!directory && v.Size != 10) || (v.Type == "audio/mpeg" && v.Name != name) {
@@ -105,12 +110,12 @@ func TestDAV(t *testing.T) {
 	if len(expected) != 0 {
 		t.Fatal(expected, body)
 	}
-	_, body = request(t, server.URL, "PROPFIND", "/", "0", "", 207)
+	_, body = request(t, server.URL+"/media", "PROPFIND", "/", "0", "", 207)
 	if strings.Count(body, "<D:response>") != 1 {
 		t.Fatal(body)
 	}
-	request(t, server.URL, "PROPFIND", "/", "infinity", "", 403)
-	request(t, server.URL, "GET", "/"+url.PathEscape(name), "", "", 200)
+	request(t, server.URL+"/media", "PROPFIND", "/", "infinity", "", 403)
+	request(t, server.URL+"/media", "GET", "/"+url.PathEscape(name), "", "", 200)
 }
 
 func TestRangeAndReadOnly(t *testing.T) {
@@ -118,19 +123,19 @@ func TestRangeAndReadOnly(t *testing.T) {
 	writeFixture(t, filepath.Join(dir, "movie.ts"))
 	server := httptest.NewServer(testShare(t, dir))
 	defer server.Close()
-	h, b := request(t, server.URL, "GET", "/movie.ts", "", "bytes=2-6", 206)
+	h, b := request(t, server.URL+"/media", "GET", "/movie.ts", "", "bytes=2-6", 206)
 	if b != "23456" || h.Get("Content-Range") != "bytes 2-6/10" || h.Get("Accept-Ranges") != "bytes" || h.Get("X-Content-Type-Options") != "nosniff" || h.Get("Content-Type") != "video/mp2t" {
 		t.Fatal(h, b)
 	}
-	h, b = request(t, server.URL, "HEAD", "/movie.ts", "", "", 200)
+	h, b = request(t, server.URL+"/media", "HEAD", "/movie.ts", "", "", 200)
 	if h.Get("Content-Length") != "10" || b != "" {
 		t.Fatal(h, b)
 	}
-	request(t, server.URL, "GET", "/movie.ts", "", "bytes=50-", 416)
-	request(t, server.URL, "GET", "/", "", "", 403)
-	request(t, server.URL, "GET", "/missing.wav", "", "", 404)
+	request(t, server.URL+"/media", "GET", "/movie.ts", "", "bytes=50-", 416)
+	request(t, server.URL+"/media", "GET", "/", "", "", 403)
+	request(t, server.URL+"/media", "GET", "/missing.wav", "", "", 404)
 	for _, m := range strings.Fields("PUT DELETE MKCOL MOVE COPY PROPPATCH POST PATCH") {
-		request(t, server.URL, m, "/movie.ts", "", "", 405)
+		request(t, server.URL+"/media", m, "/movie.ts", "", "", 405)
 	}
 }
 
@@ -142,7 +147,7 @@ func TestSandbox(t *testing.T) {
 	server := httptest.NewServer(testShare(t, dir))
 	defer server.Close()
 	for _, p := range []string{"/../file.mp3", "/missing/%2e%2e/file.mp3", "/%2e%2e%2fsecret.jpg", "/a%5Cb.mp3", "/nul%00.wav", "/a%1F.mp3", "/file:stream.mp3", "/.private.jpg", "/readme.txt"} {
-		request(t, server.URL, "GET", p, "", "", 403)
+		request(t, server.URL+"/media", "GET", p, "", "", 403)
 	}
 }
 
@@ -159,10 +164,10 @@ func TestSymlinks(t *testing.T) {
 	defer server.Close()
 	for _, p := range []string{"/escape/secret.mp3", "/escape/missing.mp3", "/leak.mp3", "/alias.jpg", "/dangling.mp3"} {
 		for _, m := range []string{"GET", "HEAD", "PROPFIND"} {
-			request(t, server.URL, m, p, "0", "", 403)
+			request(t, server.URL+"/media", m, p, "0", "", 403)
 		}
 	}
-	_, b := request(t, server.URL, "PROPFIND", "/", "1", "", 207)
+	_, b := request(t, server.URL+"/media", "PROPFIND", "/", "1", "", 207)
 	if strings.Count(b, "<D:response>") != 1 {
 		t.Fatal(b)
 	}
@@ -179,13 +184,13 @@ func TestSymlinkMediaType(t *testing.T) {
 	server := httptest.NewServer(testShare(t, dir))
 	defer server.Close()
 	for _, method := range []string{"GET", "HEAD", "PROPFIND"} {
-		request(t, server.URL, method, "/cover.jpg", "0", "", 403)
+		request(t, server.URL+"/media", method, "/cover.jpg", "0", "", 403)
 	}
-	_, body := request(t, server.URL, "PROPFIND", "/", "1", "", 207)
+	_, body := request(t, server.URL+"/media", "PROPFIND", "/", "1", "", 207)
 	if strings.Contains(body, "cover.jpg") || !strings.Contains(body, "song.mp3") {
 		t.Fatal(body)
 	}
-	request(t, server.URL, "GET", "/song.mp3", "", "", 200)
+	request(t, server.URL+"/media", "GET", "/song.mp3", "", "", 200)
 }
 
 func TestAudioExtensions(t *testing.T) {
@@ -196,9 +201,9 @@ func TestAudioExtensions(t *testing.T) {
 	}
 	server := httptest.NewServer(testShare(t, dir))
 	defer server.Close()
-	_, body := request(t, server.URL, "PROPFIND", "/", "1", "", 207)
+	_, body := request(t, server.URL+"/media", "PROPFIND", "/", "1", "", 207)
 	for name, mime := range files {
-		h, _ := request(t, server.URL, "GET", "/"+name, "", "", 200)
+		h, _ := request(t, server.URL+"/media", "GET", "/"+name, "", "", 200)
 		if h.Get("Content-Type") != mime || !strings.Contains(body, mime) || !strings.Contains(body, name) {
 			t.Errorf("missing or incorrect type for %s", name)
 		}
@@ -222,13 +227,14 @@ func TestAuth(t *testing.T) {
 	}
 	call("[::1]:1", "", "", 401)
 	call("[::1]:2", "", "test", 200)
-	for i := 0; i < 4; i++ {
-		call("[::1]:3", "bob", "bad", 401)
+	// Distinct guesses count separately even inside the thumbnail burst window.
+	for _, bad := range []string{"bad1", "bad2", "bad3", "bad4"} {
+		call("[::1]:3", "bob", bad, 401)
 	}
 	call("[::1]:4", "bob", "bad", 429)
 	call("[::1]:5", "alice", "test", 429)
 	call("127.0.0.1:6", "bob", "test", 200)
-	if s.auth.check("::1", true, time.Now().Add(lockTime)) != 200 {
+	if s.auth.check("::1", "test", time.Now().Add(lockTime)) != 200 {
 		t.Fatal("lock did not expire")
 	}
 }
@@ -237,12 +243,12 @@ func TestAuthBound(t *testing.T) {
 	a := auth{attempts: make(map[string]failures)}
 	now := time.Now()
 	for i := 0; i < maxIPs; i++ {
-		a.check(string(rune(i)), false, now)
+		a.check(string(rune(i)), "bad", now)
 	}
-	if a.check("overflow", false, now) != 429 || len(a.attempts) != maxIPs {
+	if a.check("overflow", "bad", now) != 429 || len(a.attempts) != maxIPs {
 		t.Fatal(len(a.attempts))
 	}
-	if a.check("fresh", false, now.Add(time.Minute)) != 401 || len(a.attempts) != 1 {
+	if a.check("fresh", "bad", now.Add(time.Minute)) != 401 || len(a.attempts) != 1 {
 		t.Fatal(len(a.attempts))
 	}
 }

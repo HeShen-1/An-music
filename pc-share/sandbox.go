@@ -7,6 +7,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"unicode"
 	"unicode/utf8"
 )
@@ -14,6 +15,7 @@ import (
 type sandbox struct {
 	dir  string
 	root *os.Root
+	refs atomic.Int64
 }
 
 func openSandbox(dir string) (*sandbox, error) {
@@ -29,12 +31,20 @@ func openSandbox(dir string) (*sandbox, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &sandbox{dir: real, root: root}, nil
+	box := &sandbox{dir: real, root: root}
+	box.refs.Store(1) // one store reference plus one per in-flight request
+	return box, nil
+}
+
+func (s *sandbox) release() {
+	if s.refs.Add(-1) == 0 {
+		s.root.Close()
+	}
 }
 
 func allowedName(name string) bool {
 	// Reject Windows drive names, alternate data streams and ambiguous aliases.
-	return utf8.ValidString(name) && !strings.ContainsAny(name, "\\:") &&
+	return name != "" && utf8.ValidString(name) && !strings.ContainsAny(name, "/\\:") &&
 		strings.IndexFunc(name, unicode.IsControl) < 0 && !strings.HasSuffix(name, " ") &&
 		!strings.HasSuffix(name, ".") && !strings.HasPrefix(name, ".")
 }
@@ -47,42 +57,35 @@ func pathStatus(err error) int {
 }
 
 // URL.Path is already decoded once by net/http. Validate before cleaning.
-// Resolve each prefix so even a missing file under an external link is forbidden.
-func (s *sandbox) lookup(raw string) (string, os.FileInfo, int) {
+func validPath(raw string) bool {
 	if !strings.HasPrefix(raw, "/") {
-		return "", nil, http.StatusForbidden
+		return false
 	}
 	for _, part := range strings.Split(raw, "/") {
 		if part == "" || part == "." {
 			continue
 		}
 		if !allowedName(part) || !filepath.IsLocal(part) {
-			return "", nil, http.StatusForbidden
+			return false
 		}
+	}
+	return true
+}
+
+// Resolve each prefix so even a missing file under an external link is forbidden.
+func (s *sandbox) lookup(raw string) (string, os.FileInfo, int) {
+	if !validPath(raw) {
+		return "", nil, http.StatusForbidden
 	}
 	rel := "."
 	for _, part := range strings.Split(path.Clean(raw), "/") {
 		if part == "" {
 			continue
 		}
-		target, err := filepath.EvalSymlinks(filepath.Join(s.dir, rel, part))
-		if err != nil {
-			// A dangling link cannot be proven to stay inside the share.
-			if link, e := s.root.Lstat(filepath.Join(rel, part)); e == nil && link.Mode()&os.ModeSymlink != 0 {
-				return "", nil, http.StatusForbidden
-			}
-			return "", nil, pathStatus(err)
-		}
-		rel, err = filepath.Rel(s.dir, target)
-		if err != nil || filepath.IsAbs(rel) || strings.HasPrefix(rel, "..") {
-			return "", nil, http.StatusForbidden
-		}
-		if rel != "." {
-			for _, name := range strings.Split(filepath.ToSlash(rel), "/") {
-				if !allowedName(name) {
-					return "", nil, http.StatusForbidden
-				}
-			}
+		var status int
+		rel, status = s.resolve(rel, part)
+		if status != http.StatusOK {
+			return "", nil, status
 		}
 	}
 	// Keep actual filesystem operations rooted even if a link changes after validation.
@@ -90,11 +93,62 @@ func (s *sandbox) lookup(raw string) (string, os.FileInfo, int) {
 	if err != nil {
 		return "", nil, pathStatus(err)
 	}
+	return rel, info, entryStatus(info, rel, raw)
+}
+
+func (s *sandbox) resolve(rel, part string) (string, int) {
+	target, err := filepath.EvalSymlinks(filepath.Join(s.dir, rel, part))
+	if err != nil {
+		// A dangling link cannot be proven to stay inside the share.
+		if link, e := s.root.Lstat(filepath.Join(rel, part)); e == nil && link.Mode()&os.ModeSymlink != 0 {
+			return "", http.StatusForbidden
+		}
+		return "", pathStatus(err)
+	}
+	rel, err = filepath.Rel(s.dir, target)
+	if err != nil || filepath.IsAbs(rel) || strings.HasPrefix(rel, "..") {
+		return "", http.StatusForbidden
+	}
+	if rel != "." {
+		for _, name := range strings.Split(filepath.ToSlash(rel), "/") {
+			if !allowedName(name) {
+				return "", http.StatusForbidden
+			}
+		}
+	}
+	return rel, http.StatusOK
+}
+
+// The parent has already been resolved. Use its directory handle for a
+// single-component lstat. Only links require resolving a target path.
+func (s *sandbox) evalChild(parent *os.Root, rel, name string) (os.FileInfo, int) {
+	if !allowedName(name) || !filepath.IsLocal(name) {
+		return nil, http.StatusForbidden
+	}
+	info, err := parent.Lstat(name)
+	if err != nil {
+		return nil, pathStatus(err)
+	}
+	if info.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
+		target, status := s.resolve(rel, name)
+		if status != http.StatusOK {
+			return nil, status
+		}
+		info, err = s.root.Stat(target)
+		if err != nil {
+			return nil, pathStatus(err)
+		}
+		return info, entryStatus(info, target, name)
+	}
+	return info, entryStatus(info, name, name)
+}
+
+func entryStatus(info os.FileInfo, rel, raw string) int {
 	if !info.IsDir() {
 		targetType := mediaType(filepath.ToSlash(rel))
 		if !info.Mode().IsRegular() || targetType == "" || mediaType(path.Clean(raw)) != targetType {
-			return "", nil, http.StatusForbidden
+			return http.StatusForbidden
 		}
 	}
-	return rel, info, http.StatusOK
+	return http.StatusOK
 }
