@@ -53,7 +53,7 @@ internal class LanDiscoveryManager(private val context: Context, private val sco
                     } else {
                         results[id] = peer
                     }
-                    found.value = results.values.distinctBy { it.addressKey }
+                    found.value = results.values.sortedBy { it.deviceId == null }.distinctBy { it.addressKey }
                         .sortedWith(compareBy({ it.name }, { it.addressKey }))
                 }
                 scanning.value = true
@@ -64,7 +64,10 @@ internal class LanDiscoveryManager(private val context: Context, private val sco
                     } catch (_: Exception) {
                         ensureActive() // UDP may be unavailable while DNS-SD still works.
                     }
-                    if (isActive) scanning.value = false
+                    if (isActive) {
+                        if (results.isEmpty()) found.value = emptyList()
+                        scanning.value = false
+                    }
                 }
                 awaitCancellation() // Keep watching for DNS-SD changes while the list is visible.
             } finally {
@@ -76,7 +79,6 @@ internal class LanDiscoveryManager(private val context: Context, private val sco
     fun stop() {
         scan?.cancel()
         scanning.value = false
-        found.value = emptyList()
     }
 
     fun refresh() {
@@ -183,7 +185,7 @@ internal class LanDiscoveryManager(private val context: Context, private val sco
         val ip = requireNotNull(address?.hostAddress)
         val host = if (':' in ip) "[$ip]" else ip
         require(info.port in 1..65535 && '%' !in host)
-        LanDiscoveredPeer(LanPairing.cleanName(info.serviceName, host), host, info.port)
+        LanPairing.mdnsPeer(info.serviceName, host, info.port, info.attributes)
     }.getOrNull()
 
     private suspend fun probe(onPeer: (LanDiscoveredPeer) -> Unit) = withContext(Dispatchers.IO) {

@@ -280,6 +280,11 @@ class TrackChannel(
         onStateChanged()
     }
 
+    fun restartForLoop() {
+        occurrence = serials.incrementAndGet()
+        seekTo(0L)
+    }
+
     fun seekTo(positionMs: Long) {
         val dur = player.duration.takeIf { it > 0 } ?: currentMedia.durationMs
         val target = if (dur > 0) positionMs.coerceIn(0L, dur) else positionMs.coerceAtLeast(0L)

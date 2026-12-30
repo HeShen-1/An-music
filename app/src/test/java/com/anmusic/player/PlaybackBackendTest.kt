@@ -2,6 +2,7 @@ package com.anmusic.player
 
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
+import androidx.media3.common.C
 import com.anmusic.player.audio.*
 import com.anmusic.player.data.AppPersistenceRepository
 import com.anmusic.player.model.*
@@ -24,7 +25,7 @@ class PlaybackBackendTest {
         val headphones = AudioDeviceInfo.TYPE_WIRED_HEADPHONES
         assertEquals(OutputRoute.PRIVATE_HEADSET,AudioOutputGuard.classify(listOf(headphones)))
         assertEquals(OutputRoute.SPEAKER,AudioOutputGuard.classify(listOf(headphones,AudioDeviceInfo.TYPE_BLE_SPEAKER)))
-        assertEquals(OutputRoute.AMBIGUOUS_EXTERNAL,AudioOutputGuard.classify(listOf(AudioDeviceInfo.TYPE_BLUETOOTH_A2DP)))
+        assertEquals(OutputRoute.PRIVATE_HEADSET,AudioOutputGuard.classify(listOf(AudioDeviceInfo.TYPE_BLUETOOTH_A2DP)))
         val request = SpeakerRequest(42,setOf("overlay"))
         for (route in listOf(OutputRoute.SPEAKER,OutputRoute.AMBIGUOUS_EXTERNAL)) {
             assertEquals(PlaybackGate.BlockedHeadphonesOnly,AudioOutputGuard.gate(route,SpeakerGuardMode.HEADPHONES_ONLY,request,true))
@@ -124,7 +125,7 @@ class PlaybackBackendTest {
 
     @Test fun pcmMonoBalanceSurroundAndSplitFrames() {
         fun buffer(n: Int) = ByteBuffer.allocate(n).order(ByteOrder.nativeOrder())
-        val mono = PcmFrames(1,false)
+        val mono = PcmFrames(1,C.ENCODING_PCM_16BIT)
         val data = buffer(2).putShort(16384).array()
         val out = buffer(8)
         mono.process(ByteBuffer.wrap(data,0,1),out,1f,StereoConfig(false,1f))
@@ -135,7 +136,7 @@ class PlaybackBackendTest {
         mono.process(ByteBuffer.wrap(data,0,1),out,1f,StereoConfig(false,0f))
         mono.clear()
         assertEquals(0,mono.outputBytes(1))
-        val surround = PcmFrames(6,true)
+        val surround = PcmFrames(6,C.ENCODING_PCM_FLOAT)
         val frame = buffer(24)
         repeat(6) { frame.putFloat(if (it < 3) 1f else 0f) }
         frame.flip()

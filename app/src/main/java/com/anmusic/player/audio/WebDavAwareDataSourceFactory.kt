@@ -21,44 +21,15 @@ class WebDavAwareDataSourceFactory(context: Context, private val resolveCredenti
 
 @UnstableApi
 private class DavDataSource(private val sources: () -> List<WebDavSource>, private val resolve: (WebDavSource) -> WebDavSource) : BaseDataSource(true) {
-    private var response: Response? = null
-    private var stream: InputStream? = null
-    private var remaining = C.LENGTH_UNSET.toLong()
+    private var media: DavMediaStream? = null
+
     override fun open(dataSpec: DataSpec): Long {
         transferInitializing(dataSpec)
         try {
-            val (source, url) = DavTransport.resolveMedia(dataSpec.uri.toString(), sources())
-            val builder = Request.Builder().header("Accept-Encoding", "identity")
-            dataSpec.httpRequestHeaders.entries.firstOrNull { it.key.equals("Range", true) }?.value?.let { builder.header("Range", it) }
-            if (dataSpec.position != 0L || dataSpec.length != C.LENGTH_UNSET.toLong()) {
-                val end = if (dataSpec.length > 0) (dataSpec.position + dataSpec.length - 1).toString() else ""
-                builder.header("Range", "bytes=${dataSpec.position}-$end")
-            }
-            val result = DavTransport.call(builder, resolve(source), url, false).execute()
-            response = result
-            if (result.code == 416 && result.header("Content-Range") == "bytes */${dataSpec.position}") {
-                remaining = 0
-                stream = java.io.ByteArrayInputStream(ByteArray(0))
-                transferStarted(dataSpec)
-                return 0
-            }
-            if (!result.isSuccessful) throw IOException("WebDAV HTTP ${result.code}")
-            if (result.code == 206 && dataSpec.position > 0 &&
-                result.header("Content-Range")?.startsWith("bytes ${dataSpec.position}-") != true) throw IOException("网盘返回了错误的音频范围")
-            val body = result.body ?: throw EOFException()
-            val input = body.byteStream()
-            val skip = if (result.code == 200) dataSpec.position else 0L
-            var left = skip
-            while (left > 0) {
-                val skipped = input.skip(left)
-                if (skipped > 0) left -= skipped else {
-                    if (input.read() < 0) throw EOFException()
-                    left--
-                }
-            }
-            remaining = if (dataSpec.length >= 0) dataSpec.length else
-                body.contentLength().let { if (it >= 0) (it - skip).coerceAtLeast(0) else it }
-            stream = input
+            val stream = DavMediaStream(dataSpec.uri.toString(), sources, resolve)
+            val range = dataSpec.httpRequestHeaders.entries.firstOrNull { it.key.equals("Range", true) }?.value
+            val remaining = stream.open(dataSpec.position, dataSpec.length, range)
+            media = stream
             transferStarted(dataSpec)
             return remaining
         } catch (e: Exception) {
@@ -66,25 +37,113 @@ private class DavDataSource(private val sources: () -> List<WebDavSource>, priva
             throw IOException("无法打开网盘媒体", e)
         }
     }
+
     override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
-        if (length == 0) return 0
-        if (remaining == 0L) return C.RESULT_END_OF_INPUT
-        val count = stream?.read(buffer, offset, if (remaining < 0) length else minOf(length.toLong(), remaining).toInt()) ?: -1
-        if (count < 0 && remaining > 0) throw EOFException("媒体数据不完整")
-        if (count > 0) {
-            if (remaining >= 0) remaining -= count
-            bytesTransferred(count)
-        }
+        val count = media?.read(buffer, offset, length) ?: C.RESULT_END_OF_INPUT
+        if (count > 0) bytesTransferred(count)
         return count
     }
-    override fun getUri(): Uri? = response?.request?.url?.let { Uri.parse(it.toString()) }
-    override fun getResponseHeaders(): Map<String, List<String>> = response?.headers?.toMultimap().orEmpty()
+
+    override fun getUri(): Uri? = media?.response?.request?.url?.let { Uri.parse(it.toString()) }
+    override fun getResponseHeaders(): Map<String, List<String>> = media?.response?.headers?.toMultimap().orEmpty()
     override fun close() {
+        val current = media ?: return
+        media = null
+        current.close()
+        transferEnded()
+    }
+}
+
+/** A reconnect continues the same Media3 transfer and never replays bytes already delivered. */
+internal class DavMediaStream(
+    private val uri: String,
+    private val sources: () -> List<WebDavSource>,
+    private val resolve: (WebDavSource) -> WebDavSource
+) : java.io.Closeable {
+    var response: Response? = null
+        private set
+    private var input: InputStream? = null
+    private var remaining = C.LENGTH_UNSET.toLong()
+    private var position = 0L
+    private var transferred = false
+    private var retried = false
+
+    fun open(start: Long, length: Long, range: String? = null): Long {
+        position = start
+        remaining = length
+        val header = if (start == 0L && length < 0) range else {
+            val end = if (length > 0) (start + length - 1).toString() else ""
+            "bytes=$start-$end"
+        }
+        connect(header)
+        return remaining
+    }
+
+    private fun connect(range: String?) {
+        val (source, url) = DavTransport.resolveMedia(uri, sources())
+        val builder = Request.Builder().header("Accept-Encoding", "identity")
+        if (range != null) builder.header("Range", range)
+        val result = DavTransport.call(builder, resolve(source), url, listing = false, streaming = true).execute()
+        response = result
+        try {
+            val contentRange = result.header("Content-Range")
+            if (result.code == 416 && contentRange == "bytes */$position" && (!retried || remaining < 0L)) {
+                remaining = 0
+                return
+            }
+            if (!result.isSuccessful) throw IOException("WebDAV HTTP ${result.code}")
+            if (result.code == 206) {
+                val start = contentRange?.takeIf { it.startsWith("bytes ") && '-' in it }
+                    ?.substringAfter("bytes ")?.substringBefore('-')?.toLongOrNull()
+                if (start == null || (position > 0 && start != position)) throw IOException("网盘返回了错误的音频范围")
+                position = start
+            }
+            val body = result.body ?: throw EOFException()
+            val stream = body.byteStream()
+            val skip = if (result.code == 200) position else 0L
+            var left = skip
+            while (left > 0) {
+                val skipped = stream.skip(left)
+                if (skipped > 0) left -= skipped else {
+                    if (stream.read() < 0) throw EOFException()
+                    left--
+                }
+            }
+            if (remaining < 0 && body.contentLength() >= 0) remaining = (body.contentLength() - skip).coerceAtLeast(0)
+            input = stream
+        } catch (e: Exception) {
+            close()
+            throw e
+        }
+    }
+
+    fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+        if (length == 0) return 0
+        while (remaining != 0L) {
+            val stream = input ?: return C.RESULT_END_OF_INPUT
+            try {
+                val size = if (remaining < 0) length else minOf(length.toLong(), remaining).toInt()
+                val count = stream.read(buffer, offset, size)
+                if (count < 0 && remaining > 0) throw EOFException("媒体数据不完整")
+                if (count > 0) {
+                    transferred = true
+                    position += count
+                    if (remaining >= 0) remaining -= count
+                }
+                return count
+            } catch (e: IOException) {
+                if (!transferred || retried || Thread.currentThread().isInterrupted) throw e
+                retried = true
+                close()
+                connect("bytes=$position-")
+            }
+        }
+        return C.RESULT_END_OF_INPUT
+    }
+
+    override fun close() {
+        input = null
         response?.close()
         response = null
-        if (stream != null) {
-            stream = null
-            transferEnded()
-        }
     }
 }

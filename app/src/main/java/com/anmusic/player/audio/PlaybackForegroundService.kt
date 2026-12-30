@@ -95,8 +95,10 @@ class PlaybackForegroundService : MediaSessionService() {
                 return result
             }
             app.playbackEngine.foregroundReady()
-            if (!app.playbackEngine.uiState.value.hasPlayIntent) stopForeground(STOP_FOREGROUND_DETACH)
-            triggerNotificationUpdate()
+            if (!app.playbackEngine.uiState.value.hasPlayIntent) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelfResult(startId)
+            } else triggerNotificationUpdate()
         }
         return result
     }
@@ -116,7 +118,7 @@ class PlaybackForegroundService : MediaSessionService() {
         serviceScope.cancel()
         mediaSession?.release()
         mediaSession = null
-        (application as AnMusicApp).playbackEngine.pauseAll()
+        (application as AnMusicApp).playbackEngine.onServiceDestroyed()
         super.onDestroy()
     }
 

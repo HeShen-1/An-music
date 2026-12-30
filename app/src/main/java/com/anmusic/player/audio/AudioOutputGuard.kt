@@ -24,19 +24,16 @@ sealed interface PlaybackGate {
 }
 
 object AudioOutputGuard {
+    @Suppress("UNUSED_PARAMETER") // Keep the old caller signature. A2DP does not require a call profile.
     fun classify(types: List<Int>, allOutputTypes: List<Int> = emptyList()): OutputRoute {
         if (types.any { it == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER || it == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER_SAFE ||
                 it == AudioDeviceInfo.TYPE_BLE_SPEAKER }) return OutputRoute.SPEAKER
-        val scoAvailable = AudioDeviceInfo.TYPE_BLUETOOTH_SCO in allOutputTypes
-        val privateOnly = types.all {
-            it in privateTypes || (it == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP && scoAvailable)
-        }
-        if (types.isNotEmpty() && privateOnly) return OutputRoute.PRIVATE_HEADSET
+        if (types.isNotEmpty() && types.all { it in privateTypes }) return OutputRoute.PRIVATE_HEADSET
         return OutputRoute.AMBIGUOUS_EXTERNAL
     }
     private val privateTypes = setOf(AudioDeviceInfo.TYPE_WIRED_HEADSET, AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
         AudioDeviceInfo.TYPE_USB_HEADSET, AudioDeviceInfo.TYPE_BLE_HEADSET, AudioDeviceInfo.TYPE_HEARING_AID,
-        AudioDeviceInfo.TYPE_BUILTIN_EARPIECE)
+        AudioDeviceInfo.TYPE_BUILTIN_EARPIECE, AudioDeviceInfo.TYPE_BLUETOOTH_A2DP)
 
     // API 26–32 before rendering: built-in outputs are always enumerated, even with a headset.
     internal fun classifyIdleOutputs(types: List<Int>, remote: Boolean): OutputRoute {
@@ -48,6 +45,9 @@ object AudioOutputGuard {
         return if (external.isEmpty()) classify(types) else classify(external, types)
     }
 
+    internal fun legacyRoute(renderingTypes: List<Int>, outputs: List<Int>, remote: () -> Boolean): OutputRoute =
+        if (renderingTypes.isEmpty()) classifyIdleOutputs(outputs, remote()) else classify(renderingTypes)
+
     internal fun selection(context: Context, renderingTypes: List<Int> = emptyList()): RouteSelection {
         val am = context.getSystemService(AudioManager::class.java)
         return try {
@@ -58,9 +58,9 @@ object AudioOutputGuard {
                     .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
                 RouteSelection(classify(devices.map { it.type }, types), devices.map { it.id }.toSet())
             } else {
-                val selected = if (renderingTypes.isNotEmpty()) classify(renderingTypes, types) else {
+                val selected = legacyRoute(renderingTypes, types) {
                     val route = context.getSystemService(MediaRouter::class.java).getSelectedRoute(MediaRouter.ROUTE_TYPE_LIVE_AUDIO)
-                    classifyIdleOutputs(types, route.playbackType == MediaRouter.RouteInfo.PLAYBACK_TYPE_REMOTE)
+                    route.playbackType == MediaRouter.RouteInfo.PLAYBACK_TYPE_REMOTE
                 }
                 RouteSelection(selected, outputs.map { it.id }.toSet())
             }

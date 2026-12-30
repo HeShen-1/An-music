@@ -1,0 +1,458 @@
+package com.anmusic.player
+
+import android.media.AudioDeviceInfo
+import androidx.media3.common.C
+import androidx.media3.common.audio.AudioProcessor
+import com.anmusic.player.audio.*
+import com.anmusic.player.audio.AppAudioFocusCoordinator.Decision
+import com.anmusic.player.data.*
+import com.anmusic.player.model.*
+import com.anmusic.player.viewmodel.*
+import com.anmusic.player.security.EncryptedCredentialStore
+import com.sun.net.httpserver.HttpExchange
+import com.sun.net.httpserver.HttpServer
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.MutableStateFlow
+import org.junit.Assert.*
+import org.junit.Rule
+import org.junit.rules.TemporaryFolder
+import org.junit.Test
+import java.io.File
+import java.io.IOException
+import java.net.InetSocketAddress
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.concurrent.atomic.AtomicInteger
+import javax.crypto.KeyGenerator
+
+class V5BackendTest {
+    @get:Rule val temp = TemporaryFolder()
+
+    private val pc = WebDavSource("pc", "Home", "http://192.168.1.8:9836", "anmusic",
+        isLanPc = true, allowInsecureHttp = true)
+
+    @Test fun legacyRouteWaitsForTheFirstReportedDeviceWithoutSimulatingUnplug() {
+        val headset = AudioDeviceInfo.TYPE_WIRED_HEADSET
+        val speaker = AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+        val guard = PlaybackGuardState()
+        fun observe(vararg reports: Int?) = guard.observe(
+            AudioOutputGuard.legacyRoute(reports.filterNotNull(), listOf(speaker, headset)) { false },
+            SpeakerGuardMode.AUTO_MUTE, setOf("playing")
+        )
+        assertEquals(PlaybackGuardState.Change.NONE, observe())
+        assertEquals(PlaybackGuardState.Change.NONE, observe(null, null))
+        assertEquals(PlaybackGuardState.Change.NONE, observe(null, headset))
+        assertEquals(PlaybackGuardState.Change.PAUSE, observe(null, speaker))
+    }
+
+    @Test fun a2dpOnlyPassesHeadphoneGateButEachSpeakerOverlayStartsMuted() {
+        val a2dp = AudioDeviceInfo.TYPE_BLUETOOTH_A2DP
+        val request = SpeakerRequest(1, setOf("one"))
+        val route = AudioOutputGuard.classify(listOf(a2dp))
+        assertEquals(OutputRoute.PRIVATE_HEADSET, route)
+        assertEquals(PlaybackGate.Allowed, AudioOutputGuard.gate(route, SpeakerGuardMode.HEADPHONES_ONLY, request))
+        for (speaker in listOf(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, AudioDeviceInfo.TYPE_BUILTIN_SPEAKER_SAFE,
+            AudioDeviceInfo.TYPE_BLE_SPEAKER)) {
+            val guard = PlaybackGuardState()
+            val output = AudioOutputGuard.classify(listOf(a2dp, speaker))
+            assertEquals(OutputRoute.SPEAKER, output)
+            fun start(id: String) = guard.start(AudioOutputGuard.gate(output, SpeakerGuardMode.AUTO_MUTE,
+                SpeakerRequest(2, setOf(id))), emptySet())
+            start("one")
+            guard.toggleMute("one", false)
+            start("two")
+            assertFalse(guard.isAutoMuted("one"))
+            assertTrue(guard.isAutoMuted("two"))
+        }
+    }
+
+    @Test fun explicitPlayReplacesBlockedRequestButAutomaticResumeAndPhoneCallsWait() {
+        val calls = mutableListOf<String>()
+        fun request(active: Boolean, user: Boolean) = AppAudioFocusCoordinator.requestFocus(active, true, user,
+            { calls.add("abandon") }, { calls.add("request"); Decision.GRANTED })
+        assertEquals(Decision.WAIT, request(active = true, user = true))
+        assertEquals(Decision.WAIT, request(active = false, user = false))
+        assertTrue(calls.isEmpty())
+        assertEquals(Decision.GRANTED, request(active = false, user = true))
+        assertEquals(listOf("abandon", "request"), calls)
+    }
+
+    @Test fun resumeWorksOnEitherSideOfForegroundReady() {
+        for (readyFirst in listOf(true, false)) {
+            val starts = ForegroundRequests<Int>()
+            assertTrue(starts.enqueue(mapOf("one" to 1), userInitiated = true))
+            assertFalse(starts.enqueue(mapOf("two" to 2), userInitiated = true))
+            starts.interrupted(setOf("playing"), transient = true)
+            assertTrue(starts.serviceRequested)
+            if (readyFirst) assertTrue(starts.finish().isEmpty())
+            starts.resumeAfterInterruption { ids ->
+                assertEquals(readyFirst, starts.enqueue(ids.associateWith { 3 }, userInitiated = false))
+            }
+            assertEquals(setOf("one", "two", "playing"), starts.finish().keys)
+        }
+    }
+
+    @Test fun preparingServiceCanBeRestartedAfterPauseOrDestruction() {
+        val starts = ForegroundRequests<Int>()
+        starts.enqueue(mapOf("one" to 1), userInitiated = true)
+        starts.interrupted(emptySet(), transient = false)
+        assertTrue(starts.enqueue(mapOf("two" to 2), userInitiated = true))
+        starts.destroyed()
+        assertFalse(starts.serviceRequested)
+        starts.resumeAfterInterruption { fail("Stale resume") }
+        assertTrue(starts.enqueue(mapOf("three" to 3), userInitiated = true))
+        assertEquals(mapOf("three" to 3), starts.finish())
+    }
+
+    @Test fun gainProcessorConvertsAllPcmWidthsAndCarriesPartialFrames() {
+        val samples = listOf(
+            C.ENCODING_PCM_8BIT to byteArrayOf(192.toByte(), 96),
+            C.ENCODING_PCM_16BIT to byteArrayOf(0, 64, 0, -32),
+            C.ENCODING_PCM_24BIT to byteArrayOf(0, 0, 64, 0, 0, -32),
+            C.ENCODING_PCM_32BIT to byteArrayOf(0, 0, 0, 64, 0, 0, 0, -32),
+            C.ENCODING_PCM_FLOAT to ByteBuffer.allocate(8).order(ByteOrder.nativeOrder()).putFloat(.5f).putFloat(-.25f).array()
+        )
+        for ((encoding, bytes) in samples) {
+            val processor = GainAudioProcessor()
+            val format = processor.configure(AudioProcessor.AudioFormat(48000, 2, encoding))
+            val sixteen = encoding == C.ENCODING_PCM_8BIT || encoding == C.ENCODING_PCM_16BIT
+            assertEquals(if (sixteen) C.ENCODING_PCM_16BIT else C.ENCODING_PCM_FLOAT, format.encoding)
+            processor.flush(AudioProcessor.StreamMetadata.DEFAULT)
+            fun queue(start: Int, length: Int) {
+                processor.queueInput(ByteBuffer.wrap(bytes, start, length).order(ByteOrder.nativeOrder()))
+            }
+            fun verify(l: Float, r: Float) {
+                val output = processor.output.order(ByteOrder.nativeOrder())
+                fun sample() = if (sixteen) output.short / 32768f else output.float
+                assertEquals(l, sample(), .00004f)
+                assertEquals(r, sample(), .00004f)
+                assertFalse(output.hasRemaining())
+            }
+            queue(0, bytes.size)
+            verify(.5f, -.25f)
+            processor.setStereoConfig(true, .5f)
+            processor.setGain(2f)
+            queue(0, 1)
+            assertFalse(processor.output.hasRemaining())
+            queue(1, bytes.size - 1)
+            verify(.125f, .25f)
+            processor.setStereoConfig(false, 0f)
+            queue(0, bytes.size)
+            verify(MixerMath.applyGainWithSoftLimit(.5f, 2f), -.5f)
+            processor.reset()
+        }
+    }
+
+    @Test fun remotePathAndListingSurviveLibraryTabsMixerAndVideoReturn() {
+        val listing = DirectoryListing(pc.id, "/music/live", 10)
+        val origin = AppUiState(libraryTab = LibraryTab.WEBDAV, webDavSources = listOf(pc),
+            activeWebDavSourceId = pc.id, webDavPathStack = listOf("/", "/music", listing.path),
+            directoryListing = listing)
+        val ui = MutableStateFlow(origin)
+        val navigation = PlaybackNavigation(ui)
+        navigation.setLibraryTab(LibraryTab.AUDIO)
+        navigation.setLibraryTab(LibraryTab.WEBDAV)
+        navigation.setDestination(MainDestination.MIXER)
+        navigation.setDestination(MainDestination.VIDEO)
+        navigation.setDestination(MainDestination.LIBRARY)
+        assertEquals(origin, ui.value)
+        navigation.openingVideo()
+        navigation.setDestination(MainDestination.VIDEO)
+        var closed = false
+        navigation.closeVideoAndReturn({ closed = true }) { _, _ -> fail("Unnecessary fetch") }
+        assertTrue(closed)
+        assertEquals(origin, ui.value)
+        assertSame(listing, ui.value.directoryListing)
+
+        navigation.openingVideo()
+        ui.value = AppUiState(destination = MainDestination.VIDEO, webDavSources = listOf(pc))
+        var restored = false
+        navigation.closeVideoAndReturn({}) { source, stack ->
+            assertEquals(pc, source)
+            assertEquals(origin.webDavPathStack, stack)
+            restored = true
+        }
+        assertTrue(restored)
+        assertEquals(MainDestination.LIBRARY, ui.value.destination)
+        assertEquals(LibraryTab.WEBDAV, ui.value.libraryTab)
+
+        ui.value = origin
+        navigation.openingVideo()
+        ui.value = AppUiState(destination = MainDestination.VIDEO)
+        navigation.closeVideoAndReturn({}) { _, _ -> fail("Reopened a deleted source") }
+        assertNull(ui.value.activeWebDavSourceId)
+    }
+
+    @Test fun videoReturnRestoresLocalSelectionAndNeverRevivesOriginAfterManualNavigation() {
+        val ui = MutableStateFlow(AppUiState())
+        val navigation = PlaybackNavigation(ui)
+        fun open() {
+            navigation.openingVideo()
+            navigation.setDestination(MainDestination.VIDEO)
+        }
+        fun close() = navigation.closeVideoAndReturn({}) { _, _ -> fail("Unexpected WebDAV") }
+        for (origin in listOf(AppUiState(libraryTab = LibraryTab.FOLDERS, selectedFolderPath = "Music"),
+            AppUiState(libraryTab = LibraryTab.CATEGORIES, selectedCategoryId = "movies"),
+            AppUiState(libraryTab = LibraryTab.PLAYLISTS, selectedPlaylistId = "queue"),
+            AppUiState(destination = MainDestination.MIXER))) {
+            ui.value = origin
+            open()
+            navigation.setLibraryTab(LibraryTab.ALL)
+            close()
+            assertEquals(origin, ui.value)
+        }
+        open()
+        open()
+        close()
+        assertEquals(MainDestination.VIDEO, ui.value.destination)
+        navigation.setDestination(MainDestination.LIBRARY)
+        open()
+        navigation.setDestination(MainDestination.MIXER)
+        navigation.setDestination(MainDestination.VIDEO)
+        close()
+        assertEquals(MainDestination.VIDEO, ui.value.destination)
+    }
+
+    @Test fun overlayTapUsesOneItemAndEmitsEvenForRepeatedDuplicatesAndLimitFailures() {
+        val item = LocalMediaItem("a", "uri", "Rain")
+        val mixer = MutableStateFlow(MixerUiState())
+        val events = mutableListOf<String>()
+        fun tap(gate: PlaybackGate) = addSingleOverlay(item, mixer, { queue, start ->
+            assertEquals(listOf(item), queue)
+            assertEquals(0, start)
+            if (gate.isAllowed) {
+                val tracks = mixer.value.overlayTracks
+                val track = TrackState("o${tracks.size}", false, "o", item, queue)
+                mixer.value = mixer.value.copy(overlayTracks = tracks + track)
+            }
+            gate
+        }, events::add)
+        repeat(7) { tap(PlaybackGate.Allowed) }
+        tap(PlaybackGate.AllowedAutoMuted(setOf("o7")))
+        repeat(2) { tap(PlaybackGate.OverlayLimitReached) }
+        assertEquals("已加入混音台（共 1 轨）", events.first())
+        assertEquals("已加入混音台（Rain ×7，共 7 轨）", events[6])
+        assertTrue(events[7].contains("共 8 轨，外放已自动静音"))
+        assertEquals(10, events.size)
+        assertEquals(List(2) { PlaybackGate.OverlayLimitReached.failureMessage() }, events.takeLast(2))
+        assertEquals(mapOf(item.uri to 8), libraryPlaybackOf(mixer.value).overlayCounts)
+        val subset = mixer.value.copy(overlayTracks = mixer.value.overlayTracks.take(6))
+        val added = mutableListOf<LocalMediaItem>()
+        val partial = subset.addOverlayBatch(List(3) { item }, { added.add(it); PlaybackGate.Allowed }, {})
+        assertEquals(listOf(item, item), added)
+        assertTrue(partial!!.contains("8 条") && partial.contains("跳过"))
+    }
+
+    @Test fun pairingAndDiscoveryUseOptionalValidatedIds() {
+        val url = "anmusic-lan://pc.local:9836?key=abc&id="
+        assertEquals("A-123", LanPairing.parse(url + "%20A-123%20").getOrThrow().deviceId)
+        val json = """{"magic":"ANMUSIC_PEER_V1","version":1,"port":9836,"deviceId":"A-123"}"""
+        assertEquals("A-123", LanPairing.parseDiscoveryReply(json, "192.168.1.9")?.deviceId)
+        for (bad in listOf("", "bad/id", "bad_name", "x".repeat(65))) {
+            assertNull(LanPairing.parse(url + bad).getOrThrow().deviceId)
+            assertNull(requireNotNull(LanPairing.parseDiscoveryReply(json.replace("A-123", bad), "192.168.1.9")).deviceId)
+        }
+        assertNull(LanPairing.parse("pc.local").getOrThrow().deviceId)
+    }
+
+    @Test fun lanMoveKeepsEncryptedCredentialAndDoesNotPermitGenericCredentialRebinding() = runBlocking {
+        val dir = temp.newFolder()
+        val key = KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
+        val store = EncryptedCredentialStore(temp.newFolder()) { key }
+        val repo = AppPersistenceRepository(dir, credentials = store)
+        val second = pc.copy(id = "second", baseUrl = "http://192.168.1.9:9000", deviceId = "other")
+        val sources = repo.update {
+            it.copy(webDavSources = listOf(pc.copy(password = "test-key", deviceId = "my-id"), second))
+        }.webDavSources
+        val first = sources.first()
+        val peer = LanDiscoveredPeer("New name", "192.168.1.10", 9844, deviceId = "my-id")
+        assertEquals(second, sources.matchingLanSource(second.id, peer.deviceId, pc.baseUrl))
+        assertEquals(first, sources.matchingLanSource(null, peer.deviceId, second.baseUrl))
+        assertEquals(second, sources.matchingLanSource(null, null, second.baseUrl))
+        assertNull(sources.matchingLanSource(null, null, peer.baseUrl))
+        assertTrue(runCatching {
+            repo.update { it.copy(webDavSources = listOf(first.copy(baseUrl = peer.baseUrl))) }
+        }.isFailure)
+        assertEquals(sources, repo.updateLanAddresses(listOf(peer.copy(deviceId = null))).webDavSources)
+        assertEquals(sources, repo.updateLanAddresses(listOf(peer, peer.copy(port = 8000))).webDavSources)
+        val updated = repo.updateLanAddresses(listOf(peer)).webDavSources
+        assertEquals(listOf(first.copy(baseUrl = peer.baseUrl), second), updated)
+        val reopened = AppPersistenceRepository(dir, credentials = store)
+        assertEquals(updated, reopened.load().webDavSources)
+        assertNotNull(first.credentialRef)
+        assertEquals(first.credentialRef, updated.first().credentialRef)
+        assertEquals("test-key", reopened.sourceForAccess(updated.first()).password)
+        assertFalse(File(dir, "anmusic_state_v1.json").readText().contains("test-key"))
+    }
+
+    private suspend fun serve(handler: (HttpExchange) -> Unit, test: suspend (WebDavSource) -> Unit) {
+        val http = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        http.createContext("/") { ex -> ex.use(handler) }
+        http.start()
+        try {
+            test(pc.copy(baseUrl = "http://127.0.0.1:${http.address.port}"))
+        } finally {
+            http.stop(0)
+        }
+    }
+
+    private fun directory(ex: HttpExchange) {
+        val rows = (0..9).joinToString("") {
+            """<response><href>$it.mp3</href><propstat><prop><getcontenttype>audio/mpeg</getcontenttype></prop>
+                <status>HTTP/1.1 200 OK</status></propstat></response>"""
+        }
+        val xml = """<multistatus xmlns="DAV:">$rows</multistatus>""".toByteArray()
+        ex.responseHeaders.add("X-AnMusic-Device-Id", "desktop-1")
+        ex.sendResponseHeaders(207, xml.size.toLong())
+        ex.responseBody.write(xml)
+    }
+
+    @Test fun firstPropfindLearnsIdThenBrowsingIsMemoryOnlyAndReferencesSurviveRestart() = runBlocking {
+        serve(::directory) { source ->
+            val dir = temp.newFolder()
+            val repo = AppPersistenceRepository(dir)
+            repo.update { it.copy(webDavSources = listOf(source)) }
+            val result = repo.listDirectory(source, "/")
+            assertNull(result.errorMessage)
+            assertEquals("desktop-1", result.deviceId)
+            val bound = AppPersistenceRepository(dir).load().webDavSources.single()
+            assertEquals("desktop-1", bound.deviceId)
+            val file = File(dir, "anmusic_state_v1.json")
+            val before = file.readText()
+            val listing = repo.listDirectory(bound, "/next")
+            val uris = listing.entries.map { requireNotNull(it.mediaItem).uri }
+            assertEquals(10, uris.size)
+            assertEquals(before, file.readText())
+            assertTrue(repo.load().mediaLookup(emptyList()).keys.containsAll(uris))
+            assertTrue(AppPersistenceRepository(dir).load().remoteMedia.isEmpty())
+            val track = MixTrackSnapshot(uris[1], "track", false, 100, 1f, LoopMode.ONE, false, false,
+                queueUris = listOf(uris[2]))
+            repo.update {
+                it.copy(playlists = listOf(Playlist(name = "p", mediaUris = listOf(uris[0]))),
+                    mixPresets = listOf(MixPreset(name = "preset", tracks = listOf(track))),
+                    favoriteUris = setOf(uris[3]), tagsByUri = mapOf(uris[4] to listOf("tag")),
+                    bookmarksByUri = mapOf(uris[5] to listOf(TimestampBookmark(positionMs = 50, label = "b"))),
+                    mediaStats = mapOf(uris[6] to MediaStat(uris[6], 1)), excludedRecommendUris = setOf(uris[7]),
+                    resumePositionsMs = mapOf(uris[8] to 123L))
+            }
+            assertEquals(uris.take(9).toSet(), AppPersistenceRepository(dir).load().remoteMedia.keys)
+            assertTrue(repo.load().mediaLookup(emptyList()).containsKey(uris[9]))
+            repo.update { it.copy(favoriteUris = emptySet()) }
+            assertEquals(uris.take(9).toSet() - uris[3], AppPersistenceRepository(dir).load().remoteMedia.keys)
+            repo.update { it.copy(webDavSources = emptyList()) }
+            assertTrue(repo.load().mediaLookup(emptyList()).isEmpty())
+        }
+    }
+
+    @Test fun firstPlaybackCheckpointPromotesBrowsedRemoteTrack() = runBlocking {
+        serve(::directory) { source ->
+            val dir = temp.newFolder()
+            val repo = AppPersistenceRepository(dir)
+            val bound = source.copy(deviceId = "desktop-1")
+            repo.update { it.copy(webDavSources = listOf(bound)) }
+            val item = requireNotNull(repo.listDirectory(bound, "/").entries.first().mediaItem)
+            val done = CompletableDeferred<Unit>()
+            repo.enqueuePlayback(mapOf(item.uri to 3000L), emptyMap()) { done.complete(Unit) }
+            withTimeout(3000) { done.await() }
+            val saved = AppPersistenceRepository(dir).load()
+            assertEquals(item, saved.remoteMedia[item.uri])
+            assertEquals(3000L, saved.resumePositionsMs[item.uri])
+        }
+    }
+
+    @Test fun imageAuthFailuresStopQueuedRequestsUntilSourceEviction() = runBlocking {
+        for (status in listOf(401, 429)) {
+            val calls = AtomicInteger()
+            serve({ ex ->
+                calls.incrementAndGet()
+                ex.sendResponseHeaders(status, -1)
+            }) { source ->
+                val other = source.copy(id = "other")
+                val loader = RemoteImageLoader(this, { listOf(source, other) }, { it })
+                suspend fun load(id: String, index: Int) = loader.load(id, "${source.baseUrl}/$index.jpg", 100)
+                withTimeout(5000) {
+                    List(20) { async { load(source.id, it) } }.awaitAll().forEach { assertNull(it) }
+                }
+                val blocked = calls.get()
+                assertTrue("Expected at most the 3 initial requests, got $blocked", blocked in 1..3)
+                assertNull(load(source.id, 21))
+                assertEquals(blocked, calls.get())
+                assertNull(load(other.id, 22))
+                assertEquals(blocked + 1, calls.get())
+                loader.evictSource(source.id)
+                assertNull(load(source.id, 23))
+                assertEquals(blocked + 2, calls.get())
+                assertNull(load(other.id, 24))
+                assertEquals(blocked + 2, calls.get())
+            }
+        }
+    }
+
+    @Test fun streamingReconnectStartsAtDeliveredOffsetAndStopsAtRequestedEnd() = runBlocking {
+        assertEquals(20_000, DavTransport.client.readTimeoutMillis)
+        assertEquals(90_000, DavTransport.streamingClient.readTimeoutMillis)
+        for (honorsRange in listOf(true, false)) {
+            val ranges = mutableListOf<String>()
+            serve({ ex ->
+                ranges.add(ex.requestHeaders.getFirst("Range"))
+                val (start, end) = when {
+                    ranges.size == 1 -> 2 to 4
+                    honorsRange -> 5 to 9
+                    else -> 0 to 9
+                }
+                val body = "0123456789".substring(start, end + 1).toByteArray()
+                if (start > 0) ex.responseHeaders.add("Content-Range", "bytes $start-$end/10")
+                ex.sendResponseHeaders(if (start > 0) 206 else 200, body.size.toLong())
+                ex.responseBody.write(body)
+            }) { source ->
+                DavMediaStream(DavTransport.mediaUri(source.id, "/a.mp3"), { listOf(source) }, { it }).use { media ->
+                    assertEquals(6L, media.open(2, 6))
+                    val bytes = ByteArray(10)
+                    var n = 0
+                    while (true) {
+                        val count = media.read(bytes, n, bytes.size - n)
+                        if (count < 0) break
+                        n += count
+                    }
+                    assertEquals("234567", String(bytes, 0, n))
+                    assertEquals(listOf("bytes=2-7", "bytes=5-"), ranges)
+                }
+            }
+        }
+    }
+
+    @Test fun streamingRetriesAtMostOnceAndRejectsWrongResumeOffset() = runBlocking {
+        for (wrongOffset in listOf(false, true)) {
+            val calls = AtomicInteger()
+            serve({ ex ->
+                val n = calls.incrementAndGet()
+                val start = if (n == 1 || wrongOffset) 0 else 1
+                ex.responseHeaders.add("Content-Range", "bytes $start-$start/4")
+                ex.sendResponseHeaders(206, 1)
+                ex.responseBody.write(42)
+            }) { source ->
+                DavMediaStream("${source.baseUrl}/a.mp3", { listOf(source) }, { it }).use { media ->
+                    val bytes = ByteArray(4)
+                    media.open(0, 4)
+                    assertEquals(1, media.read(bytes, 0, 4))
+                    if (!wrongOffset) assertEquals(1, media.read(bytes, 1, 3))
+                    assertThrows(IOException::class.java) { media.read(bytes, 2, 2) }
+                    assertEquals(2, calls.get())
+                }
+            }
+        }
+    }
+
+    @Test fun mdnsAcceptsUtf8RootAndOptionalIdAndValidatesPaths() {
+        val txt = mapOf("root" to "/音乐".toByteArray(), "id" to " pc-3 ".toByteArray())
+        val peer = LanPairing.mdnsPeer("pc", "192.168.1.9", 1234, txt)
+        assertEquals("/音乐", peer.rootPath)
+        assertEquals("pc-3", peer.deviceId)
+        val legacy = LanPairing.mdnsPeer("pc", peer.host, peer.port, emptyMap())
+        assertNull(legacy.deviceId)
+        assertEquals("/", legacy.rootPath)
+        assertThrows(IllegalArgumentException::class.java) {
+            LanPairing.mdnsPeer(null, peer.host, peer.port, mapOf("root" to "/../unsafe".toByteArray()))
+        }
+    }
+}
