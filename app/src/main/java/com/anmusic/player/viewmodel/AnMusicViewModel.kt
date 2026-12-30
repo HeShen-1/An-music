@@ -205,14 +205,14 @@ internal fun List<WebDavSource>.matchingLanSource(existingId: String?, deviceId:
     if (existingId != null) return find { it.id == existingId }
     if (!deviceId.isNullOrBlank()) find { it.isLanPc && it.deviceId == deviceId }?.let { return it }
     return find {
-        it.isLanPc && (deviceId.isNullOrBlank() || it.deviceId.isNullOrBlank() || it.deviceId == deviceId) &&
+        it.isLanPc && !it.endpointSuperseded && (deviceId.isNullOrBlank() || it.deviceId.isNullOrBlank() || it.deviceId == deviceId) &&
             it.baseUrl.trimEnd('/').equals(baseUrl.trimEnd('/'), ignoreCase = true)
     }
 }
 
 private fun connectionError(message: String?): String =
     message?.takeIf { it.contains("HTTP 401") || it.contains("HTTP 429") ||
-        it == "电脑设备标识无效" || it == "电脑设备标识不匹配，请重新确认地址" }
+        it == LanPairing.SUPERSEDED_MESSAGE || it == "电脑设备标识无效" || it == "电脑设备标识不匹配，请重新确认地址" }
         ?: "无法连接，请检查服务器地址、网络和共享目录"
 
 internal suspend fun StateFlow<AppUiState>.testAndSave(
@@ -226,6 +226,7 @@ internal suspend fun StateFlow<AppUiState>.testAndSave(
     } catch (_: IllegalArgumentException) {
         return "服务器地址或共享目录无效"
     }
+    if (LanPairing.isSupersededAddress(old, source.baseUrl)) return LanPairing.SUPERSEDED_MESSAGE
     val result = WebDavClient.listDirectory(source, source.rootPath)
     result.errorMessage?.let { return connectionError(it) }
     if (source.deviceId != null && result.deviceId != null && source.deviceId != result.deviceId) {
@@ -1035,6 +1036,8 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
 
     suspend fun testWebDavSource(source: WebDavSource): String = withContext(Dispatchers.IO) {
         try {
+            val old = persistence.load().webDavSources.find { it.id == source.id }
+            if (LanPairing.isSupersededAddress(old, source.baseUrl)) return@withContext LanPairing.SUPERSEDED_MESSAGE
             val access = if (source.password.isEmpty()) persistence.sourceForAccess(source) else source
             WebDavClient.testConnection(access).fold(
                 onSuccess = { "连接成功，目录包含 $it 项" },
@@ -1047,8 +1050,15 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    suspend fun saveWebDavSource(source: WebDavSource): String? =
-        saveWebDavSource(source, _uiState.value.webDavSources.find { it.id == source.id }, openRoot = true)
+    suspend fun saveWebDavSource(source: WebDavSource): String? {
+        val old = _uiState.value.webDavSources.find { it.id == source.id }
+        if (LanPairing.isSupersededAddress(old, source.baseUrl)) return LanPairing.SUPERSEDED_MESSAGE
+        if (old?.isLanPc == true && old.baseUrl != source.baseUrl) {
+            if (old.credentialRef != null && source.password.isEmpty()) return "请重新输入 WebDAV 密码"
+            return uiState.testAndSave(source.copy(deviceId = old.deviceId), old, openRoot = true, save = ::saveWebDavSource)
+        }
+        return saveWebDavSource(source, old, openRoot = true)
+    }
 
     private suspend fun saveWebDavSource(source: WebDavSource, old: WebDavSource?, openRoot: Boolean): String? {
         try {
@@ -1178,7 +1188,7 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
             name = name.trim().ifBlank { address.name }, baseUrl = address.baseUrl,
             username = LanPairing.DEFAULT_USERNAME, password = accessKey, rootPath = root,
             allowInsecureHttp = true, isLanPc = true,
-            deviceId = LanPairing.deviceId(deviceId) ?: address.deviceId
+            deviceId = LanPairing.deviceId(deviceId) ?: address.deviceId ?: old?.deviceId
         )
         return uiState.testAndSave(source, old, openRoot = true, save = ::saveWebDavSource)
     }

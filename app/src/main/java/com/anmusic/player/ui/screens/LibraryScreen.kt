@@ -214,6 +214,7 @@ internal fun findMatchingLanSource(
     }
     val peerBase = peer.baseUrl.trimEnd('/').lowercase(Locale.ROOT)
     return lanSources.firstOrNull { src ->
+        if (src.endpointSuperseded) return@firstOrNull false
         val srcDeviceId = normalizeDeviceId(src.deviceId)
         if (peerDeviceId != null && srcDeviceId != null && srcDeviceId != peerDeviceId) {
             false
@@ -241,6 +242,7 @@ internal fun isLanSourceOnline(
     if (srcDeviceId != null && discoveredPeers.any { normalizeDeviceId(it.deviceId) == srcDeviceId }) {
         return true
     }
+    if (source.endpointSuperseded) return false
     val srcBase = source.baseUrl.trimEnd('/').lowercase(Locale.ROOT)
     return discoveredPeers.any { peer ->
         val peerDeviceId = normalizeDeviceId(peer.deviceId)
@@ -3305,6 +3307,13 @@ private fun SavedLanPcRow(
                         maxLines = 1
                     )
                 }
+            }
+            if (source.endpointSuperseded && !addressChanged) {
+                Text(
+                    text = "旧地址已被其他设备占用 · 请扫描更新地址",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.textSecondary
+                )
             }
             Text(
                 text = source.baseUrl,
