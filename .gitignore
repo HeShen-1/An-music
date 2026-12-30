@@ -10,10 +10,11 @@ local.properties
 *.jks
 *.keystore
 
-# IDE
+# IDE & Worktrees
 .idea/
 *.iml
 .vscode/
+.worktrees/
 
 # Android Studio / Profiler / Captures
 captures/
@@ -23,6 +24,43 @@ captures/
 *.aab
 *.ap_
 *.dex
+
+# Subtitles, media samples & local caches
+*.srt
+*.vtt
+*.ass
+*.ssa
+*.sub
+*.lrc
+*.mp4
+*.mkv
+*.mov
+*.webm
+*.avi
+*.m4a
+*.mp3
+*.wav
+*.flac
+subtitles/
+
+# ASR models & Rust CLI build artifacts
+*.tzf
+*.tzf.gz
+*.onnx
+*.onnx.gz
+*.tpar
+*.tpar.gz
+*.bin.gz
+pc-share/tools/tinyasr-cli/target/
+pc-share/tools/tinyasr-cli/models/
+
+# Scratch / temporary notes, internal docs & logs
+docs/
+scratch/
+tmp/
+*.tmp
+*.bak
+*.log
 
 # OS
 .DS_Store

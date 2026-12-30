@@ -58,6 +58,7 @@ import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
 import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.BarChart
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Fullscreen
@@ -72,6 +73,7 @@ import androidx.compose.material.icons.rounded.RepeatOne
 import androidx.compose.material.icons.rounded.ScreenRotation
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
+import androidx.compose.material.icons.rounded.Subtitles
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.AlertDialog
@@ -123,8 +125,10 @@ import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.lifecycle.Lifecycle
@@ -145,6 +149,8 @@ import com.anmusic.player.model.TrackState
 import com.anmusic.player.model.VideoResizeMode
 import com.anmusic.player.model.VideoSortMode
 import com.anmusic.player.model.VideoTrackState
+import com.anmusic.player.subtitle.OnlineSubtitleCandidate
+import com.anmusic.player.subtitle.SrtParser
 import com.anmusic.player.ui.components.AccessibleThinSlider
 import com.anmusic.player.ui.components.HairlineDivider
 import com.anmusic.player.ui.components.MAX_OVERLAY_TRACKS
@@ -161,6 +167,7 @@ import com.anmusic.player.ui.components.formatSpeed
 import com.anmusic.player.ui.components.planOverlayBatch
 import com.anmusic.player.ui.components.playbackStateLabel
 import com.anmusic.player.ui.theme.AnMusicColors
+import com.anmusic.player.viewmodel.VideoSubtitleUiState
 import com.anmusic.player.viewmodel.failureMessage
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
@@ -321,10 +328,14 @@ internal fun toPlayerResizeMode(mode: VideoResizeMode): Int = when (mode) {
 @Composable
 fun VideoScreen(
     mixerState: MixerUiState,
+    subtitleState: VideoSubtitleUiState = VideoSubtitleUiState(),
     allMedia: List<LocalMediaItem>,
     playlists: List<Playlist>,
     mediaStats: Map<String, MediaStat>,
+    tagsByUri: Map<String, List<String>> = emptyMap(),
+    aliases: Map<String, String> = emptyMap(),
     getStatFor: (String) -> MediaStat?,
+    onOpenVideoStats: () -> Unit = {},
     videoPlayer: ExoPlayer?,
     isFullscreen: Boolean,
     isFullscreenLandscape: Boolean,
@@ -357,7 +368,15 @@ fun VideoScreen(
     onAddMediaToPlaylist: (String, List<String>) -> Unit,
     onCreatePlaylist: suspend (String, List<String>) -> String?,
     onAddOverlaysBatch: (List<LocalMediaItem>) -> Unit,
-    onGoToMixer: () -> Unit
+    onGoToMixer: () -> Unit,
+    onSetSubtitleEnabled: (Boolean) -> Unit = {},
+    onAdjustSubtitleOffset: (Long) -> Unit = {},
+    onResetSubtitleOffset: () -> Unit = {},
+    onSearchOnlineSubtitle: (String?) -> Unit = {},
+    onSelectOnlineSubtitleCandidate: (OnlineSubtitleCandidate) -> Unit = {},
+    onGenerateSubtitleOnPc: (String, Boolean) -> Unit = { _, _ -> },
+    onImportSubtitleFile: () -> Unit = {},
+    onClearSubtitle: () -> Unit = {}
 ) {
     val colors = AnMusicColors.current
     val context = LocalContext.current
@@ -372,6 +391,7 @@ fun VideoScreen(
     var gridOrientationFilter by rememberSaveable { mutableStateOf(VideoOrientationFilter.ALL) }
     var gridDurationFilter by rememberSaveable { mutableStateOf(VideoDurationFilter.ALL) }
     var gridSelectedFolderPath by rememberSaveable { mutableStateOf<String?>(null) }
+    var gridSelectedTag by rememberSaveable { mutableStateOf<String?>(null) }
     var gridSortMode by rememberSaveable { mutableStateOf(VideoSortMode.RECENT_MODIFIED) }
     val videoGridState = rememberLazyGridState()
 
@@ -381,6 +401,8 @@ fun VideoScreen(
     var showInVideoMixer by rememberSaveable(uri) { mutableStateOf(false) }
     var showSpeedDialog by rememberSaveable(uri) { mutableStateOf(false) }
     var showVideoSettings by rememberSaveable(uri) { mutableStateOf(false) }
+    var showSubtitleDialog by rememberSaveable(uri) { mutableStateOf(false) }
+    var subtitleClockMs by remember(uri) { mutableLongStateOf(videoState.positionMs) }
     var isTempSpeedActive by remember(uri) { mutableStateOf(false) }
     var isScrubbing by remember(uri) { mutableStateOf(false) }
     var overlayControlPressed by remember(uri) { mutableStateOf(false) }
@@ -451,6 +473,7 @@ fun VideoScreen(
             showInVideoMixer = false
             showVideoSettings = false
             showSpeedDialog = false
+            showSubtitleDialog = false
         }
         if (isInPip || uri == null || isTouchLocked || videoState.errorMessage != null) {
             isScrubbing = false
@@ -484,6 +507,7 @@ fun VideoScreen(
         when {
             showSpeedDialog -> showSpeedDialog = false
             showVideoSettings -> showVideoSettings = false
+            showSubtitleDialog -> showSubtitleDialog = false
             showInVideoMixer -> showInVideoMixer = false
             isTouchLocked -> {
                 onTouchLockChanged(false)
@@ -511,14 +535,30 @@ fun VideoScreen(
     LaunchedEffect(
         controlsVisible, videoState.isPlaying, interaction, showInVideoMixer, isTouchLocked,
         accessibilityEnabled, controlsFocused, headerFocused, showSpeedDialog, showVideoSettings,
-        isInPip, isTempSpeedActive, isScrubbing, overlayControlPressed
+        showSubtitleDialog, isInPip, isTempSpeedActive, isScrubbing, overlayControlPressed
     ) {
         if (controlsVisible && videoState.isPlaying && !showInVideoMixer && !isTouchLocked &&
             !accessibilityEnabled && !controlsFocused && !headerFocused && !showSpeedDialog &&
-            !showVideoSettings && !isInPip && !isTempSpeedActive && !isScrubbing && !overlayControlPressed
+            !showVideoSettings && !showSubtitleDialog && !isInPip && !isTempSpeedActive &&
+            !isScrubbing && !overlayControlPressed
         ) {
             delay(3500)
             controlsVisible = false
+        }
+    }
+
+    // High-precision subtitle clock (120ms tick only when subtitles are active & playing; falls back to videoState.positionMs)
+    LaunchedEffect(videoState.positionMs) {
+        subtitleClockMs = videoState.positionMs
+    }
+    LaunchedEffect(videoPlayer, videoState.isPlaying, subtitleState.enabled, subtitleState.cues.isNotEmpty(), isInPip) {
+        if (videoPlayer != null && videoState.isPlaying && !isInPip &&
+            subtitleState.enabled && subtitleState.cues.isNotEmpty()
+        ) {
+            while (true) {
+                subtitleClockMs = videoPlayer.currentPosition.coerceAtLeast(0L)
+                delay(120)
+            }
         }
     }
 
@@ -538,6 +578,8 @@ fun VideoScreen(
                 allMedia = allMedia,
                 playlists = playlists,
                 mediaStats = mediaStats,
+                tagsByUri = tagsByUri,
+                aliases = aliases,
                 existingOverlayCount = existingOverlayCount,
                 orientationFilter = gridOrientationFilter,
                 onOrientationFilterChange = { gridOrientationFilter = it },
@@ -545,10 +587,13 @@ fun VideoScreen(
                 onDurationFilterChange = { gridDurationFilter = it },
                 selectedFolderPath = gridSelectedFolderPath,
                 onSelectedFolderPathChange = { gridSelectedFolderPath = it },
+                selectedTag = gridSelectedTag,
+                onSelectedTagChange = { gridSelectedTag = it },
                 sortMode = gridSortMode,
                 onSortModeChange = { gridSortMode = it },
                 gridState = videoGridState,
                 getStatFor = getStatFor,
+                onOpenVideoStats = onOpenVideoStats,
                 onOpenVideo = onOpenVideo,
                 onHideMediaItems = onHideMediaItems,
                 onAddMediaToPlaylist = onAddMediaToPlaylist,
@@ -569,7 +614,7 @@ fun VideoScreen(
     val latestOverlayControlPressed by rememberUpdatedState(overlayControlPressed)
     val latestIsScrubbing by rememberUpdatedState(isScrubbing)
     val maxDoubleTapDistancePx = with(density) { 48.dp.toPx() }
-    val gesturesBlocked = isInPip || isTouchLocked || showInVideoMixer || showVideoSettings || showSpeedDialog
+    val gesturesBlocked = isInPip || isTouchLocked || showInVideoMixer || showVideoSettings || showSpeedDialog || showSubtitleDialog
 
     // Lightweight touch-claim applied ONLY to actual interactive buttons & TimelineSlider,
     // leaving static video title, gradient bars, and blank spacing transparent to canvas gestures.
@@ -850,6 +895,44 @@ fun VideoScreen(
             keepScreenOn = videoState.isPlaying || (videoState.playWhenReady && videoState.isBuffering),
             modifier = Modifier.fillMaxSize()
         )
+
+        // Pure-display subtitle overlay (never consumes touch gestures)
+        if (!isInPip && !showInVideoMixer && subtitleState.enabled && subtitleState.cues.isNotEmpty()) {
+            val activeSubtitleText = SrtParser.findActiveCueText(
+                cues = subtitleState.cues,
+                positionMs = subtitleClockMs,
+                offsetMs = subtitleState.offsetMs
+            )
+            if (!activeSubtitleText.isNullOrBlank()) {
+                val isLandscapeNow = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .then(safeModifier)
+                        .padding(
+                            start = if (isLandscapeNow) 48.dp else 18.dp,
+                            end = if (isLandscapeNow) 48.dp else 18.dp,
+                            bottom = when {
+                                controlsVisible && !isTouchLocked -> if (isLandscapeNow) 142.dp else 168.dp
+                                else -> if (isLandscapeNow) 22.dp else 30.dp
+                            }
+                        )
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(Color(0xBD000000))
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = activeSubtitleText,
+                        color = Color.White,
+                        fontSize = if (isLandscapeNow) 17.sp else 15.sp,
+                        lineHeight = if (isLandscapeNow) 23.sp else 21.sp,
+                        fontWeight = FontWeight.Medium,
+                        textAlign = TextAlign.Center
+                    )
+                }
+            }
+        }
 
         // Keyboard / D-pad / TalkBack focusable canvas target so controls can always be toggled from a clean screen
         Box(
@@ -1187,6 +1270,21 @@ fun VideoScreen(
                                 modifier = interactiveOverlayModifier,
                                 onClick = { interaction++; showVideoSettings = true }
                             )
+                            val subtitleActive = subtitleState.enabled && subtitleState.cues.isNotEmpty()
+                            MinimalIconButton(
+                                icon = Icons.Rounded.Subtitles,
+                                contentDescription = "字幕设置、搜索与时间轴微调",
+                                stateDescriptionText = when {
+                                    subtitleActive -> "已开启（${subtitleState.cues.size} 条）"
+                                    subtitleState.cues.isNotEmpty() -> "已加载但已隐藏"
+                                    else -> "未加载字幕"
+                                },
+                                tint = if (subtitleActive) Color.White else Color(0xBBFFFFFF),
+                                containerColor = if (subtitleActive) Color(0x33FFFFFF) else Color.Transparent,
+                                visualSize = 32.dp,
+                                modifier = interactiveOverlayModifier,
+                                onClick = { interaction++; showSubtitleDialog = true }
+                            )
                             MinimalIconButton(
                                 icon = Icons.Rounded.Lock,
                                 contentDescription = "锁屏防误触",
@@ -1321,6 +1419,21 @@ fun VideoScreen(
             onDismiss = { showSpeedDialog = false; interaction++ }
         )
     }
+
+    if (showSubtitleDialog && !isInPip && !isTouchLocked && !showInVideoMixer) {
+        VideoSubtitleDialog(
+            subtitleState = subtitleState,
+            onSetEnabled = onSetSubtitleEnabled,
+            onAdjustOffset = onAdjustSubtitleOffset,
+            onResetOffset = onResetSubtitleOffset,
+            onSearchOnline = onSearchOnlineSubtitle,
+            onSelectCandidate = onSelectOnlineSubtitleCandidate,
+            onGenerateOnPc = onGenerateSubtitleOnPc,
+            onImportFile = onImportSubtitleFile,
+            onClearSubtitle = onClearSubtitle,
+            onDismiss = { showSubtitleDialog = false; interaction++ }
+        )
+    }
 }
 
 @OptIn(UnstableApi::class)
@@ -1330,6 +1443,8 @@ private fun LocalVideoGridScreen(
     allMedia: List<LocalMediaItem>,
     playlists: List<Playlist>,
     mediaStats: Map<String, MediaStat>,
+    tagsByUri: Map<String, List<String>>,
+    aliases: Map<String, String>,
     existingOverlayCount: Int,
     orientationFilter: VideoOrientationFilter,
     onOrientationFilterChange: (VideoOrientationFilter) -> Unit,
@@ -1337,10 +1452,13 @@ private fun LocalVideoGridScreen(
     onDurationFilterChange: (VideoDurationFilter) -> Unit,
     selectedFolderPath: String?,
     onSelectedFolderPathChange: (String?) -> Unit,
+    selectedTag: String?,
+    onSelectedTagChange: (String?) -> Unit,
     sortMode: VideoSortMode,
     onSortModeChange: (VideoSortMode) -> Unit,
     gridState: LazyGridState,
     getStatFor: (String) -> MediaStat?,
+    onOpenVideoStats: () -> Unit,
     onOpenVideo: (LocalMediaItem, List<LocalMediaItem>) -> Unit,
     onHideMediaItems: (List<String>) -> Unit,
     onAddMediaToPlaylist: (String, List<String>) -> Unit,
@@ -1378,14 +1496,16 @@ private fun LocalVideoGridScreen(
         }
     }
 
-    val filteredSortedVideos = remember(allVideos, orientationFilter, durationFilter, selectedFolderPath, sortMode, mediaStats, getStatFor) {
+    val filteredSortedVideos = remember(
+        allVideos, orientationFilter, selectedFolderPath, sortMode, mediaStats, getStatFor
+    ) {
         filterAndSortVideos(
             videos = allVideos,
             orientation = orientationFilter,
-            duration = durationFilter,
+            duration = VideoDurationFilter.ALL,
             folderPath = selectedFolderPath,
             sortMode = sortMode,
-            playCountOf = { uri -> getStatFor(uri)?.playCount ?: 0 }
+            playCountOf = { uri -> getStatFor(uri)?.totalPlayCount ?: 0 }
         )
     }
 
@@ -1420,7 +1540,6 @@ private fun LocalVideoGridScreen(
         else videoFolders.firstOrNull { it.first == selectedFolderPath }?.second ?: "全部文件夹"
     }
     val hasActiveFilter = orientationFilter != VideoOrientationFilter.ALL ||
-        durationFilter != VideoDurationFilter.ALL ||
         selectedFolderPath != null
 
     Column(
@@ -1473,15 +1592,28 @@ private fun LocalVideoGridScreen(
             }
             HairlineDivider()
         } else {
-            // Compact top filter & sort bar directly at top (no "视频" heading)
+            // Compact top filter & sort bar directly at top (with Video Stats entry)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 12.dp, vertical = 2.dp),
+                    .padding(horizontal = 8.dp, vertical = 2.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
+                MinimalIconButton(
+                    icon = Icons.Rounded.BarChart,
+                    contentDescription = "打开视频统计与标签看板",
+                    tint = colors.textPrimary,
+                    onClick = onOpenVideoStats
+                )
+                Box(
+                    modifier = Modifier
+                        .padding(horizontal = 2.dp)
+                        .width(1.dp)
+                        .height(14.dp)
+                        .background(colors.divider)
+                )
                 Row(
                     modifier = Modifier.selectableGroup(),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -1579,30 +1711,6 @@ private fun LocalVideoGridScreen(
                         }
                     }
                 }
-            }
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                Row(
-                    modifier = Modifier.selectableGroup(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    VideoDurationFilter.entries.forEach { filter ->
-                        MinimalActionChip(
-                            label = filter.label,
-                            selected = durationFilter == filter,
-                            compact = true,
-                            selectionRole = Role.RadioButton,
-                            onClick = { onDurationFilterChange(filter) }
-                        )
-                    }
-                }
                 if (hasActiveFilter) {
                     MinimalTextControl(
                         label = "重置",
@@ -1611,6 +1719,7 @@ private fun LocalVideoGridScreen(
                             onOrientationFilterChange(VideoOrientationFilter.ALL)
                             onDurationFilterChange(VideoDurationFilter.ALL)
                             onSelectedFolderPathChange(null)
+                            onSelectedTagChange(null)
                         }
                     )
                 }
@@ -1627,12 +1736,13 @@ private fun LocalVideoGridScreen(
                 )
                 filteredSortedVideos.isEmpty() -> MinimalEmptyState(
                     title = "暂无符合筛选条件的视频",
-                    subtitle = "可调整方向、时长或文件夹筛选。",
+                    subtitle = "可调整方向、时长、标签或文件夹筛选。",
                     actionLabel = "重置筛选",
                     onAction = {
                         onOrientationFilterChange(VideoOrientationFilter.ALL)
                         onDurationFilterChange(VideoDurationFilter.ALL)
                         onSelectedFolderPathChange(null)
+                        onSelectedTagChange(null)
                     }
                 )
                 else -> LazyVerticalGrid(
@@ -1765,10 +1875,16 @@ private fun LocalVideoGridScreen(
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.padding(horizontal = 2.dp)
                             )
-                            if (item.folderName.isNotBlank()) {
+                            val itemTags = tagsByUri[aliases[item.uri] ?: item.uri].orEmpty()
+                            val subtitleLine = if (itemTags.isNotEmpty()) {
+                                itemTags.take(3).joinToString(" · ")
+                            } else {
+                                item.folderName
+                            }
+                            if (subtitleLine.isNotBlank()) {
                                 Spacer(modifier = Modifier.height(2.dp))
                                 Text(
-                                    text = item.folderName,
+                                    text = subtitleLine,
                                     style = MaterialTheme.typography.labelSmall,
                                     color = colors.textSecondary,
                                     maxLines = 1,
@@ -2268,6 +2384,287 @@ private fun VideoSurface(
             if (view.player !== player) view.player = player
             if (view.resizeMode != targetResizeMode) view.resizeMode = targetResizeMode
             if (view.keepScreenOn != keepScreenOn) view.keepScreenOn = keepScreenOn
+        }
+    )
+}
+
+@kotlin.OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun VideoSubtitleDialog(
+    subtitleState: VideoSubtitleUiState,
+    onSetEnabled: (Boolean) -> Unit,
+    onAdjustOffset: (Long) -> Unit,
+    onResetOffset: () -> Unit,
+    onSearchOnline: (String?) -> Unit,
+    onSelectCandidate: (OnlineSubtitleCandidate) -> Unit,
+    onGenerateOnPc: (String, Boolean) -> Unit,
+    onImportFile: () -> Unit,
+    onClearSubtitle: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val colors = AnMusicColors.current
+    var searchText by rememberSaveable(subtitleState.mediaUri, subtitleState.detectedCode) {
+        mutableStateOf(subtitleState.detectedCode.orEmpty())
+    }
+    var pcLangMode by rememberSaveable(subtitleState.mediaUri) { mutableStateOf("ja") }
+    val hasCues = subtitleState.cues.isNotEmpty()
+    val busy = subtitleState.isSearching || subtitleState.isGeneratingOnPc
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = colors.background,
+        title = {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text("字幕", color = colors.textPrimary, fontWeight = FontWeight.SemiBold)
+                if (hasCues) {
+                    Switch(
+                        checked = subtitleState.enabled,
+                        onCheckedChange = onSetEnabled
+                    )
+                }
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                // Current subtitle status
+                if (hasCues) {
+                    Text(
+                        text = "${subtitleState.label ?: "已加载字幕"}（${subtitleState.cues.size} 条）",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.textSecondary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                } else {
+                    Text(
+                        text = if (subtitleState.isLoading) "正在检测本地缓存字幕…" else "当前视频尚未加载字幕",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.textSecondary
+                    )
+                }
+
+                subtitleState.statusMessage?.let { msg ->
+                    Text(
+                        text = msg,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.textPrimary,
+                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }
+                    )
+                }
+
+                // Time offset controls (shown whenever cues exist)
+                if (hasCues) {
+                    HairlineDivider()
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = "时间轴微调",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium,
+                            color = colors.textPrimary
+                        )
+                        Text(
+                            text = SrtParser.formatOffsetLabel(subtitleState.offsetMs),
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = colors.textPrimary
+                        )
+                    }
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        MinimalActionChip(label = "-2s", selected = false, compact = true, onClick = { onAdjustOffset(-2000L) })
+                        MinimalActionChip(label = "-0.5s", selected = false, compact = true, onClick = { onAdjustOffset(-500L) })
+                        MinimalActionChip(
+                            label = "重置",
+                            selected = subtitleState.offsetMs == 0L,
+                            compact = true,
+                            onClick = onResetOffset
+                        )
+                        MinimalActionChip(label = "+0.5s", selected = false, compact = true, onClick = { onAdjustOffset(500L) })
+                        MinimalActionChip(label = "+2s", selected = false, compact = true, onClick = { onAdjustOffset(2000L) })
+                    }
+                    Text(
+                        text = "“+”让字幕延后出现，“-”让字幕提前出现（自动按视频记忆）",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.textTertiary
+                    )
+                }
+
+                HairlineDivider()
+
+                // Online search section (SubtitleCat public source)
+                Text(
+                    text = "公开源按番号搜索中文字幕",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium,
+                    color = colors.textPrimary
+                )
+                OutlinedTextField(
+                    value = searchText,
+                    onValueChange = { searchText = it },
+                    singleLine = true,
+                    placeholder = { Text("输入番号（如 SONE-340）", style = MaterialTheme.typography.bodySmall) },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    MinimalActionChip(
+                        label = if (subtitleState.isSearching) "搜索中…" else "联网搜中字",
+                        selected = true,
+                        onClick = {
+                            if (!busy) onSearchOnline(searchText)
+                        }
+                    )
+                    MinimalActionChip(
+                        label = "导入本地 .srt",
+                        selected = false,
+                        onClick = onImportFile
+                    )
+                }
+
+                HairlineDivider()
+
+                // LAN PC generation section (TinyASR + Ollama on pc-share)
+                Text(
+                    text = if (subtitleState.lanPcAvailable) {
+                        "局域网电脑识别翻译（${subtitleState.lanPcName ?: "pc-share"}）"
+                    } else {
+                        "局域网电脑识别翻译（TinyASR + Ollama）"
+                    },
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium,
+                    color = colors.textPrimary
+                )
+                if (subtitleState.lanPcAvailable) {
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        MinimalActionChip(
+                            label = "日语→译中文",
+                            selected = pcLangMode == "ja",
+                            compact = true,
+                            onClick = { pcLangMode = "ja" }
+                        )
+                        MinimalActionChip(
+                            label = "中文直出",
+                            selected = pcLangMode == "zh",
+                            compact = true,
+                            onClick = { pcLangMode = "zh" }
+                        )
+                        MinimalActionChip(
+                            label = "自动判断",
+                            selected = pcLangMode == "auto",
+                            compact = true,
+                            onClick = { pcLangMode = "auto" }
+                        )
+                    }
+                    MinimalActionChip(
+                        label = if (subtitleState.isGeneratingOnPc) {
+                            val pct = ((subtitleState.pcProgress ?: 0f) * 100).roundToInt()
+                            "电脑端生成中 ($pct%)…"
+                        } else {
+                            "电脑端生成中文字幕"
+                        },
+                        selected = subtitleState.isGeneratingOnPc,
+                        onClick = {
+                            if (!busy) {
+                                onGenerateOnPc(pcLangMode, pcLangMode != "zh")
+                            }
+                        }
+                    )
+                } else {
+                    Text(
+                        text = "配对局域网电脑（pc-share）后，可直接由电脑跑 TinyASR + Ollama 生成字幕并缓存到手机。",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.textTertiary
+                    )
+                }
+
+                // Online candidate switcher (when multiple versions exist for the same code)
+                if (subtitleState.candidates.size > 1) {
+                    HairlineDivider()
+                    Text(
+                        text = "切换其他候选版本（若时间轴或译文不合适）",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = colors.textSecondary
+                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        subtitleState.candidates.take(5).forEach { cand ->
+                            val ratingMark = when {
+                                cand.rating > 0 -> "👍"
+                                cand.rating < 0 -> "👎"
+                                else -> ""
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .border(1.dp, colors.divider, RoundedCornerShape(8.dp))
+                                    .clickable(enabled = !subtitleState.isSearching) { onSelectCandidate(cand) }
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = cand.title,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = colors.textPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = listOfNotNull(
+                                            "原语:${cand.sourceLanguage}",
+                                            cand.sizeLabel.takeIf { it.isNotBlank() },
+                                            "${cand.downloads}次下载",
+                                            ratingMark.takeIf { it.isNotEmpty() }
+                                        ).joinToString(" · "),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = colors.textTertiary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (hasCues) {
+                    HairlineDivider()
+                    TextButton(
+                        onClick = onClearSubtitle,
+                        modifier = Modifier.align(Alignment.End)
+                    ) {
+                        Text("清除当前视频缓存字幕", color = colors.textSecondary)
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text("完成", color = colors.textPrimary, fontWeight = FontWeight.SemiBold)
+            }
         }
     )
 }

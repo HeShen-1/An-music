@@ -42,3 +42,17 @@ go test -v -race ./...
 ```
 
 Windows x64 图形程序生成在 `dist/anmusic-share.exe`。Linux 和 macOS 可运行 `go run . --dir "/path/to/media" --dir "/path/to/videos"`。配置位于系统用户配置目录下的 `AnMusicShare/config.json`。
+
+## 局域网字幕生成服务（TinyASR + Ollama）
+
+`pc-share` 内置 `/_anmusic/subtitles/...` 局域网字幕接口（复用同一套访问密钥认证），手机端 AnMusic 可直接请求电脑为视频生成中文字幕并落盘缓存（中文直出、日语经 Ollama 上下文翻译为中文，避免重复识别）：
+
+```sh
+./anmusic-share --dir "/path/to/videos" \
+  --ollama-url "http://127.0.0.1:11434" \
+  --ollama-model "qwen3:8b"
+```
+
+- **Ollama 日译中**：默认自动连接本机 `http://127.0.0.1:11434` 并优先选用 `qwen3:8b` / `qwen2.5:7b` 等模型（自动关闭 thinking 加速翻译）。
+- **TinyASR 语音识别**：参考 [tools/tinyasr-cli/README.md](tools/tinyasr-cli/README.md) 编译 `tinyasr-cli` 并放入 `AnMusicShare/bin/`，或通过 `--asr-cmd` 自定义命令模板（支持 `{audio}` `{lang}` `{out}` 占位符）。
+- **缓存目录**：识别原文（`raw_ja.srt` / `raw_zh.srt`）与译文（`zh.srt`）自动保存在 `AnMusicShare/subtitles/`，同一视频或番号不会重复识别。

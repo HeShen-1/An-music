@@ -6,13 +6,18 @@ import androidx.media3.common.util.UnstableApi
 import com.anmusic.player.audio.MultiTrackPlaybackEngine
 import com.anmusic.player.data.AppPersistenceRepository
 import com.anmusic.player.data.LocalMediaScanner
+import com.anmusic.player.subtitle.SubtitleRepository
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import java.io.File
 
 class AnMusicApp : Application() {
 
     lateinit var persistenceRepository: AppPersistenceRepository
+        private set
+
+    lateinit var subtitleRepository: SubtitleRepository
         private set
 
     lateinit var mediaScanner: LocalMediaScanner
@@ -25,6 +30,7 @@ class AnMusicApp : Application() {
     override fun onCreate() {
         super.onCreate()
         persistenceRepository = AppPersistenceRepository(filesDir, noBackupFilesDir)
+        subtitleRepository = SubtitleRepository(File(filesDir, "subtitles"))
         CoroutineScope(Dispatchers.IO).launch { persistenceRepository.awaitLoaded() }
         mediaScanner = LocalMediaScanner(applicationContext)
     }

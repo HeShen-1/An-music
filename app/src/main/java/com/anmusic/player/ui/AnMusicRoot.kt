@@ -48,11 +48,13 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
+import com.anmusic.player.data.AudioPreferenceEngine.StatsMediaScope
 import com.anmusic.player.ui.components.HairlineDivider
 import com.anmusic.player.ui.screens.AppLockScreen
 import com.anmusic.player.ui.screens.LibraryScreen
 import com.anmusic.player.ui.screens.MixerScreen
 import com.anmusic.player.ui.screens.SettingsScreen
+import com.anmusic.player.ui.screens.StatsScreen
 import com.anmusic.player.ui.screens.VideoScreen
 import com.anmusic.player.ui.theme.AnMusicColors
 import com.anmusic.player.viewmodel.AnMusicViewModel
@@ -91,7 +93,8 @@ fun AnMusicRoot(
     onRotateFullscreenOrientation: () -> Unit,
     onEnterPip: (() -> Unit)?,
     onRequestMediaPermissions: () -> Unit,
-    onLaunchSafFolderPicker: () -> Unit
+    onLaunchSafFolderPicker: () -> Unit,
+    onLaunchSubtitlePicker: () -> Unit = {}
 ) {
     val appState by viewModel.uiState.collectAsStateWithLifecycle()
     val playback by viewModel.libraryPlayback.collectAsStateWithLifecycle()
@@ -113,8 +116,11 @@ fun AnMusicRoot(
     val pip = appState.isInPictureInPicture
     val immersive = pip || (isFullscreenVideo && appState.destination == MainDestination.VIDEO)
 
-    BackHandler(enabled = appState.showSettingsSheet && !immersive && !appState.isAppLocked) {
-        viewModel.setSettingsVisible(false)
+    BackHandler(enabled = (appState.showSettingsSheet || appState.showStatsScreen) && !immersive && !appState.isAppLocked) {
+        when {
+            appState.showSettingsSheet -> viewModel.setSettingsVisible(false)
+            appState.showStatsScreen -> viewModel.setStatsVisible(false)
+        }
     }
 
     if (!appState.loaded || appState.isAppLocked) {
@@ -220,7 +226,7 @@ fun AnMusicRoot(
         },
         snackbarHost = { if (!pip) SnackbarHost(hostState = snackbarHostState) },
         bottomBar = {
-            if (!immersive && !appState.showSettingsSheet) {
+            if (!immersive && !appState.showSettingsSheet && !appState.showStatsScreen) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -333,6 +339,24 @@ fun AnMusicRoot(
                     )
                 }
 
+                appState.showStatsScreen && !immersive -> {
+                    StatsScreen(
+                        appState = appState,
+                        playback = playback,
+                        buildDashboard = viewModel::buildAudioDashboard,
+                        getStatFor = viewModel::getStatFor,
+                        onSelectScope = viewModel::setStatsScope,
+                        onPlayAudio = viewModel::onMediaItemClicked,
+                        onAddOverlay = viewModel::addAsOverlayTrack,
+                        onSyncRemoteCatalog = viewModel::syncRemoteAudioCatalog,
+                        onScrapeJavMetadata = viewModel::scrapeJavVideoMetadata,
+                        onAutoTagAllMedia = { viewModel.autoTagAllMedia(silent = false) },
+                        onAddCustomKeyword = viewModel::addCustomPreferenceKeyword,
+                        onRemoveCustomKeyword = viewModel::removeCustomPreferenceKeyword,
+                        onToggleBlockedKeyword = viewModel::toggleBlockedPreferenceKeyword
+                    )
+                }
+
                 !pip && appState.destination == MainDestination.LIBRARY -> LibraryScreen(
                     appState = appState,
                     playback = playback,
@@ -340,6 +364,7 @@ fun AnMusicRoot(
                     onRequestPermission = onRequestMediaPermissions,
                     onImportSafFolder = onLaunchSafFolderPicker,
                     onRescan = viewModel::rescanLibrary,
+                    onOpenStats = { viewModel.setStatsVisible(true, StatsMediaScope.AUDIO) },
                     onOpenSettings = { viewModel.setSettingsVisible(true) },
                     onSelectTab = viewModel::setLibraryTab,
                     onSearchQueryChange = viewModel::setSearchQuery,
@@ -442,10 +467,14 @@ fun AnMusicRoot(
 
                 else -> VideoScreen(
                     mixerState = viewModel.mixerState.collectAsStateWithLifecycle().value,
+                    subtitleState = viewModel.videoSubtitleState.collectAsStateWithLifecycle().value,
                     allMedia = appState.allMedia,
                     playlists = appState.playlists,
                     mediaStats = appState.mediaStats,
+                    tagsByUri = appState.tagsByUri,
+                    aliases = appState.aliases,
                     getStatFor = viewModel::getStatFor,
+                    onOpenVideoStats = { viewModel.setStatsVisible(true, StatsMediaScope.VIDEO) },
                     videoPlayer = viewModel.getVideoExoPlayer(),
                     isFullscreen = isFullscreenVideo,
                     isFullscreenLandscape = isFullscreenLandscape,
@@ -484,7 +513,15 @@ fun AnMusicRoot(
                     onGoToMixer = {
                         if (isFullscreenVideo) onToggleFullscreenVideo()
                         viewModel.setDestination(MainDestination.MIXER)
-                    }
+                    },
+                    onSetSubtitleEnabled = viewModel::setVideoSubtitlesEnabled,
+                    onAdjustSubtitleOffset = viewModel::adjustVideoSubtitleOffset,
+                    onResetSubtitleOffset = viewModel::resetVideoSubtitleOffset,
+                    onSearchOnlineSubtitle = viewModel::searchOnlineVideoSubtitle,
+                    onSelectOnlineSubtitleCandidate = viewModel::selectOnlineSubtitleCandidate,
+                    onGenerateSubtitleOnPc = viewModel::generateVideoSubtitleOnLanPc,
+                    onImportSubtitleFile = onLaunchSubtitlePicker,
+                    onClearSubtitle = viewModel::clearCurrentVideoSubtitle
                 )
             }
         }

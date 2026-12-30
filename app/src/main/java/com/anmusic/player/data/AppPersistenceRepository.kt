@@ -24,8 +24,16 @@ import com.anmusic.player.model.WebDavSource
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.coroutines.coroutineContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -45,6 +53,21 @@ class AppPersistenceRepository(private val storageDir: File, privateDir: File = 
 ) {
     val browser = WebDavBrowser(::listDirectory)
     val security = SecurityStore(File(privateDir, "lock-v1.json"))
+    private val remoteCatalog = RemoteAudioCatalogCache(File(storageDir, "remote_audio_catalog_v1.json"))
+    val remoteAudioCatalog = remoteCatalog.catalog
+    private val javMetadataCache = JavMetadataCache(File(storageDir, "jav_metadata_cache_v1.json"))
+    val javMetadata = javMetadataCache.metadata
+    data class RemoteCatalogSyncResult(
+        val syncedSources: Int,
+        val failedSources: Int,
+        val totalAudioCount: Int
+    )
+    data class JavScrapeSummary(
+        val requested: Int,
+        val fetched: Int,
+        val failed: Int,
+        val totalCached: Int
+    )
     data class PrivacyMask(val enabled: Boolean, val title: String)
     private val mask = MutableStateFlow(PrivacyMask(true, "专注白噪音"))
     val privacyMask = mask.asStateFlow()
@@ -54,6 +77,7 @@ class AppPersistenceRepository(private val storageDir: File, privateDir: File = 
         committedStats.value = state.mediaStats
         cached = state
         mask.value = PrivacyMask(state.settings.privacyMaskNotification, state.settings.privacyMaskTitle)
+        remoteCatalog.pruneSources(state.webDavSources.mapTo(hashSetOf()) { it.id })
         return state
     }
 
@@ -79,6 +103,9 @@ class AppPersistenceRepository(private val storageDir: File, privateDir: File = 
         val hiddenMediaUris: Set<String> = emptySet(),
         val hiddenFolderPaths: Set<String> = emptySet(),
         val hiddenDisplayNames: Map<String, String> = emptyMap(),
+        val customPreferenceKeywords: List<String> = emptyList(),
+        val blockedPreferenceKeywords: Set<String> = emptySet(),
+        val autoTagVersion: Int = 0,
         // Memory only. A later playlist, preset or playback write can promote these entries.
         internal val currentBrowsedRemoteMedia: Map<String, LocalMediaItem> = emptyMap()
     ) {
@@ -283,28 +310,167 @@ class AppPersistenceRepository(private val storageDir: File, privateDir: File = 
         val result = try { WebDavClient.listDirectory(sourceForAccess(source), path) }
             catch (e: java.security.GeneralSecurityException) { return@withContext WebDavClient.ListResult(emptyList(), "请重新输入 WebDAV 密码") }
             catch (e: java.io.IOException) { return@withContext WebDavClient.ListResult(emptyList(), e.message) }
-        if (result.errorMessage == null) update { state ->
-            if (source !in state.webDavSources) return@update state
-            val recent = LinkedHashMap(state.currentBrowsedRemoteMedia)
-            val referenced = state.referencedUris()
-            val known = mutableMapOf<String, String>()
-            for (entry in result.entries) {
-                val item = entry.mediaItem ?: continue
-                recent.remove(item.uri)
-                recent[item.uri] = item
-                // Only migrate real legacy references. An alias per browsed file would also grow unbounded.
-                if (entry.fullUrl !in referenced) continue
-                val origin = runCatching { DavTransport.resolveMedia(entry.fullUrl, state.webDavSources).first }.getOrNull()
-                if (origin?.id == source.id) known[entry.fullUrl] = item.uri
+        if (result.errorMessage == null) {
+            remoteCatalog.mergeDirectory(
+                sourceId = source.id,
+                directoryPath = path,
+                audioItems = result.entries.mapNotNull { it.mediaItem }
+            )
+            update { state ->
+                if (source !in state.webDavSources) return@update state
+                val recent = LinkedHashMap(state.currentBrowsedRemoteMedia)
+                val referenced = state.referencedUris()
+                val known = mutableMapOf<String, String>()
+                for (entry in result.entries) {
+                    val item = entry.mediaItem ?: continue
+                    recent.remove(item.uri)
+                    recent[item.uri] = item
+                    // Only migrate real legacy references. An alias per browsed file would also grow unbounded.
+                    if (entry.fullUrl !in referenced) continue
+                    val origin = runCatching { DavTransport.resolveMedia(entry.fullUrl, state.webDavSources).first }.getOrNull()
+                    if (origin?.id == source.id) known[entry.fullUrl] = item.uri
+                }
+                while (recent.size > MAX_RECENT_REMOTE) recent.remove(recent.keys.first())
+                val sources = if (source.deviceId == null && result.deviceId != null) state.webDavSources.map {
+                    if (it == source) it.copy(deviceId = result.deviceId) else it
+                } else state.webDavSources
+                val browsed = state.copy(webDavSources = sources, currentBrowsedRemoteMedia = recent)
+                if (known.isEmpty()) browsed else reconcileIdentity(browsed, known, recent.keys)
             }
-            while (recent.size > MAX_RECENT_REMOTE) recent.remove(recent.keys.first())
-            val sources = if (source.deviceId == null && result.deviceId != null) state.webDavSources.map {
-                if (it == source) it.copy(deviceId = result.deviceId) else it
-            } else state.webDavSources
-            val browsed = state.copy(webDavSources = sources, currentBrowsedRemoteMedia = recent)
-            if (known.isEmpty()) browsed else reconcileIdentity(browsed, known, recent.keys)
         }
         result
+    }
+
+    suspend fun syncRemoteAudioCatalog(sources: List<WebDavSource>): RemoteCatalogSyncResult = withContext(Dispatchers.IO) {
+        var synced = 0
+        var failed = 0
+        val maxDepth = 5
+        val maxDirsPerSource = 120
+        val maxAudioPerSource = 3_000
+        for (source in sources) {
+            coroutineContext.ensureActive()
+            val resolved = try {
+                sourceForAccess(source)
+            } catch (_: Exception) {
+                failed++
+                continue
+            }
+            val rootPath = source.rootPath.ifBlank { "/" }
+            val queue = ArrayDeque<Pair<String, Int>>()
+            val visited = hashSetOf<String>()
+            val discovered = LinkedHashMap<String, LocalMediaItem>()
+            queue.add(rootPath to 0)
+            visited.add(rootPath.trimEnd('/').ifEmpty { "/" })
+            var rootSucceeded = false
+            var dirsVisited = 0
+
+            while (queue.isNotEmpty() && dirsVisited < maxDirsPerSource && discovered.size < maxAudioPerSource) {
+                coroutineContext.ensureActive()
+                val (currentPath, depth) = queue.removeFirst()
+                val res = try {
+                    WebDavClient.listDirectory(resolved, currentPath)
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    null
+                }
+                if (res == null || res.errorMessage != null) {
+                    if (dirsVisited == 0) break
+                    continue
+                }
+                if (dirsVisited == 0) rootSucceeded = true
+                dirsVisited++
+                for (entry in res.entries) {
+                    if (entry.isDirectory) {
+                        if (depth < maxDepth) {
+                            val norm = entry.path.trimEnd('/').ifEmpty { "/" }
+                            if (visited.add(norm)) queue.add(entry.path to (depth + 1))
+                        }
+                    } else {
+                        val item = entry.mediaItem
+                        if (item != null && discovered.size < maxAudioPerSource) {
+                            discovered[item.uri] = item
+                        }
+                    }
+                }
+            }
+            if (rootSucceeded) {
+                remoteCatalog.replaceSource(source.id, discovered.values.toList())
+                synced++
+            } else {
+                failed++
+            }
+        }
+        RemoteCatalogSyncResult(
+            syncedSources = synced,
+            failedSources = failed,
+            totalAudioCount = remoteCatalog.catalog.value.size
+        )
+    }
+
+    suspend fun scrapeJavMetadata(
+        codes: List<String>,
+        onProgress: (done: Int, total: Int) -> Unit = { _, _ -> }
+    ): JavScrapeSummary = withContext(Dispatchers.IO) {
+        val uniqueCodes = codes.map(JavMetadataCache::normalizeCodeKey)
+            .filter { it.isNotEmpty() }
+            .distinct()
+        val existing = javMetadataCache.metadata.value
+        val missing = uniqueCodes.filterNot { it in existing }
+        if (missing.isEmpty()) {
+            return@withContext JavScrapeSummary(
+                requested = 0,
+                fetched = 0,
+                failed = 0,
+                totalCached = existing.size
+            )
+        }
+        val semaphore = Semaphore(3)
+        val completed = AtomicInteger(0)
+        val fetchedItems = java.util.Collections.synchronizedList(mutableListOf<JavVideoMetadata>())
+        val failedCount = AtomicInteger(0)
+
+        coroutineScope {
+            missing.map { code ->
+                async {
+                    semaphore.withPermit {
+                        coroutineContext.ensureActive()
+                        val result = JavMetadataScraper.lookup(code)
+                        if (result != null) {
+                            fetchedItems.add(result)
+                            javMetadataCache.putAll(listOf(result))
+                        } else {
+                            failedCount.incrementAndGet()
+                        }
+                        onProgress(completed.incrementAndGet(), missing.size)
+                    }
+                }
+            }.awaitAll()
+        }
+
+        JavScrapeSummary(
+            requested = missing.size,
+            fetched = fetchedItems.size,
+            failed = failedCount.get(),
+            totalCached = javMetadataCache.metadata.value.size
+        )
+    }
+
+    fun promoteCatalogRemoteMedia(item: LocalMediaItem) {
+        if (!item.isWebDav) return
+        val sourceId = item.webDavSourceId ?: return
+        writeScope.launch {
+            runCatching {
+                update { state ->
+                    if (state.webDavSources.none { it.id == sourceId }) return@update state
+                    if (state.remoteMedia[item.uri] == item) return@update state
+                    state.copy(
+                        remoteMedia = state.remoteMedia + (item.uri to item),
+                        currentBrowsedRemoteMedia = state.currentBrowsedRemoteMedia + (item.uri to item)
+                    )
+                }
+            }
+        }
     }
 
     private fun readValid(file: File): PersistedState? {
@@ -514,8 +680,13 @@ class AppPersistenceRepository(private val storageDir: File, privateDir: File = 
                         statsBatch.forEach { (key, value) ->
                             val uri = state.aliases[key] ?: key
                             val old = stats[uri] ?: MediaStat(uri)
-                            stats[uri] = MediaStat(uri, old.playCount + value.playCountDelta, old.totalListenMs + value.listenMsDelta,
-                                maxOf(old.lastPlayedAtMs, value.playedAtMs))
+                            stats[uri] = MediaStat(
+                                mediaUri = uri,
+                                playCount = old.playCount + value.playCountDelta,
+                                totalListenMs = old.totalListenMs + value.listenMsDelta,
+                                lastPlayedAtMs = maxOf(old.lastPlayedAtMs, value.playedAtMs),
+                                openCount = old.openCount + value.openCountDelta
+                            )
                         }
                         state.copy(mediaStats = stats, resumePositionsMs = mergePositions(state, positionsBatch))
                     }
@@ -538,8 +709,12 @@ class AppPersistenceRepository(private val storageDir: File, privateDir: File = 
         }
     }
 
-    private fun StatDelta.plus(value: StatDelta) = StatDelta(playCountDelta + value.playCountDelta,
-        listenMsDelta + value.listenMsDelta, maxOf(playedAtMs, value.playedAtMs))
+    private fun StatDelta.plus(value: StatDelta) = StatDelta(
+        playCountDelta + value.playCountDelta,
+        listenMsDelta + value.listenMsDelta,
+        maxOf(playedAtMs, value.playedAtMs),
+        openCountDelta + value.openCountDelta
+    )
 
     fun enqueueStatUpdates(deltas: Map<String, StatDelta>, onCommitted: ((Map<String, MediaStat>) -> Unit)? = null) =
         enqueuePlayback(emptyMap(), deltas, onCommitted)
@@ -547,7 +722,8 @@ class AppPersistenceRepository(private val storageDir: File, privateDir: File = 
     data class StatDelta(
         val playCountDelta: Int,
         val listenMsDelta: Long,
-        val playedAtMs: Long
+        val playedAtMs: Long,
+        val openCountDelta: Int = 0
     )
 
     suspend fun saveResumePosition(uri: String, positionMs: Long) =
@@ -609,6 +785,7 @@ class AppPersistenceRepository(private val storageDir: File, privateDir: File = 
                         .put("playCount", st.playCount)
                         .put("totalListenMs", st.totalListenMs)
                         .put("lastPlayedAtMs", st.lastPlayedAtMs)
+                        .put("openCount", st.openCount)
                 )
             }
             root.put("mediaStats", statsObj)
@@ -741,6 +918,9 @@ class AppPersistenceRepository(private val storageDir: File, privateDir: File = 
             root.put("hiddenMediaUris", JSONArray(state.hiddenMediaUris.toList()))
             root.put("hiddenFolderPaths", JSONArray(state.hiddenFolderPaths.toList()))
             root.put("hiddenDisplayNames", JSONObject(state.hiddenDisplayNames))
+            root.put("customPreferenceKeywords", JSONArray(state.customPreferenceKeywords))
+            root.put("blockedPreferenceKeywords", JSONArray(state.blockedPreferenceKeywords.toList()))
+            root.put("autoTagVersion", state.autoTagVersion)
             root.put("aliases", JSONObject(state.aliases))
             val remote = JSONArray()
             state.referencedRemoteMedia().values.forEach { m -> remote.put(JSONObject().put("uri", m.uri).put("source", m.webDavSourceId)
@@ -885,7 +1065,8 @@ class AppPersistenceRepository(private val storageDir: File, privateDir: File = 
                         mediaUri = uri,
                         playCount = o.optInt("playCount", 0).coerceAtLeast(0),
                         totalListenMs = o.optLong("totalListenMs", 0L).coerceAtLeast(0L),
-                        lastPlayedAtMs = o.optLong("lastPlayedAtMs", 0L).coerceAtLeast(0L)
+                        lastPlayedAtMs = o.optLong("lastPlayedAtMs", 0L).coerceAtLeast(0L),
+                        openCount = o.optInt("openCount", 0).coerceAtLeast(0)
                     )
                 }
             }
@@ -978,6 +1159,9 @@ class AppPersistenceRepository(private val storageDir: File, privateDir: File = 
                 hiddenDisplayNames = root.optJSONObject("hiddenDisplayNames")?.let { obj ->
                     obj.keys().asSequence().associateWith { obj.getString(it) }
                 }.orEmpty(),
+                customPreferenceKeywords = readStringSet("customPreferenceKeywords").toList(),
+                blockedPreferenceKeywords = readStringSet("blockedPreferenceKeywords"),
+                autoTagVersion = root.optInt("autoTagVersion", 0).coerceAtLeast(0),
                 aliases = root.optJSONObject("aliases")?.let { obj -> obj.keys().asSequence().associateWith { obj.getString(it) } }.orEmpty(),
                 remoteMedia = buildMap {
                     val arr = root.optJSONArray("remoteMedia") ?: return@buildMap

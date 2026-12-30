@@ -48,7 +48,13 @@ internal fun reconcileIdentity(state: AppPersistenceRepository.PersistedState, p
     }
     fun id(uri: String) = aliases[uri] ?: uri
     val stats = state.mediaStats.values.groupBy { id(it.mediaUri) }.mapValues { (uri, values) ->
-        MediaStat(uri, values.sumOf { it.playCount }, values.sumOf { it.totalListenMs }, values.maxOf { it.lastPlayedAtMs })
+        MediaStat(
+            uri,
+            values.sumOf { it.playCount },
+            values.sumOf { it.totalListenMs },
+            values.maxOf { it.lastPlayedAtMs },
+            values.sumOf { it.openCount }
+        )
     }
     return state.copy(aliases = aliases, mediaStats = stats,
         hiddenMediaUris = state.hiddenMediaUris.map(::id).toSet(),

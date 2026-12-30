@@ -89,6 +89,16 @@ class MainActivity : FragmentActivity() {
         }
     }
 
+    private val subtitleFileLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.importVideoSubtitleFromUri(uri)
+        } else {
+            viewModel.cancelPendingSubtitleImport()
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         applySecureFlag(true)
@@ -224,7 +234,8 @@ class MainActivity : FragmentActivity() {
                     onToggleFlagSecure = { enabled -> viewModel.setFlagSecureEnabled(enabled, ::applySecureFlag) },
                     onEnterPip = if (supportsPip) ::enterVideoPipMode else null,
                     onRequestMediaPermissions = ::requestRequiredPermissions,
-                    onLaunchSafFolderPicker = ::launchSafFolderPicker
+                    onLaunchSafFolderPicker = ::launchSafFolderPicker,
+                    onLaunchSubtitlePicker = ::launchSubtitleFilePicker
                 )
             }
         }
@@ -406,6 +417,16 @@ class MainActivity : FragmentActivity() {
         } catch (_: android.content.ActivityNotFoundException) {
             viewModel.finishSafPicker()
             viewModel.reportSafPickerFailure()
+        }
+    }
+
+    private fun launchSubtitleFilePicker() {
+        if (!viewModel.beginSubtitleImport()) return
+        try {
+            subtitleFileLauncher.launch(arrayOf("*/*"))
+        } catch (_: android.content.ActivityNotFoundException) {
+            viewModel.cancelPendingSubtitleImport()
+            viewModel.reportSubtitlePickerFailure()
         }
     }
 

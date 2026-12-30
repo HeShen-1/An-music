@@ -16,8 +16,11 @@ import com.anmusic.player.audio.PlaybackGate
 import com.anmusic.player.audio.isAllowed
 import com.anmusic.player.audio.MixerMath
 import com.anmusic.player.audio.MultiTrackPlaybackEngine
+import com.anmusic.player.data.AppPersistenceRepository
 import com.anmusic.player.data.AppPersistenceRepository.PersistedState
+import com.anmusic.player.data.AudioPreferenceEngine
 import com.anmusic.player.data.DirectoryListing
+import com.anmusic.player.data.JavVideoMetadata
 import com.anmusic.player.data.LanDiscoveryManager
 import com.anmusic.player.data.LanPairing
 import com.anmusic.player.data.RemoteImageLoader
@@ -50,6 +53,12 @@ import com.anmusic.player.model.TimestampBookmark
 import com.anmusic.player.model.WebDavEntry
 import com.anmusic.player.model.WebDavSource
 import com.anmusic.player.security.AuthResult
+import com.anmusic.player.subtitle.OnlineSubtitleCandidate
+import com.anmusic.player.subtitle.PcShareSubtitleClient
+import com.anmusic.player.subtitle.SrtParser
+import com.anmusic.player.subtitle.SubtitleCatScraper
+import com.anmusic.player.subtitle.SubtitleCue
+import kotlinx.coroutines.flow.distinctUntilChangedBy
 import java.util.Locale
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
@@ -149,6 +158,8 @@ data class AppUiState(
     val importedFolders: List<ImportedFolder> = emptyList(),
     val settings: AppSettings = AppSettings(),
     val showSettingsSheet: Boolean = false,
+    val showStatsScreen: Boolean = false,
+    val statsScope: AudioPreferenceEngine.StatsMediaScope = AudioPreferenceEngine.StatsMediaScope.AUDIO,
     val isInPictureInPicture: Boolean = false,
     // Lock & Privacy
     val isAppLocked: Boolean = true,
@@ -170,6 +181,13 @@ data class AppUiState(
     val webDavPathStack: List<String> = emptyList(),
     val directoryListing: DirectoryListing = DirectoryListing(),
     val remoteMedia: Map<String, LocalMediaItem> = emptyMap(),
+    val remoteAudioCatalog: Map<String, LocalMediaItem> = emptyMap(),
+    val isSyncingRemoteCatalog: Boolean = false,
+    val javMetadataByCode: Map<String, JavVideoMetadata> = emptyMap(),
+    val isScrapingJavMetadata: Boolean = false,
+    val javScrapeProgress: String? = null,
+    val customPreferenceKeywords: List<String> = emptyList(),
+    val blockedPreferenceKeywords: Set<String> = emptySet(),
     val discoveredLanPeers: List<LanDiscoveredPeer> = emptyList(),
     val isDiscoveringLanPeers: Boolean = false
 ) {
@@ -276,26 +294,33 @@ internal class PlaybackNavigation(private val state: MutableStateFlow<AppUiState
         val category: String?,
         val playlist: String?,
         val sourceId: String?,
-        val stack: List<String>
+        val stack: List<String>,
+        val fromStats: Boolean = false
     )
 
     private var videoReturnOrigin: VideoReturnOrigin? = null
 
     fun openingVideo() {
         val ui = state.value
-        videoReturnOrigin = if (ui.destination == MainDestination.VIDEO) null else VideoReturnOrigin(
+        videoReturnOrigin = if (ui.destination == MainDestination.VIDEO && !ui.showStatsScreen) null else VideoReturnOrigin(
             destination = ui.destination,
             tab = ui.libraryTab,
             folder = ui.selectedFolderPath.takeIf { ui.libraryTab == LibraryTab.FOLDERS },
             category = ui.selectedCategoryId.takeIf { ui.libraryTab == LibraryTab.CATEGORIES },
             playlist = ui.selectedPlaylistId.takeIf { ui.libraryTab == LibraryTab.PLAYLISTS },
             sourceId = ui.activeWebDavSourceId.takeIf { ui.libraryTab == LibraryTab.WEBDAV },
-            stack = if (ui.libraryTab == LibraryTab.WEBDAV) ui.webDavPathStack else emptyList()
+            stack = if (ui.libraryTab == LibraryTab.WEBDAV) ui.webDavPathStack else emptyList(),
+            fromStats = ui.showStatsScreen
         )
     }
 
     fun setDestination(dest: MainDestination) {
-        state.update { it.copy(destination = dest) }
+        state.update {
+            it.copy(
+                destination = dest,
+                showStatsScreen = false
+            )
+        }
     }
 
     fun setLibraryTab(tab: LibraryTab) {
@@ -318,12 +343,16 @@ internal class PlaybackNavigation(private val state: MutableStateFlow<AppUiState
         clearVideoOrigin()
         close()
         if (origin == null) return
-        if (origin.destination != MainDestination.LIBRARY) return setDestination(origin.destination)
+        if (origin.destination != MainDestination.LIBRARY) {
+            state.update { it.copy(destination = origin.destination, showStatsScreen = origin.fromStats) }
+            return
+        }
         state.update { current ->
             val validFolder = origin.folder?.takeIf { path -> current.folders.isEmpty() || current.folders.any { it.path == path } }
             val validPlaylist = origin.playlist?.takeIf { id -> current.playlists.isEmpty() || current.playlists.any { it.id == id } }
             current.copy(
                 destination = origin.destination,
+                showStatsScreen = origin.fromStats,
                 libraryTab = origin.tab,
                 selectedFolderPath = if (origin.tab == LibraryTab.FOLDERS) validFolder else null,
                 selectedCategoryId = if (origin.tab == LibraryTab.CATEGORIES) origin.category else null,
@@ -407,11 +436,31 @@ internal fun AppUiState.folderItems(paths: List<String>): List<LocalMediaItem> {
     }.distinctBy { aliases[it.uri] ?: it.uri }
 }
 
+data class VideoSubtitleUiState(
+    val mediaUri: String? = null,
+    val enabled: Boolean = true,
+    val cues: List<SubtitleCue> = emptyList(),
+    val offsetMs: Long = 0L,
+    val label: String? = null,
+    val source: String? = null,
+    val detectedCode: String? = null,
+    val isLoading: Boolean = false,
+    val isSearching: Boolean = false,
+    val isGeneratingOnPc: Boolean = false,
+    val pcProgress: Float? = null,
+    val lanPcAvailable: Boolean = false,
+    val lanPcSourceId: String? = null,
+    val lanPcName: String? = null,
+    val statusMessage: String? = null,
+    val candidates: List<OnlineSubtitleCandidate> = emptyList()
+)
+
 @OptIn(UnstableApi::class)
 class AnMusicViewModel(application: Application) : AndroidViewModel(application) {
 
     private val app = application as AnMusicApp
     private val persistence = app.persistenceRepository
+    private val subtitles = app.subtitleRepository
     private val scanner = app.mediaScanner
     private val engine: MultiTrackPlaybackEngine by lazy { app.playbackEngine }
 
@@ -452,7 +501,17 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
     private val _feedback = MutableStateFlow<List<UserFeedbackEvent>>(emptyList())
     val feedback = _feedback.asStateFlow()
 
+    private val _videoSubtitleState = MutableStateFlow(VideoSubtitleUiState())
+    val videoSubtitleState: StateFlow<VideoSubtitleUiState> = _videoSubtitleState.asStateFlow()
+    private var subtitleLoadJob: Job? = null
+    private var subtitleSearchJob: Job? = null
+    private var subtitleOpSerial = 0L
+    private var pendingSubtitleImportTarget: LocalMediaItem? = null
+
     private var scanJob: Job? = null
+    private var remoteCatalogSyncJob: Job? = null
+    private var javScrapeJob: Job? = null
+    private var initialAutoTagAttempted = false
     // Keep all three unfiltered collections together so a restore never mixes two scans.
     private var rawScan: LocalMediaScanner.ScanResult? = null
     private var libraryGeneration = 0L
@@ -482,6 +541,16 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             persistence.mediaStats.collect { stats ->
                 _uiState.update { it.copy(mediaStats = stats) }
+            }
+        }
+        viewModelScope.launch {
+            persistence.remoteAudioCatalog.collect { catalog ->
+                _uiState.update { it.copy(remoteAudioCatalog = catalog) }
+            }
+        }
+        viewModelScope.launch {
+            persistence.javMetadata.collect { meta ->
+                _uiState.update { it.copy(javMetadataByCode = meta) }
             }
         }
         viewModelScope.launch {
@@ -531,6 +600,14 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
                 if (gate.failureMessage() != null) startingRecommendation = null
             }
         }
+        viewModelScope.launch {
+            mixerState
+                .map { it.videoTrack.media }
+                .distinctUntilChangedBy { it?.uri }
+                .collect { media ->
+                    loadSubtitleForVideo(media)
+                }
+        }
     }
 
     fun completeFeedback(event: UserFeedbackEvent, undo: Boolean) {
@@ -560,6 +637,8 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
                 webDavSources = saved.webDavSources,
                 remoteMedia = if (saved.remoteMedia.isEmpty()) saved.currentBrowsedRemoteMedia
                     else saved.remoteMedia + saved.currentBrowsedRemoteMedia,
+                customPreferenceKeywords = saved.customPreferenceKeywords,
+                blockedPreferenceKeywords = saved.blockedPreferenceKeywords,
                 aliases = saved.aliases
             )
         }
@@ -681,7 +760,7 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
         _systemAuth.value = null
         _systemAuthOutcome.value = null
         startingRecommendation = null
-        _uiState.update { it.copy(isAppLocked = true, lockEntryId = lockEntry, showSettingsSheet = false, recommendationStatus = null) }
+        _uiState.update { it.copy(isAppLocked = true, lockEntryId = lockEntry, showSettingsSheet = false, showStatsScreen = false, recommendationStatus = null) }
     }
 
     @Suppress("UNUSED_PARAMETER")
@@ -768,6 +847,13 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
                 hiddenEntries = saved.hiddenEntries()
             )
         }
+        if (!initialAutoTagAttempted &&
+            (saved.tagsByUri.isEmpty() || saved.autoTagVersion < AudioPreferenceEngine.CURRENT_AUTO_TAG_VERSION) &&
+            visible?.allMedia.orEmpty().isNotEmpty()
+        ) {
+            initialAutoTagAttempted = true
+            autoTagAllMedia(silent = true)
+        }
     }
 
     // ==================== NAVIGATION, FILTER, SORT & STATS ====================
@@ -780,6 +866,16 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
     fun setLibraryTab(tab: LibraryTab) {
         if (tab != LibraryTab.WEBDAV && _uiState.value.activeRecommendation?.browserGeneration != null) dismissRecommendation()
         navigation.setLibraryTab(tab)
+        val ui = _uiState.value
+        val activeTag = ui.selectedTag ?: return
+        val matchesNewTab = when (tab) {
+            LibraryTab.AUDIO -> ui.allMedia.any { it.kind == MediaKind.AUDIO && activeTag in ui.tagsByUri[ui.aliases[it.uri] ?: it.uri].orEmpty() }
+            LibraryTab.VIDEO -> ui.allMedia.any { it.kind == MediaKind.VIDEO && activeTag in ui.tagsByUri[ui.aliases[it.uri] ?: it.uri].orEmpty() }
+            else -> true
+        }
+        if (!matchesNewTab) {
+            _uiState.update { it.copy(selectedTag = null) }
+        }
     }
 
     fun setSearchQuery(query: String) {
@@ -811,7 +907,26 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun setSettingsVisible(visible: Boolean) {
-        _uiState.update { it.copy(showSettingsSheet = visible) }
+        _uiState.update {
+            it.copy(
+                showSettingsSheet = visible,
+                showStatsScreen = if (visible) false else it.showStatsScreen
+            )
+        }
+    }
+
+    fun setStatsVisible(visible: Boolean, scope: AudioPreferenceEngine.StatsMediaScope? = null) {
+        _uiState.update {
+            it.copy(
+                showStatsScreen = visible,
+                statsScope = scope ?: it.statsScope,
+                showSettingsSheet = if (visible) false else it.showSettingsSheet
+            )
+        }
+    }
+
+    fun setStatsScope(scope: AudioPreferenceEngine.StatsMediaScope) {
+        _uiState.update { it.copy(statsScope = scope) }
     }
 
     fun setInPictureInPicture(inPip: Boolean) {
@@ -827,6 +942,282 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
         val ui = _uiState.value
         val state = persistence.load().copy(mediaStats = ui.mediaStats)
         return StatsRecommender.overview(ui.allMedia, state, ui.folderMembers, ui.folders.associate { it.path to it.name })
+    }
+
+    fun buildAudioDashboard(
+        scope: AudioPreferenceEngine.StatsMediaScope,
+        activeTagFilters: Map<AudioPreferenceEngine.PreferenceTagDimension, String>,
+        activeAuthorFilter: String?,
+        activeDurationFilter: AudioPreferenceEngine.StatsDurationBucket?,
+        similarRefreshSeed: Int,
+        unlistenedRefreshSeed: Int
+    ): AudioPreferenceEngine.AudioDashboard {
+        val ui = _uiState.value
+        val hiddenUris = ui.hiddenMediaUris
+        val hiddenFolders = ui.hiddenFolderPaths
+        val mediaPool = buildList {
+            addAll(ui.allMedia)
+            ui.remoteMedia.values.forEach { if (it.uri !in hiddenUris && it.folderPath !in hiddenFolders) add(it) }
+            ui.remoteAudioCatalog.values.forEach { if (it.uri !in hiddenUris && it.folderPath !in hiddenFolders) add(it) }
+        }
+        return AudioPreferenceEngine.buildDashboard(
+            audioItems = mediaPool,
+            statsByUri = ui.mediaStats,
+            aliases = ui.aliases,
+            favoriteUris = ui.favoriteUris,
+            tagsByUri = ui.tagsByUri,
+            playlists = ui.playlists,
+            excludedUris = ui.excludedRecommendUris,
+            excludedFolders = ui.excludedRecommendFolders,
+            folderMembers = ui.folderMembers,
+            audioFileNames = rawScan?.audioFileNames.orEmpty(),
+            customKeywords = ui.customPreferenceKeywords,
+            blockedKeywords = ui.blockedPreferenceKeywords,
+            javMetadataByCode = ui.javMetadataByCode,
+            scope = scope,
+            activeTagFilters = activeTagFilters,
+            activeAuthorFilter = activeAuthorFilter,
+            activeDurationFilter = activeDurationFilter,
+            similarRefreshSeed = similarRefreshSeed,
+            unlistenedRefreshSeed = unlistenedRefreshSeed
+        )
+    }
+
+    fun autoTagAllMedia(silent: Boolean = false) = persist {
+        val ui = _uiState.value
+        val fileNames = rawScan?.audioFileNames.orEmpty()
+        val hiddenUris = ui.hiddenMediaUris
+        val hiddenFolders = ui.hiddenFolderPaths
+        val allItems = buildList {
+            addAll(ui.allMedia)
+            ui.remoteMedia.values.forEach { if (it.uri !in hiddenUris && it.folderPath !in hiddenFolders) add(it) }
+            ui.remoteAudioCatalog.values.forEach { if (it.uri !in hiddenUris && it.folderPath !in hiddenFolders) add(it) }
+        }.distinctBy { ui.aliases[it.uri] ?: it.uri }
+
+        if (allItems.isEmpty()) {
+            if (!silent) emitFeedback("暂无可打标的音视频")
+            return@persist
+        }
+
+        val computedByUri = withContext(Dispatchers.Default) {
+            allItems.associate { item ->
+                val canonical = ui.aliases[item.uri] ?: item.uri
+                canonical to AudioPreferenceEngine.computeAutoTagsForItem(
+                    item = item,
+                    fileName = fileNames[item.uri],
+                    customKeywords = ui.customPreferenceKeywords,
+                    blockedKeywords = ui.blockedPreferenceKeywords,
+                    javMetadataByCode = ui.javMetadataByCode
+                )
+            }
+        }
+        val remoteByCanonical = allItems
+            .filter { it.isWebDav }
+            .associateBy { ui.aliases[it.uri] ?: it.uri }
+
+        var taggedItemsCount = 0
+        val managedLower = buildSet {
+            AudioPreferenceEngine.managedAutoTags.forEach { add(it.lowercase(Locale.ROOT)) }
+            ui.javMetadataByCode.values.forEach { meta ->
+                meta.actresses.forEach { add(AudioPreferenceEngine.canonicalActressName(it).lowercase(Locale.ROOT)) }
+            }
+        }
+        val saved = persistence.update { state ->
+            val updatedTags = state.tagsByUri.toMutableMap()
+            val validSources = state.webDavSources.mapTo(hashSetOf()) { it.id }
+            val promotedRemote = state.remoteMedia.toMutableMap()
+
+            for ((uri, autoTags) in computedByUri) {
+                val key = state.canonicalUri(uri)
+                val existing = updatedTags[key].orEmpty()
+                // Preserve user's manual custom tags while cleanly refreshing engine-managed tags.
+                val manualKept = existing.filterNot { it.lowercase(Locale.ROOT) in managedLower }
+                val merged = (manualKept + autoTags).distinctBy { it.lowercase(Locale.ROOT) }
+                if (merged != existing) {
+                    if (merged.isEmpty()) updatedTags.remove(key) else updatedTags[key] = merged
+                    taggedItemsCount++
+                }
+                remoteByCanonical[uri]?.let { remoteItem ->
+                    if (remoteItem.webDavSourceId in validSources) {
+                        promotedRemote.putIfAbsent(key, remoteItem)
+                    }
+                }
+            }
+            state.copy(
+                tagsByUri = updatedTags,
+                remoteMedia = promotedRemote,
+                autoTagVersion = AudioPreferenceEngine.CURRENT_AUTO_TAG_VERSION
+            )
+        }
+        publishPersisted(saved)
+        if (!silent) {
+            val msg = if (taggedItemsCount > 0) "已更新 $taggedItemsCount 个音视频的标签（共 ${allItems.size} 项）"
+            else "全部 ${allItems.size} 个音视频均已是最新标签"
+            emitFeedback(msg)
+        }
+    }
+
+    fun syncRemoteAudioCatalog() {
+        if (_uiState.value.isSyncingRemoteCatalog) return
+        val sources = _uiState.value.webDavSources
+        if (sources.isEmpty()) {
+            emitFeedback("请先在曲库「远程」添加局域网电脑或 WebDAV")
+            return
+        }
+        remoteCatalogSyncJob?.cancel()
+        _uiState.update { it.copy(isSyncingRemoteCatalog = true) }
+        remoteCatalogSyncJob = viewModelScope.launch {
+            try {
+                val res = persistence.syncRemoteAudioCatalog(sources)
+                ensureActive()
+                if (res.syncedSources > 0) {
+                    autoTagAllMedia(silent = true)
+                }
+                val msg = when {
+                    res.syncedSources > 0 && res.failedSources == 0 ->
+                        "已同步 ${res.syncedSources} 个远程源，索引并打标 ${res.totalAudioCount} 项媒体"
+                    res.syncedSources > 0 ->
+                        "已同步 ${res.syncedSources} 个远程源（${res.failedSources} 个离线），共索引 ${res.totalAudioCount} 项"
+                    else -> "远程源暂未连接，未能同步索引"
+                }
+                emitFeedback(msg)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                emitFeedback("同步远程索引失败，请稍后重试")
+            } finally {
+                _uiState.update { it.copy(isSyncingRemoteCatalog = false) }
+            }
+        }
+    }
+
+    fun scrapeJavVideoMetadata() {
+        if (_uiState.value.isScrapingJavMetadata) return
+        val ui = _uiState.value
+        val hiddenUris = ui.hiddenMediaUris
+        val hiddenFolders = ui.hiddenFolderPaths
+        val videos = buildList {
+            addAll(ui.allMedia.filter { it.kind == MediaKind.VIDEO })
+            ui.remoteMedia.values.forEach {
+                if (it.kind == MediaKind.VIDEO && it.uri !in hiddenUris && it.folderPath !in hiddenFolders) add(it)
+            }
+            ui.remoteAudioCatalog.values.forEach {
+                if (it.kind == MediaKind.VIDEO && it.uri !in hiddenUris && it.folderPath !in hiddenFolders) add(it)
+            }
+        }.distinctBy { ui.aliases[it.uri] ?: it.uri }
+
+        val codes = videos.mapNotNull { AudioPreferenceEngine.extractJavCodeForMedia(it) }.distinct()
+        if (codes.isEmpty()) {
+            emitFeedback("当前视频库中没有检测到番号格式的视频")
+            return
+        }
+        val missingCount = codes.count { it !in ui.javMetadataByCode }
+        if (missingCount == 0) {
+            autoTagAllMedia(silent = true)
+            emitFeedback("全部 ${codes.size} 个番号均已缓存，已刷新女演员与标签")
+            return
+        }
+
+        javScrapeJob?.cancel()
+        _uiState.update {
+            it.copy(
+                isScrapingJavMetadata = true,
+                javScrapeProgress = "正在补全视频信息 0 / $missingCount…"
+            )
+        }
+        javScrapeJob = viewModelScope.launch {
+            try {
+                val summary = persistence.scrapeJavMetadata(codes) { done, total ->
+                    _uiState.update { it.copy(javScrapeProgress = "正在补全视频信息 $done / $total…") }
+                }
+                ensureActive()
+                if (summary.fetched > 0) {
+                    autoTagAllMedia(silent = true)
+                }
+                val msg = when {
+                    summary.fetched > 0 && summary.failed == 0 ->
+                        "已补全 ${summary.fetched} 个视频的女演员与标签"
+                    summary.fetched > 0 ->
+                        "已补全 ${summary.fetched}/${summary.requested} 个视频信息，并已更新标签"
+                    else -> "未能获取到视频信息，请检查网络连接后重试"
+                }
+                emitFeedback(msg)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                emitFeedback("补全视频信息失败，请稍后重试")
+            } finally {
+                _uiState.update { it.copy(isScrapingJavMetadata = false, javScrapeProgress = null) }
+            }
+        }
+    }
+
+    fun addCustomPreferenceKeyword(raw: String) {
+        val kw = raw.trim()
+        if (kw.length < 2 || kw.length > 20) {
+            emitFeedback("关键词长度需为 2–20 个字")
+            return
+        }
+        persist {
+            val saved = persistence.update { state ->
+                val exists = state.customPreferenceKeywords.any { it.equals(kw, ignoreCase = true) }
+                val updatedCustom = if (exists) state.customPreferenceKeywords else state.customPreferenceKeywords + kw
+                val updatedBlocked = state.blockedPreferenceKeywords.filterNot { it.equals(kw, ignoreCase = true) }.toSet()
+                state.copy(
+                    customPreferenceKeywords = updatedCustom,
+                    blockedPreferenceKeywords = updatedBlocked
+                )
+            }
+            publishPersisted(saved)
+        }
+    }
+
+    fun removeCustomPreferenceKeyword(keyword: String) = persist {
+        val saved = persistence.update { state ->
+            state.copy(
+                customPreferenceKeywords = state.customPreferenceKeywords.filterNot { it.equals(keyword, ignoreCase = true) }
+            )
+        }
+        publishPersisted(saved)
+    }
+
+    fun toggleBlockedPreferenceKeyword(raw: String) {
+        val kw = raw.trim()
+        if (kw.isEmpty()) return
+        persist {
+            val saved = persistence.update { state ->
+                val alreadyBlocked = state.blockedPreferenceKeywords.any { it.equals(kw, ignoreCase = true) }
+                val updatedBlocked = if (alreadyBlocked) {
+                    state.blockedPreferenceKeywords.filterNot { it.equals(kw, ignoreCase = true) }.toSet()
+                } else {
+                    state.blockedPreferenceKeywords + kw
+                }
+                val updatedCustom = if (alreadyBlocked) {
+                    state.customPreferenceKeywords
+                } else {
+                    state.customPreferenceKeywords.filterNot { it.equals(kw, ignoreCase = true) }
+                }
+                state.copy(
+                    customPreferenceKeywords = updatedCustom,
+                    blockedPreferenceKeywords = updatedBlocked
+                )
+            }
+            publishPersisted(saved)
+        }
+    }
+
+    private fun recordAudioPlayStart(item: LocalMediaItem) {
+        if (item.isWebDav) persistence.promoteCatalogRemoteMedia(item)
+        persistence.enqueueStatUpdates(
+            mapOf(
+                item.uri to AppPersistenceRepository.StatDelta(
+                    playCountDelta = 0,
+                    listenMsDelta = 0L,
+                    playedAtMs = System.currentTimeMillis(),
+                    openCountDelta = 1
+                )
+            )
+        )
     }
 
     fun triggerUnderListenedRecommendation(candidates: List<LocalMediaItem>, scopeLabel: String, preferAudio: Boolean) {
@@ -1362,7 +1753,9 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
     private fun playPrimary(item: LocalMediaItem, contextQueue: List<LocalMediaItem>): PlaybackGate {
         val queue = contextQueue.ifEmpty { listOf(item) }
         val start = queue.indexOfFirst { it.uri == item.uri }.coerceAtLeast(0)
-        return engine.playPrimary(item, queue, start)
+        val gate = engine.playPrimary(item, queue, start)
+        if (gate.isAllowed) recordAudioPlayStart(item)
+        return gate
     }
 
     fun playAsAudioPrimary(item: LocalMediaItem, contextQueue: List<LocalMediaItem>) {
@@ -1371,7 +1764,11 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
 
     @Suppress("UNUSED_PARAMETER") // Preserve the caller signature without retaining the library queue.
     fun addAsOverlayTrack(item: LocalMediaItem, contextQueue: List<LocalMediaItem>) {
-        addSingleOverlay(item, mixerState, { queue, index -> engine.addOverlayTrack(item, queue, index).gate }, ::emitFeedback)
+        addSingleOverlay(item, mixerState, { queue, index ->
+            engine.addOverlayTrack(item, queue, index).gate.also { gate ->
+                if (gate.isAllowed) recordAudioPlayStart(item)
+            }
+        }, ::emitFeedback)
     }
 
     fun addMultipleOverlayTracks(items: List<LocalMediaItem>) {
@@ -1448,7 +1845,9 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
 
     fun openVideo(item: LocalMediaItem, contextQueue: List<LocalMediaItem> = listOf(item)) {
         navigation.openingVideo()
-        presentPlayback(engine.openVideo(item, contextQueue), showVideo = true)
+        val gate = engine.openVideo(item, contextQueue)
+        if (gate.isAllowed) recordAudioPlayStart(item)
+        presentPlayback(gate, showVideo = true)
     }
 
     fun videoNext() { presentPlayback(engine.videoNext()) }
@@ -1458,6 +1857,517 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
     fun cycleVideoLoopMode() { engine.cycleVideoLoopMode() }
 
     fun setVideoTemporarySpeed(speed: Float?) { engine.setVideoTemporarySpeed(speed) }
+
+    // ==================== VIDEO SUBTITLES ====================
+
+    private fun canonicalVideoUri(uri: String): String = _uiState.value.aliases[uri] ?: uri
+
+    private fun detectCodeForVideo(item: LocalMediaItem): String? {
+        AudioPreferenceEngine.extractJavCodeForMedia(item)?.let { return it }
+        val fallback = Regex("""(?i)(?<![a-z0-9])([a-z]{2,5})-?(\d{3,4})(?=mp4|mkv|mov)""").find(item.title)
+        if (fallback != null) {
+            val prefix = fallback.groupValues[1].uppercase(Locale.ROOT)
+            if (prefix.lowercase(Locale.ROOT) !in setOf("vid", "img", "h264", "h265", "x264", "x265", "part", "disc")) {
+                return "$prefix-${fallback.groupValues[2]}"
+            }
+        }
+        return null
+    }
+
+    private fun findLanPcSourceForVideo(media: LocalMediaItem?, preferredSourceId: String? = null): WebDavSource? {
+        val sources = _uiState.value.webDavSources
+        if (preferredSourceId != null) {
+            sources.firstOrNull { it.id == preferredSourceId && it.isLanPc && !it.endpointSuperseded }?.let { return it }
+        }
+        if (media?.isWebDav == true && media.webDavSourceId != null) {
+            sources.firstOrNull { it.id == media.webDavSourceId && it.isLanPc && !it.endpointSuperseded }?.let { return it }
+        }
+        return sources.firstOrNull { it.isLanPc && !it.endpointSuperseded }
+    }
+
+    private fun loadSubtitleForVideo(media: LocalMediaItem?) {
+        subtitleLoadJob?.cancel()
+        subtitleSearchJob?.cancel()
+        subtitleOpSerial++
+        if (media == null) {
+            _videoSubtitleState.value = VideoSubtitleUiState()
+            return
+        }
+        val uri = media.uri
+        val canonical = canonicalVideoUri(uri)
+        val detectedCode = detectCodeForVideo(media)
+        val lanPc = findLanPcSourceForVideo(media)
+        _videoSubtitleState.value = VideoSubtitleUiState(
+            mediaUri = uri,
+            detectedCode = detectedCode,
+            lanPcAvailable = lanPc != null,
+            lanPcSourceId = lanPc?.id,
+            lanPcName = lanPc?.name,
+            isLoading = true
+        )
+        subtitleLoadJob = viewModelScope.launch {
+            val loaded = subtitles.loadOrDiscover(
+                item = media,
+                canonicalUri = canonical,
+                javCode = detectedCode,
+                contentResolver = app.contentResolver,
+                safParentDocId = rawScan?.safParents?.get(uri)
+            )
+            if (_videoSubtitleState.value.mediaUri != uri) return@launch
+            if (loaded != null) {
+                _videoSubtitleState.value = VideoSubtitleUiState(
+                    mediaUri = uri,
+                    enabled = loaded.record.enabled,
+                    cues = loaded.cues,
+                    offsetMs = loaded.record.offsetMs,
+                    label = loaded.record.label,
+                    source = loaded.record.source,
+                    detectedCode = loaded.record.javCode ?: detectedCode,
+                    lanPcAvailable = lanPc != null,
+                    lanPcSourceId = lanPc?.id,
+                    lanPcName = lanPc?.name,
+                    isLoading = false
+                )
+            } else {
+                _videoSubtitleState.value = VideoSubtitleUiState(
+                    mediaUri = uri,
+                    detectedCode = detectedCode,
+                    lanPcAvailable = lanPc != null,
+                    lanPcSourceId = lanPc?.id,
+                    lanPcName = lanPc?.name,
+                    isLoading = false
+                )
+            }
+        }
+    }
+
+    fun setVideoSubtitlesEnabled(enabled: Boolean) {
+        val current = _videoSubtitleState.value
+        val uri = current.mediaUri ?: return
+        _videoSubtitleState.update { it.copy(enabled = enabled) }
+        viewModelScope.launch(Dispatchers.IO) {
+            subtitles.updateEnabled(canonicalVideoUri(uri), enabled)
+        }
+    }
+
+    fun adjustVideoSubtitleOffset(deltaMs: Long) {
+        val current = _videoSubtitleState.value
+        val uri = current.mediaUri ?: return
+        val next = (current.offsetMs + deltaMs).coerceIn(-600_000L, 600_000L)
+        _videoSubtitleState.update { it.copy(offsetMs = next) }
+        viewModelScope.launch(Dispatchers.IO) {
+            subtitles.updateOffset(canonicalVideoUri(uri), next)
+        }
+    }
+
+    fun resetVideoSubtitleOffset() {
+        val current = _videoSubtitleState.value
+        val uri = current.mediaUri ?: return
+        _videoSubtitleState.update { it.copy(offsetMs = 0L) }
+        viewModelScope.launch(Dispatchers.IO) {
+            subtitles.updateOffset(canonicalVideoUri(uri), 0L)
+        }
+    }
+
+    fun clearCurrentVideoSubtitle() {
+        val current = _videoSubtitleState.value
+        val uri = current.mediaUri ?: return
+        subtitleSearchJob?.cancel()
+        subtitleOpSerial++
+        viewModelScope.launch(Dispatchers.IO) {
+            subtitles.remove(canonicalVideoUri(uri))
+        }
+        _videoSubtitleState.value = VideoSubtitleUiState(
+            mediaUri = uri,
+            detectedCode = current.detectedCode,
+            lanPcAvailable = current.lanPcAvailable,
+            lanPcSourceId = current.lanPcSourceId,
+            lanPcName = current.lanPcName,
+            statusMessage = "已清除当前视频缓存字幕"
+        )
+    }
+
+    /** Captures the active video before launching the system document picker so playback changes cannot misbind the import. */
+    fun beginSubtitleImport(): Boolean {
+        val media = engine.uiState.value.videoTrack.media ?: run {
+            emitFeedback("请先打开要加载字幕的视频")
+            return false
+        }
+        pendingSubtitleImportTarget = media
+        return true
+    }
+
+    fun cancelPendingSubtitleImport() {
+        pendingSubtitleImportTarget = null
+    }
+
+    fun importVideoSubtitleFromUri(documentUri: Uri) {
+        val targetMedia = pendingSubtitleImportTarget ?: engine.uiState.value.videoTrack.media
+        pendingSubtitleImportTarget = null
+        if (targetMedia == null) {
+            emitFeedback("请先打开要加载字幕的视频")
+            return
+        }
+        val videoUri = targetMedia.uri
+        val canonical = canonicalVideoUri(videoUri)
+        val detectedCode = detectCodeForVideo(targetMedia)
+        viewModelScope.launch(Dispatchers.IO) {
+            val displayName = runCatching {
+                DocumentFile.fromSingleUri(app, documentUri)?.name
+            }.getOrNull()?.takeIf { it.isNotBlank() } ?: "外挂字幕.srt"
+            val bytes = runCatching {
+                app.contentResolver.openInputStream(documentUri)?.use { input ->
+                    SrtParser.readBoundedBytes(input, SrtParser.MAX_SUBTITLE_BYTES)
+                }
+            }.getOrNull()
+            if (bytes == null || bytes.isEmpty()) {
+                _videoSubtitleState.update {
+                    if (it.mediaUri == videoUri) it.copy(statusMessage = "无法读取字幕文件或文件超过 8 MB") else it
+                }
+                emitFeedback("无法读取字幕文件")
+                return@launch
+            }
+            val parsed = SrtParser.parseAndNormalize(SrtParser.decodeBytes(bytes))
+            if (parsed.cues.isEmpty()) {
+                _videoSubtitleState.update {
+                    if (it.mediaUri == videoUri) it.copy(statusMessage = "未识别到有效的 SRT/VTT 字幕时间轴") else it
+                }
+                emitFeedback("字幕文件格式无效")
+                return@launch
+            }
+            val saved = subtitles.saveNormalizedSubtitle(
+                canonicalUri = canonical,
+                javCode = detectedCode,
+                label = "本地导入 · $displayName",
+                source = "imported",
+                normalizedSrt = parsed.normalizedSrt,
+                durationMs = targetMedia.durationMs,
+                fileSizeBytes = targetMedia.sizeBytes
+            )
+            if (saved == null) {
+                _videoSubtitleState.update {
+                    if (it.mediaUri == videoUri) it.copy(statusMessage = "保存字幕缓存失败，请检查存储空间") else it
+                }
+                emitFeedback("保存字幕失败")
+                return@launch
+            }
+            _videoSubtitleState.update { current ->
+                if (current.mediaUri != videoUri) current else current.copy(
+                    enabled = true,
+                    cues = parsed.cues,
+                    offsetMs = saved.offsetMs,
+                    label = saved.label,
+                    source = saved.source,
+                    statusMessage = "已导入 ${parsed.cues.size} 条字幕" +
+                        if (parsed.fixedTimestampLines > 0) "（已自动修复 ${parsed.fixedTimestampLines} 行时间轴）" else ""
+                )
+            }
+            emitFeedback("已导入字幕：${parsed.cues.size} 条")
+        }
+    }
+
+    fun searchOnlineVideoSubtitle(customQuery: String? = null) {
+        val media = engine.uiState.value.videoTrack.media ?: return
+        val videoUri = media.uri
+        val canonical = canonicalVideoUri(videoUri)
+        val detectedCode = _videoSubtitleState.value.detectedCode ?: detectCodeForVideo(media)
+        // Never leak raw private local filenames to public search engines when the user submits an empty query.
+        val query = (if (customQuery != null) customQuery.trim() else detectedCode.orEmpty().trim())
+        if (query.isEmpty()) {
+            _videoSubtitleState.update {
+                if (it.mediaUri == videoUri) it.copy(statusMessage = "请先输入番号或关键词再联网搜索") else it
+            }
+            return
+        }
+        val targetCode = Regex("""(?i)^[a-z]{2,5}-?\d{3,4}$""").find(query)?.value
+            ?.let { raw ->
+                if ('-' in raw) raw.uppercase(Locale.ROOT)
+                else raw.replace(Regex("""(?i)^([a-z]{2,5})(\d{3,4})$"""), "$1-$2").uppercase(Locale.ROOT)
+            } ?: detectedCode?.takeIf { query.equals(it, ignoreCase = true) }
+
+        subtitleSearchJob?.cancel()
+        val opId = ++subtitleOpSerial
+        _videoSubtitleState.update {
+            if (it.mediaUri == videoUri) it.copy(
+                isSearching = true,
+                isGeneratingOnPc = false,
+                pcProgress = null,
+                statusMessage = "正在公开源搜索「$query」中文字幕…"
+            ) else it
+        }
+        subtitleSearchJob = viewModelScope.launch {
+            try {
+                val (candidates, result) = SubtitleCatScraper.searchAndDownloadBest(query, targetCode)
+                if (_videoSubtitleState.value.mediaUri != videoUri || subtitleOpSerial != opId) return@launch
+                if (result != null) {
+                    val saved = withContext(Dispatchers.IO) {
+                        subtitles.saveNormalizedSubtitle(
+                            canonicalUri = canonical,
+                            javCode = targetCode ?: detectedCode,
+                            label = "SubtitleCat (${result.langTag}) · ${result.candidate.title}",
+                            source = "online",
+                            normalizedSrt = result.parsed.normalizedSrt,
+                            durationMs = media.durationMs,
+                            fileSizeBytes = media.sizeBytes
+                        )
+                    }
+                    if (saved == null) {
+                        _videoSubtitleState.update { cur ->
+                            if (cur.mediaUri != videoUri || subtitleOpSerial != opId) cur
+                            else cur.copy(statusMessage = "字幕已下载但写入本地缓存失败，请检查存储空间")
+                        }
+                        return@launch
+                    }
+                    _videoSubtitleState.update { current ->
+                        if (current.mediaUri != videoUri || subtitleOpSerial != opId) current else current.copy(
+                            enabled = true,
+                            cues = result.parsed.cues,
+                            offsetMs = saved.offsetMs,
+                            label = saved.label,
+                            source = saved.source,
+                            detectedCode = targetCode ?: detectedCode,
+                            candidates = candidates.take(8),
+                            statusMessage = "已匹配并保存 ${result.parsed.cues.size} 条中文字幕" +
+                                if (result.parsed.fixedTimestampLines > 0) "（已自动修复时间轴）" else ""
+                        )
+                    }
+                    emitFeedback("已下载中文字幕（${result.parsed.cues.size} 条）")
+                } else {
+                    _videoSubtitleState.update { current ->
+                        if (current.mediaUri != videoUri || subtitleOpSerial != opId) current else current.copy(
+                            candidates = candidates.take(8),
+                            statusMessage = if (candidates.isEmpty()) "未在公开源找到「$query」的中文字幕"
+                                else "找到 ${candidates.size} 条记录但暂无可用中文 SRT，可尝试手动导入"
+                        )
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                _videoSubtitleState.update { current ->
+                    if (current.mediaUri != videoUri || subtitleOpSerial != opId) current else current.copy(
+                        statusMessage = "联网搜索失败，请检查网络后重试"
+                    )
+                }
+            } finally {
+                if (subtitleOpSerial == opId) {
+                    _videoSubtitleState.update { cur ->
+                        if (cur.mediaUri == videoUri) cur.copy(isSearching = false) else cur
+                    }
+                }
+            }
+        }
+    }
+
+    fun selectOnlineSubtitleCandidate(candidate: OnlineSubtitleCandidate) {
+        val media = engine.uiState.value.videoTrack.media ?: return
+        val videoUri = media.uri
+        val canonical = canonicalVideoUri(videoUri)
+        val detectedCode = _videoSubtitleState.value.detectedCode ?: detectCodeForVideo(media)
+        subtitleSearchJob?.cancel()
+        val opId = ++subtitleOpSerial
+        _videoSubtitleState.update {
+            if (it.mediaUri == videoUri) it.copy(
+                isSearching = true,
+                isGeneratingOnPc = false,
+                pcProgress = null,
+                statusMessage = "正在下载「${candidate.title}」…"
+            ) else it
+        }
+        subtitleSearchJob = viewModelScope.launch {
+            try {
+                val result = SubtitleCatScraper.downloadChineseSrt(candidate)
+                if (_videoSubtitleState.value.mediaUri != videoUri || subtitleOpSerial != opId) return@launch
+                if (result != null) {
+                    val saved = withContext(Dispatchers.IO) {
+                        subtitles.saveNormalizedSubtitle(
+                            canonicalUri = canonical,
+                            javCode = detectedCode,
+                            label = "SubtitleCat (${result.langTag}) · ${result.candidate.title}",
+                            source = "online",
+                            normalizedSrt = result.parsed.normalizedSrt,
+                            durationMs = media.durationMs,
+                            fileSizeBytes = media.sizeBytes
+                        )
+                    }
+                    if (saved == null) {
+                        _videoSubtitleState.update { cur ->
+                            if (cur.mediaUri != videoUri || subtitleOpSerial != opId) cur
+                            else cur.copy(statusMessage = "保存候选字幕失败，请检查存储空间")
+                        }
+                        return@launch
+                    }
+                    _videoSubtitleState.update { current ->
+                        if (current.mediaUri != videoUri || subtitleOpSerial != opId) current else current.copy(
+                            enabled = true,
+                            cues = result.parsed.cues,
+                            offsetMs = saved.offsetMs,
+                            label = saved.label,
+                            source = saved.source,
+                            statusMessage = "已切换为 ${result.parsed.cues.size} 条中文字幕"
+                        )
+                    }
+                    emitFeedback("已切换字幕（${result.parsed.cues.size} 条）")
+                } else {
+                    _videoSubtitleState.update { current ->
+                        if (current.mediaUri != videoUri || subtitleOpSerial != opId) current else current.copy(
+                            statusMessage = "该版本暂无可用中文字幕，请尝试其他候选"
+                        )
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                _videoSubtitleState.update { current ->
+                    if (current.mediaUri != videoUri || subtitleOpSerial != opId) current else current.copy(
+                        statusMessage = "下载候选字幕失败"
+                    )
+                }
+            } finally {
+                if (subtitleOpSerial == opId) {
+                    _videoSubtitleState.update { cur ->
+                        if (cur.mediaUri == videoUri) cur.copy(isSearching = false) else cur
+                    }
+                }
+            }
+        }
+    }
+
+    fun reportSubtitlePickerFailure() = emitFeedback("设备上没有可用的文件选择器")
+
+    fun generateVideoSubtitleOnLanPc(lang: String = "auto", translateToZh: Boolean = true) {
+        val media = engine.uiState.value.videoTrack.media ?: return
+        val videoUri = media.uri
+        val canonical = canonicalVideoUri(videoUri)
+        val currentState = _videoSubtitleState.value
+        val detectedCode = currentState.detectedCode ?: detectCodeForVideo(media)
+        val lanSource = findLanPcSourceForVideo(media, preferredSourceId = currentState.lanPcSourceId)
+        if (lanSource == null) {
+            _videoSubtitleState.update {
+                if (it.mediaUri == videoUri) it.copy(
+                    lanPcAvailable = false,
+                    lanPcSourceId = null,
+                    lanPcName = null,
+                    statusMessage = "请先在「曲库 → 远程」配对局域网电脑 (pc-share)"
+                ) else it
+            }
+            return
+        }
+
+        subtitleSearchJob?.cancel()
+        val opId = ++subtitleOpSerial
+        _videoSubtitleState.update {
+            if (it.mediaUri == videoUri) it.copy(
+                isSearching = false,
+                isGeneratingOnPc = true,
+                pcProgress = 0.02f,
+                lanPcAvailable = true,
+                lanPcSourceId = lanSource.id,
+                lanPcName = lanSource.name,
+                statusMessage = "正在校验并连接局域网电脑「${lanSource.name}」…"
+            ) else it
+        }
+        subtitleSearchJob = viewModelScope.launch {
+            try {
+                val resolved = withContext(Dispatchers.IO) { persistence.sourceForAccess(lanSource) }
+                // Bind cacheKey to duration & size as well so different cuts of the same code never collide.
+                val cacheKey = buildString {
+                    if (!detectedCode.isNullOrBlank()) append(detectedCode).append('_')
+                    else append(media.title).append('_')
+                    append(media.durationMs / 1000L).append("s_").append(media.sizeBytes)
+                }
+                val onProg: (com.anmusic.player.subtitle.PcSubtitleJobStatus) -> Unit = { st ->
+                    _videoSubtitleState.update { cur ->
+                        if (cur.mediaUri != videoUri || subtitleOpSerial != opId) cur else cur.copy(
+                            isGeneratingOnPc = true,
+                            pcProgress = st.progress,
+                            statusMessage = st.stage.ifBlank { "电脑端处理中…" }
+                        )
+                    }
+                }
+                val generated = if (media.isWebDav && media.webDavSourceId == resolved.id && !media.webDavRemotePath.isNullOrBlank()) {
+                    PcShareSubtitleClient.generateFromDavPath(
+                        baseUrl = resolved.baseUrl,
+                        expectedDeviceId = resolved.deviceId,
+                        username = resolved.username,
+                        password = resolved.password,
+                        davPath = media.webDavRemotePath,
+                        lang = lang,
+                        translateToZh = translateToZh,
+                        cacheKey = cacheKey,
+                        onProgress = onProg
+                    )
+                } else if (!media.isWebDav) {
+                    PcShareSubtitleClient.generateFromLocalVideo(
+                        context = app,
+                        videoUri = Uri.parse(videoUri),
+                        fileName = media.title,
+                        baseUrl = resolved.baseUrl,
+                        expectedDeviceId = resolved.deviceId,
+                        username = resolved.username,
+                        password = resolved.password,
+                        lang = lang,
+                        translateToZh = translateToZh,
+                        cacheKey = cacheKey,
+                        onProgress = onProg
+                    )
+                } else {
+                    throw java.io.IOException("当前远程视频不在已配对的局域网电脑上，暂不支持直接发送")
+                }
+
+                if (_videoSubtitleState.value.mediaUri != videoUri || subtitleOpSerial != opId) return@launch
+                val langHint = when {
+                    generated.detectedLang == "ja" && translateToZh -> "日译中"
+                    generated.detectedLang == "zh" -> "中文"
+                    else -> "AI 字幕"
+                }
+                val saved = withContext(Dispatchers.IO) {
+                    subtitles.saveNormalizedSubtitle(
+                        canonicalUri = canonical,
+                        javCode = detectedCode,
+                        label = "电脑生成 ($langHint · ${resolved.name})",
+                        source = "pc-share",
+                        normalizedSrt = generated.parsed.normalizedSrt,
+                        durationMs = media.durationMs,
+                        fileSizeBytes = media.sizeBytes
+                    )
+                }
+                if (saved == null) {
+                    _videoSubtitleState.update { cur ->
+                        if (cur.mediaUri != videoUri || subtitleOpSerial != opId) cur
+                        else cur.copy(statusMessage = "字幕已生成但写入手机缓存失败，请检查存储空间")
+                    }
+                    return@launch
+                }
+                _videoSubtitleState.update { cur ->
+                    if (cur.mediaUri != videoUri || subtitleOpSerial != opId) cur else cur.copy(
+                        enabled = true,
+                        cues = generated.parsed.cues,
+                        offsetMs = saved.offsetMs,
+                        label = saved.label,
+                        source = saved.source,
+                        statusMessage = if (generated.fromCache) "已复用电脑端缓存字幕（${generated.parsed.cues.size} 条）"
+                            else "电脑端已生成并保存 ${generated.parsed.cues.size} 条中文字幕"
+                    )
+                }
+                emitFeedback("已生成中文字幕（${generated.parsed.cues.size} 条）")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _videoSubtitleState.update { cur ->
+                    if (cur.mediaUri != videoUri || subtitleOpSerial != opId) cur else cur.copy(
+                        statusMessage = e.message ?: "电脑端生成字幕失败"
+                    )
+                }
+            } finally {
+                if (subtitleOpSerial == opId) {
+                    _videoSubtitleState.update { cur ->
+                        if (cur.mediaUri == videoUri) cur.copy(isGeneratingOnPc = false, pcProgress = null) else cur
+                    }
+                }
+            }
+        }
+    }
 
     fun openCategory(categoryId: String?) {
         _uiState.update { it.copy(selectedCategoryId = categoryId) }

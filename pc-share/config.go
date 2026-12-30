@@ -23,10 +23,14 @@ type sharedFolder struct {
 }
 
 type config struct {
-	DeviceID string         `json:"deviceId,omitempty"`
-	Folders  []sharedFolder `json:"folders,omitempty"`
-	LastDir  string         `json:"lastDir,omitempty"`
-	FixedKey string         `json:"fixedKey,omitempty"`
+	DeviceID    string         `json:"deviceId,omitempty"`
+	Folders     []sharedFolder `json:"folders,omitempty"`
+	LastDir     string         `json:"lastDir,omitempty"`
+	FixedKey    string         `json:"fixedKey,omitempty"`
+	OllamaURL   string         `json:"ollamaUrl,omitempty"`
+	OllamaModel string         `json:"ollamaModel,omitempty"`
+	AsrCommand  string         `json:"asrCommand,omitempty"`
+	FFmpegPath  string         `json:"ffmpegPath,omitempty"`
 
 	identityPending bool // A generated device ID or changed fixed key must be saved before serving.
 }

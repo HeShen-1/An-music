@@ -500,6 +500,7 @@ fun LibraryScreen(
     onRequestPermission: () -> Unit,
     onImportSafFolder: () -> Unit,
     onRescan: () -> Unit,
+    onOpenStats: () -> Unit,
     onOpenSettings: () -> Unit,
     onSelectTab: (LibraryTab) -> Unit,
     onSearchQueryChange: (String) -> Unit,
@@ -568,7 +569,6 @@ fun LibraryScreen(
     var remoteContentFilter by rememberSaveable { mutableStateOf(RemoteContentFilter.ALL) }
     var remoteImageGridMode by rememberSaveable { mutableStateOf(true) }
     var showCreatePlaylistDialog by remember { mutableStateOf(false) }
-    var showStatsDialog by rememberSaveable { mutableStateOf(false) }
     var showWebDavEditor by remember { mutableStateOf(false) }
     var webDavToEdit by remember { mutableStateOf<WebDavSource?>(null) }
     var webDavToDelete by remember { mutableStateOf<WebDavSource?>(null) }
@@ -641,9 +641,6 @@ fun LibraryScreen(
 
     val primaryUri = playback.primaryUri
     val overlayCounts = playback.overlayCounts
-    val allTags = remember(appState.tagsByUri) {
-        appState.tagsByUri.values.flatten().distinct().sorted()
-    }
 
     val query = appState.searchQuery.trim().lowercase(Locale.getDefault())
     @Composable
@@ -750,6 +747,40 @@ fun LibraryScreen(
         LibraryTab.FOLDERS -> if (selectedFolder != null) labeledFolderItems else emptyList()
         LibraryTab.PLAYLISTS -> if (selectedPlaylist != null) playlistItems else emptyList()
         LibraryTab.WEBDAV -> if (appState.activeWebDavSourceId != null) visibleWebDavMedia else emptyList()
+    }
+    val scopeBaseItemsForTags = remember(
+        appState.libraryTab,
+        appState.allMedia,
+        categoryItemsRaw,
+        selectedCategory,
+        selectedFolder,
+        appState.folderMembers,
+        resolvedPlaylist,
+        selectedPlaylist,
+        unfilteredRemote,
+        appState.activeWebDavSourceId
+    ) {
+        when (appState.libraryTab) {
+            LibraryTab.AUDIO -> appState.allMedia.filter { it.kind == MediaKind.AUDIO }
+            LibraryTab.VIDEO -> appState.allMedia.filter { it.kind == MediaKind.VIDEO }
+            LibraryTab.CATEGORIES -> if (selectedCategory != null) categoryItemsRaw else appState.allMedia
+            LibraryTab.FOLDERS -> if (selectedFolder != null) {
+                val members = appState.folderMembers[selectedFolder.path].orEmpty()
+                appState.allMedia.filter { it.uri in members }
+            } else appState.allMedia
+            LibraryTab.PLAYLISTS -> if (selectedPlaylist != null) resolvedPlaylist else appState.allMedia
+            LibraryTab.WEBDAV -> if (appState.activeWebDavSourceId != null) unfilteredRemote else emptyList()
+            LibraryTab.ALL -> appState.allMedia
+        }
+    }
+    val allTags = remember(scopeBaseItemsForTags, appState.tagsByUri, appState.aliases) {
+        scopeBaseItemsForTags
+            .flatMap { item -> appState.tagsByUri[appState.aliases[item.uri] ?: item.uri].orEmpty() }
+            .groupingBy { it }
+            .eachCount()
+            .entries
+            .sortedWith(compareByDescending<Map.Entry<String, Int>> { it.value }.thenBy { it.key })
+            .map { it.key }
     }
     val selectedItems = remember(currentVisibleItems, selectedUris) {
         if (selectedUris.isEmpty()) emptyList()
@@ -901,8 +932,8 @@ fun LibraryScreen(
                 )
                 MinimalIconButton(
                     icon = Icons.Rounded.BarChart,
-                    contentDescription = "收听统计概览",
-                    onClick = { showStatsDialog = true }
+                    contentDescription = "打开收听统计",
+                    onClick = onOpenStats
                 )
                 MinimalIconButton(
                     icon = if (showSearchBar) Icons.Rounded.Close else Icons.Rounded.Search,
@@ -1941,51 +1972,6 @@ fun LibraryScreen(
                     Text("关闭", color = colors.textSecondary)
                 }
             }
-        )
-    }
-
-    if (showStatsDialog) {
-        val overview = remember(appState.allMedia, appState.remoteMedia, appState.mediaStats, appState.folderMembers, appState.folders) {
-            statsOverview()
-        }
-        var statsTab by remember { mutableStateOf(0) }
-        AlertDialog(
-            onDismissRequest = { showStatsDialog = false },
-            containerColor = colors.background,
-            title = { Text("收听统计概览") },
-            text = {
-                LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    item {
-                        Text("范围：当前可访问的本地文件和已收录的远程文件")
-                        Text("${overview.totalFiles} 个文件 · ${overview.listenedFiles} 个曾计次")
-                        Text("累计收听 ${formatDurationMs(overview.totalListenMs)} · 有效播放 ${overview.totalPlays} 次")
-                        Text("有声音输出时累计收听时长。每次播放累计可听满 30 秒后计一次。")
-                        FlowRow(Modifier.selectableGroup()) {
-                            MinimalActionChip("单文件", selected = statsTab == 0, selectionRole = Role.Tab, onClick = { statsTab = 0 })
-                            MinimalActionChip("文件夹", selected = statsTab == 1, selectionRole = Role.Tab, onClick = { statsTab = 1 })
-                        }
-                        HairlineDivider()
-                    }
-                    if (statsTab == 0) {
-                        item { Text("按收听时长排名 · 前 15 个") }
-                        if (overview.topMedia.isEmpty()) item { Text("暂无收听记录。") }
-                        items(overview.topMedia.take(15), key = { it.uri }) { media ->
-                            val stat = getStatFor(media.uri)
-                            Text(media.title, fontWeight = FontWeight.Medium)
-                            Text("有效播放 ${stat?.playCount ?: 0} 次 · ${formatDurationMs(stat?.totalListenMs ?: 0L)}")
-                            HairlineDivider()
-                        }
-                    } else {
-                        if (overview.folders.isEmpty()) item { Text("暂无可统计的文件夹。") }
-                        items(overview.folders, key = { it.folderPath }) { folder ->
-                            Text(folder.folderName, fontWeight = FontWeight.Medium)
-                            Text("已计次文件 ${folder.listenedFiles}/${folder.totalFiles} · ${folder.totalPlays} 次 · ${formatDurationMs(folder.totalListenMs)}")
-                            HairlineDivider()
-                        }
-                    }
-                }
-            },
-            confirmButton = { TextButton(onClick = { showStatsDialog = false }) { Text("关闭") } }
         )
     }
 
@@ -4160,7 +4146,7 @@ private fun MediaListRow(
                 if (item.formatLabel.isNotBlank()) add(item.formatLabel)
                 if (item.durationMs > 0L) add(formatDurationMs(item.durationMs))
                 add(playBadge)
-                if (tags.isNotEmpty()) add("#${tags.first()}")
+                if (tags.isNotEmpty()) add(tags.take(3).joinToString(" ") { "#$it" })
             }
             Text(
                 text = parts.joinToString(" · "),

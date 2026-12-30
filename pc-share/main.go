@@ -27,6 +27,7 @@ const defaultPort = 9836
 type options struct {
 	dirs, explicitFlags                                      []string
 	name, custom                                             string
+	ollamaURL, ollamaModel, asrCmd, ffmpegPath               string
 	port                                                     int
 	forcedPort, ephemeral, reset, disableDiscovery, headless bool
 }
@@ -50,6 +51,10 @@ func parseOptions(args []string) (options, error) {
 	flags.BoolVar(&opts.reset, "reset-key", false, "生成并保存新固定密钥")
 	flags.BoolVar(&opts.disableDiscovery, "no-discovery", false, "关闭 mDNS 和 UDP 自动发现")
 	flags.BoolVar(&opts.headless, "headless", false, "命令行模式")
+	flags.StringVar(&opts.ollamaURL, "ollama-url", "", "局域网 Ollama 地址（默认 http://127.0.0.1:11434）")
+	flags.StringVar(&opts.ollamaModel, "ollama-model", "", "Ollama 日译中模型名（留空则自动选择）")
+	flags.StringVar(&opts.asrCmd, "asr-cmd", "", "ASR 命令模板（支持 {audio} {lang} {out}）")
+	flags.StringVar(&opts.ffmpegPath, "ffmpeg", "", "ffmpeg 可执行文件路径")
 	if err := flags.Parse(args); err != nil {
 		return opts, err
 	}
@@ -148,7 +153,13 @@ func run(opts options, gui bool) error {
 		return err
 	}
 	defer store.close()
-	a := &application{share: newShare(store, key), options: opts, key: key}
+	subCfg := subtitleConfig{
+		OllamaURL:   firstNonEmpty(opts.ollamaURL, c.OllamaURL),
+		OllamaModel: firstNonEmpty(opts.ollamaModel, c.OllamaModel),
+		AsrCommand:  firstNonEmpty(opts.asrCmd, c.AsrCommand),
+		FFmpegPath:  firstNonEmpty(opts.ffmpegPath, c.FFmpegPath),
+	}
+	a := &application{share: newShareWithSubtitles(store, key, subCfg), options: opts, key: key}
 	defer a.stop()
 	if gui {
 		return runGUI(a)
@@ -343,4 +354,13 @@ func pairing(host, name, key, id string) string {
 		code += "&key=" + escape(key)
 	}
 	return code + "&root=/&id=" + id
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
 }

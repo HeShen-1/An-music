@@ -217,8 +217,12 @@ data class MediaStat(
     val mediaUri: String,
     val playCount: Int = 0,
     val totalListenMs: Long = 0L,
-    val lastPlayedAtMs: Long = 0L
-)
+    val lastPlayedAtMs: Long = 0L,
+    val openCount: Int = 0
+) {
+    val totalPlayCount: Int
+        get() = maxOf(playCount, openCount)
+}
 
 data class FolderStatSummary(
     val folderPath: String,

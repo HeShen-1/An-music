@@ -31,17 +31,28 @@ func mediaType(name string) string { return mediaTypes[strings.ToLower(path.Ext(
 
 type share struct {
 	*shareStore
-	auth     auth
-	deviceID string
-	sem      chan struct{}
+	auth      auth
+	deviceID  string
+	sem       chan struct{}
+	subtitles *subtitleService
 }
 
 func newShare(store *shareStore, key string) *share {
+	return newShareWithSubtitles(store, key, subtitleConfig{
+		OllamaURL:   store.cfg.OllamaURL,
+		OllamaModel: store.cfg.OllamaModel,
+		AsrCommand:  store.cfg.AsrCommand,
+		FFmpegPath:  store.cfg.FFmpegPath,
+	})
+}
+
+func newShareWithSubtitles(store *shareStore, key string, subCfg subtitleConfig) *share {
 	return &share{
 		shareStore: store,
 		auth:       auth{key: key, attempts: make(map[string]failures)},
 		deviceID:   store.cfg.DeviceID,
 		sem:        make(chan struct{}, maxConcurrentRequests),
+		subtitles:  newSubtitleService(store, subCfg),
 	}
 }
 
@@ -82,10 +93,17 @@ func (s *share) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	dw := &deadlineWriter{ResponseWriter: w, rc: http.NewResponseController(w)}
 	w = dw
+	isSubtitleAPI := r.URL.Path == subtitleAPIPrefix || strings.HasPrefix(r.URL.Path, subtitleAPIPrefix+"/")
 	const methods = "OPTIONS, PROPFIND, GET, HEAD"
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	switch r.Method {
 	case "OPTIONS", "PROPFIND", "GET", "HEAD":
+	case "POST":
+		if !isSubtitleAPI {
+			w.Header().Set("Allow", methods)
+			http.Error(w, "Method Not Allowed", 405)
+			return
+		}
 	default:
 		w.Header().Set("Allow", methods)
 		http.Error(w, "Method Not Allowed", 405)
@@ -95,6 +113,15 @@ func (s *share) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-AnMusic-Device-Id", s.deviceID)
 	}
 	if !s.auth.authorize(w, r) {
+		return
+	}
+	if isSubtitleAPI {
+		w.Header().Set("X-AnMusic-Device-Id", s.deviceID)
+		if s.subtitles == nil {
+			http.NotFound(w, r)
+			return
+		}
+		s.subtitles.serveHTTP(w, r)
 		return
 	}
 	if r.Method == "OPTIONS" || r.Method == "PROPFIND" {
