@@ -608,7 +608,7 @@ fun MixerScreen(
 
                     error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                     val listItems = if (selectedPlaylist == null) {
-                        if (latest.queue.size > 1) latest.queue else allMedia
+                        latest.queue.ifEmpty { listOf(latest.media) }
                     } else {
                         resolvePlaylistItems(selectedPlaylist)
                     }
@@ -623,13 +623,13 @@ fun MixerScreen(
                         LazyColumn(modifier = Modifier.heightIn(max = 260.dp)) {
                             val keys = queueRowKeys(listItems)
                             itemsIndexed(listItems, key = { index, _ -> keys[index] }) { idx, item ->
-                                val isCurrent = if (selectedPlaylist == null && latest.queue.size > 1) idx == latest.queueIndex
+                                val isCurrent = if (selectedPlaylist == null) idx == latest.queueIndex
                                     else item.uri == latest.media.uri
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .clickable {
-                                            val gate = if (selectedPlaylist == null && latest.queue.size > 1) {
+                                            val gate = if (selectedPlaylist == null) {
                                                 onSwitchTrackQueueIndex(latest.trackId, idx)
                                             } else {
                                                 onSwitchTrackMedia(latest.trackId, item, listItems)
@@ -918,11 +918,14 @@ private fun TrackMixerCard(
                 onClick = onToggleMute
             )
 
+            var volumePreview by remember(track.trackId) { mutableStateOf<Int?>(null) }
             AccessibleThinSlider(
                 value = track.volumePercent.toFloat(),
                 valueRange = 0f..200f,
                 unityTickValue = 100f,
                 snapTolerance = 4f,
+                commitOnRelease = track.isMuted,
+                onPreviewChange = { volumePreview = it?.toInt() },
                 activeTrackColor = if (isBoosted) colors.boostWarning else colors.accent,
                 thumbColor = if (isBoosted) colors.boostWarning else colors.accent,
                 onValueChange = { onVolumeChange(it.toInt()) },
@@ -933,11 +936,16 @@ private fun TrackMixerCard(
 
             Spacer(modifier = Modifier.width(6.dp))
 
+            val displayedVolume = volumePreview ?: track.volumePercent
             Text(
-                text = if (track.isMuted) "静音" else "${track.volumePercent}%" + if (isBoosted) " 增益" else "",
+                text = if (track.isMuted) {
+                    volumePreview?.let { "静音 ($it%)" } ?: "静音"
+                } else {
+                    "$displayedVolume%" + if (displayedVolume > 100) " 增益" else ""
+                },
                 style = MaterialTheme.typography.labelMedium,
-                fontWeight = if (isBoosted) FontWeight.Bold else FontWeight.Medium,
-                color = if (isBoosted) colors.boostWarning else colors.textSecondary
+                fontWeight = if (displayedVolume > 100) FontWeight.Bold else FontWeight.Medium,
+                color = if (displayedVolume > 100) colors.boostWarning else colors.textSecondary
             )
 
             Spacer(modifier = Modifier.width(4.dp))

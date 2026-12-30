@@ -367,14 +367,13 @@ fun AccessibleThinSlider(
             .onKeyEvent { event ->
                 if (event.type != KeyEventType.KeyDown) return@onKeyEvent false
                 val delta = when (event.key) {
-                    Key.DirectionLeft, Key.DirectionDown -> -step
-                    Key.DirectionRight, Key.DirectionUp -> step
+                    Key.DirectionLeft -> -step
+                    Key.DirectionRight -> step
                     Key.PageDown -> -step * 4
                     Key.PageUp -> step * 4
                     else -> return@onKeyEvent false
                 }
                 updateValue(displayValue + delta)
-                true
             }
             .focusable(enabled)
             .then(

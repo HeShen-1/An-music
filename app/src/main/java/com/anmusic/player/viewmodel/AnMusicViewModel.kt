@@ -227,9 +227,14 @@ internal suspend fun StateFlow<AppUiState>.testAndSave(
         return "服务器地址或共享目录无效"
     }
     if (LanPairing.isSupersededAddress(old, source.baseUrl)) return LanPairing.SUPERSEDED_MESSAGE
+    if (old != null && LanPairing.findConflictingPeer(source, value.discoveredLanPeers) != null) {
+        return LanPairing.SUPERSEDED_MESSAGE
+    }
     val result = WebDavClient.listDirectory(source, source.rootPath)
     result.errorMessage?.let { return connectionError(it) }
-    if (source.deviceId != null && result.deviceId != null && source.deviceId != result.deviceId) {
+    if (source.isLanPc && source.deviceId != null &&
+        (result.deviceId == null || !source.deviceId.equals(result.deviceId, ignoreCase = true))
+    ) {
         return "电脑设备标识不匹配，请重新确认地址"
     }
     val id = source.deviceId ?: result.deviceId
@@ -257,8 +262,13 @@ internal class PlaybackNavigation(private val state: MutableStateFlow<AppUiState
     fun openingVideo() {
         val ui = state.value
         videoReturnOrigin = if (ui.destination == MainDestination.VIDEO) null else VideoReturnOrigin(
-            ui.destination, ui.libraryTab, ui.selectedFolderPath, ui.selectedCategoryId,
-            ui.selectedPlaylistId, ui.activeWebDavSourceId, ui.webDavPathStack
+            destination = ui.destination,
+            tab = ui.libraryTab,
+            folder = ui.selectedFolderPath.takeIf { ui.libraryTab == LibraryTab.FOLDERS },
+            category = ui.selectedCategoryId.takeIf { ui.libraryTab == LibraryTab.CATEGORIES },
+            playlist = ui.selectedPlaylistId.takeIf { ui.libraryTab == LibraryTab.PLAYLISTS },
+            sourceId = ui.activeWebDavSourceId.takeIf { ui.libraryTab == LibraryTab.WEBDAV },
+            stack = if (ui.libraryTab == LibraryTab.WEBDAV) ui.webDavPathStack else emptyList()
         )
     }
 
@@ -287,10 +297,18 @@ internal class PlaybackNavigation(private val state: MutableStateFlow<AppUiState
         close()
         if (origin == null) return
         if (origin.destination != MainDestination.LIBRARY) return setDestination(origin.destination)
-        state.update {
-            it.copy(destination = origin.destination, libraryTab = origin.tab, selectedFolderPath = origin.folder,
-                selectedCategoryId = origin.category, selectedPlaylistId = origin.playlist)
+        state.update { current ->
+            val validFolder = origin.folder?.takeIf { path -> current.folders.isEmpty() || current.folders.any { it.path == path } }
+            val validPlaylist = origin.playlist?.takeIf { id -> current.playlists.isEmpty() || current.playlists.any { it.id == id } }
+            current.copy(
+                destination = origin.destination,
+                libraryTab = origin.tab,
+                selectedFolderPath = if (origin.tab == LibraryTab.FOLDERS) validFolder else null,
+                selectedCategoryId = if (origin.tab == LibraryTab.CATEGORIES) origin.category else null,
+                selectedPlaylistId = if (origin.tab == LibraryTab.PLAYLISTS) validPlaylist else null
+            )
         }
+        if (origin.tab != LibraryTab.WEBDAV || origin.sourceId == null) return
         val ui = state.value
         val source = ui.webDavSources.find { it.id == origin.sourceId } ?: return
         // Keep the live listing (including in-flight results) unless the browser actually moved.
@@ -394,6 +412,7 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
         LanDiscoveryManager(app, viewModelScope).also { manager ->
             viewModelScope.launch {
                 manager.peers.collect { peers ->
+                    persistence.updateDiscoveredLanPeers(peers)
                     _uiState.update { it.withDiscoveredLanPeers(peers) }
                 }
             }
@@ -430,7 +449,9 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
     val systemAuthOutcome = _systemAuthOutcome.asStateFlow()
     var safPickerInFlight = false
         private set
-    val hasExternalTransition get() = safPickerInFlight || _systemAuth.value != null
+    // Only an active in-app BiometricPrompt exempts onStop; full-screen SAF pickers must still
+    // run background lock timing and video background policies when the Activity stops.
+    val hasExternalTransition get() = _systemAuth.value != null
 
     private data class RecommendationStart(val card: RecommendationState, val trackId: String?)
     private var startingRecommendation: RecommendationStart? = null
@@ -614,6 +635,10 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
 
     fun onActivityStopped(inPip: Boolean) {
         if (discovery.isInitialized()) discovery.value.stop()
+        if (startingRecommendation != null) {
+            startingRecommendation = null
+            _uiState.update { it.copy(recommendationStatus = null) }
+        }
         if (backgroundedAtElapsedMs == null) {
             backgroundedAtElapsedMs = SystemClock.elapsedRealtime()
             relockedDuringDeparture = false
@@ -860,9 +885,9 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
     // ==================== FAVORITES, TAGS & EXCLUSIONS ====================
 
     fun toggleFavorite(uri: String) = persist {
-        val canonical = persistence.load().canonicalUri(uri)
         var isFav = false
         val persisted = persistence.update { state ->
+            val canonical = state.canonicalUri(uri)
             val updated = state.favoriteUris.toMutableSet()
             if (canonical in updated) {
                 updated.remove(canonical)
@@ -879,22 +904,23 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
 
     fun setFavoritesBatch(uris: List<String>, favorite: Boolean) = persist {
         if (uris.isEmpty()) return@persist
-        val identity = persistence.load()
-        val canonicals = uris.mapTo(linkedSetOf()) { identity.canonicalUri(it) }
+        var count = 0
         val persisted = persistence.update { state ->
+            val canonicals = uris.mapTo(linkedSetOf()) { state.canonicalUri(it) }
+            count = canonicals.size
             val updated = state.favoriteUris.toMutableSet()
             if (favorite) updated.addAll(canonicals) else updated.removeAll(canonicals)
             state.copy(favoriteUris = updated)
         }
         _uiState.update { it.copy(favoriteUris = persisted.favoriteUris) }
-        emitFeedback(if (favorite) "已将 ${canonicals.size} 个文件加入收藏" else "已将 ${canonicals.size} 个文件取消收藏")
+        emitFeedback(if (favorite) "已将 $count 个文件加入收藏" else "已将 $count 个文件取消收藏")
     }
 
     fun addTagToMedia(uri: String, tag: String) = persist {
         val clean = tag.trim()
         if (clean.isEmpty()) return@persist
-        val canonical = persistence.load().canonicalUri(uri)
         val persisted = persistence.update { state ->
+            val canonical = state.canonicalUri(uri)
             val current = state.tagsByUri[canonical].orEmpty()
             if (clean in current) state
             else state.copy(tagsByUri = state.tagsByUri + (canonical to (current + clean)))
@@ -905,9 +931,10 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
     fun addTagBatch(uris: List<String>, tag: String) = persist {
         val clean = tag.trim()
         if (clean.isEmpty() || uris.isEmpty()) return@persist
-        val identity = persistence.load()
-        val canonicals = uris.mapTo(linkedSetOf()) { identity.canonicalUri(it) }
+        var count = 0
         val persisted = persistence.update { state ->
+            val canonicals = uris.mapTo(linkedSetOf()) { state.canonicalUri(it) }
+            count = canonicals.size
             val updated = state.tagsByUri.toMutableMap()
             canonicals.forEach { canonical ->
                 val current = updated[canonical].orEmpty()
@@ -916,12 +943,12 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
             state.copy(tagsByUri = updated)
         }
         publishPersisted(persisted)
-        emitFeedback("已为 ${canonicals.size} 个文件添加标签 #$clean")
+        emitFeedback("已为 $count 个文件添加标签 #$clean")
     }
 
     fun removeTagFromMedia(uri: String, tag: String) = persist {
-        val canonical = persistence.load().canonicalUri(uri)
         val persisted = persistence.update { state ->
+            val canonical = state.canonicalUri(uri)
             val next = state.tagsByUri[canonical].orEmpty().filterNot { it == tag }
             val updated = state.tagsByUri.toMutableMap()
             if (next.isEmpty()) updated.remove(canonical) else updated[canonical] = next
@@ -943,9 +970,9 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun toggleExcludeMediaFromRecommend(uri: String) = persist {
-        val canonical = persistence.load().canonicalUri(uri)
         var excluded = false
         val persisted = persistence.update { state ->
+            val canonical = state.canonicalUri(uri)
             val updated = state.excludedRecommendUris.toMutableSet()
             if (canonical in updated) {
                 updated.remove(canonical)
@@ -962,15 +989,16 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
 
     fun setExcludeMediaBatch(uris: List<String>, excluded: Boolean) = persist {
         if (uris.isEmpty()) return@persist
-        val identity = persistence.load()
-        val canonicals = uris.mapTo(linkedSetOf()) { identity.canonicalUri(it) }
+        var count = 0
         val persisted = persistence.update { state ->
+            val canonicals = uris.mapTo(linkedSetOf()) { state.canonicalUri(it) }
+            count = canonicals.size
             val updated = state.excludedRecommendUris.toMutableSet()
             if (excluded) updated.addAll(canonicals) else updated.removeAll(canonicals)
             state.copy(excludedRecommendUris = updated)
         }
         _uiState.update { it.copy(excludedRecommendUris = persisted.excludedRecommendUris) }
-        emitFeedback(if (excluded) "已将 ${canonicals.size} 个文件排除在推荐外" else "已将 ${canonicals.size} 个文件恢复参与推荐")
+        emitFeedback(if (excluded) "已将 $count 个文件排除在推荐外" else "已将 $count 个文件恢复参与推荐")
     }
 
     fun toggleExcludeFolderFromRecommend(folderPath: String) = persist {
@@ -1106,6 +1134,10 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
             return
         }
         val source = _uiState.value.webDavSources.firstOrNull { it.id == sourceId } ?: return
+        if (source.endpointSuperseded || LanPairing.findConflictingPeer(source, _uiState.value.discoveredLanPeers) != null) {
+            emitFeedback(LanPairing.SUPERSEDED_MESSAGE)
+            return
+        }
         navigateWebDav(source, listOf(source.rootPath.ifBlank { "/" }))
     }
 
@@ -1201,6 +1233,12 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
 
     suspend fun loadRemoteImage(sourceId: String, fullUrl: String, maxDimensionPx: Int): Bitmap? =
         remoteImageLoader.load(sourceId, fullUrl, maxDimensionPx)
+
+    fun remoteImageErrorHint(sourceId: String): String? = when (val reason = remoteImageLoader.blockReason(sourceId)) {
+        RemoteImageLoader.BlockReason.AuthFailed -> "密钥或账号密码失效，请在列表更新密钥后重试"
+        is RemoteImageLoader.BlockReason.RateLimited -> "请求过于频繁，请约 ${reason.remainingSec} 秒后重试"
+        null -> null
+    }
 
     private fun navigateWebDav(source: WebDavSource, stack: List<String>) {
         persistence.browser.navigate(viewModelScope, source, stack.last())
@@ -1349,6 +1387,7 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
         updateSettings { it.copy(keepVideoAudioInBackground = enabled) }
     }
     fun reportPipFailure() = emitFeedback("无法进入画中画，请检查系统的画中画权限。")
+    fun reportPipBlockedByImmediateLock() = emitFeedback("当前已开启立即应用锁，请先在设置中将重锁延迟设为非 0 秒后再使用画中画。")
     fun reportSafPickerFailure() = emitFeedback("设备上没有可用的文件夹选择器")
     fun closeVideo() {
         navigation.clearVideoOrigin()
@@ -1484,6 +1523,11 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
 
     fun deletePlaylist(playlistId: String) = persist {
         val target = _uiState.value.playlists.firstOrNull { it.id == playlistId } ?: return@persist
+        val preState = persistence.load()
+        val capturedRemote = target.mediaUris
+            .map(preState::canonicalUri)
+            .mapNotNull { uri -> (preState.remoteMedia[uri] ?: preState.currentBrowsedRemoteMedia[uri])?.let { uri to it } }
+            .toMap()
         val persisted = persistence.update { state ->
             state.copy(playlists = state.playlists.filterNot { it.id == playlistId })
         }
@@ -1499,7 +1543,16 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
                 undoLabel = "撤销",
                 onUndo = {
                     persist {
-                        val restored = persistence.update { s -> s.copy(playlists = s.playlists + target) }
+                        val restored = persistence.update { s ->
+                            val activeSourceIds = s.webDavSources.mapTo(hashSetOf()) { it.id }
+                            val validRemote = capturedRemote.filterValues {
+                                it.webDavSourceId == null || it.webDavSourceId in activeSourceIds
+                            }
+                            s.copy(
+                                playlists = if (s.playlists.any { it.id == target.id }) s.playlists else s.playlists + target,
+                                remoteMedia = s.remoteMedia + validRemote
+                            )
+                        }
                         _uiState.update { it.copy(playlists = restored.playlists) }
                     }
                 }
@@ -1508,13 +1561,12 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun addMediaToPlaylist(playlistId: String, mediaUri: String) = persist {
-        val identity = persistence.load()
-        val canonicalUri = identity.canonicalUri(mediaUri)
         var added = false
         val persisted = persistence.update { state ->
+            val canonicalUri = state.canonicalUri(mediaUri)
             state.copy(
                 playlists = state.playlists.map { pl ->
-                    if (pl.id == playlistId && pl.mediaUris.none { identity.canonicalUri(it) == canonicalUri }) {
+                    if (pl.id == playlistId && pl.mediaUris.none { state.canonicalUri(it) == canonicalUri }) {
                         added = true
                         pl.copy(mediaUris = pl.mediaUris + canonicalUri)
                     } else pl
@@ -1527,14 +1579,13 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
 
     fun addMediaBatchToPlaylist(playlistId: String, mediaUris: List<String>) = persist {
         if (mediaUris.isEmpty()) return@persist
-        val identity = persistence.load()
-        val canonicals = mediaUris.map(identity::canonicalUri).distinct()
         var addedCount = 0
         val persisted = persistence.update { state ->
+            val canonicals = mediaUris.map(state::canonicalUri).distinct()
             state.copy(
                 playlists = state.playlists.map { pl ->
                     if (pl.id == playlistId) {
-                        val existing = pl.mediaUris.mapTo(hashSetOf()) { identity.canonicalUri(it) }
+                        val existing = pl.mediaUris.mapTo(hashSetOf()) { state.canonicalUri(it) }
                         val toAdd = canonicals.filter { it !in existing }
                         addedCount = toAdd.size
                         if (toAdd.isEmpty()) pl else pl.copy(mediaUris = pl.mediaUris + toAdd)
@@ -1547,13 +1598,12 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun removeMediaFromPlaylist(playlistId: String, mediaUri: String) = persist {
-        val identity = persistence.load()
-        val canonicalUri = identity.canonicalUri(mediaUri)
         val persisted = persistence.update { state ->
+            val canonicalUri = state.canonicalUri(mediaUri)
             state.copy(
                 playlists = state.playlists.map { pl ->
                     if (pl.id == playlistId) {
-                        pl.copy(mediaUris = pl.mediaUris.filterNot { identity.canonicalUri(it) == canonicalUri })
+                        pl.copy(mediaUris = pl.mediaUris.filterNot { state.canonicalUri(it) == canonicalUri })
                     } else pl
                 }
             )
@@ -1563,19 +1613,20 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
 
     fun removeMediaBatchFromPlaylist(playlistId: String, mediaUris: List<String>) = persist {
         if (mediaUris.isEmpty()) return@persist
-        val identity = persistence.load()
-        val canonicals = mediaUris.mapTo(hashSetOf()) { identity.canonicalUri(it) }
+        var count = 0
         val persisted = persistence.update { state ->
+            val canonicals = mediaUris.mapTo(hashSetOf()) { state.canonicalUri(it) }
+            count = canonicals.size
             state.copy(
                 playlists = state.playlists.map { pl ->
                     if (pl.id == playlistId) {
-                        pl.copy(mediaUris = pl.mediaUris.filterNot { identity.canonicalUri(it) in canonicals })
+                        pl.copy(mediaUris = pl.mediaUris.filterNot { state.canonicalUri(it) in canonicals })
                     } else pl
                 }
             )
         }
         _uiState.update { it.copy(playlists = persisted.playlists) }
-        emitFeedback("已从歌单移出 ${canonicals.size} 个文件")
+        emitFeedback("已从歌单移出 $count 个文件")
     }
 
     fun resolvePlaylistItems(playlist: Playlist): List<LocalMediaItem> {
@@ -1612,6 +1663,12 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
 
     fun deleteMixPreset(presetId: String) = persist {
         val target = _uiState.value.mixPresets.firstOrNull { it.id == presetId } ?: return@persist
+        val preState = persistence.load()
+        val capturedRemote = target.tracks
+            .flatMap { listOf(it.mediaUri) + it.queueUris }
+            .map(preState::canonicalUri)
+            .mapNotNull { uri -> (preState.remoteMedia[uri] ?: preState.currentBrowsedRemoteMedia[uri])?.let { uri to it } }
+            .toMap()
         val persisted = persistence.update { state ->
             state.copy(mixPresets = state.mixPresets.filterNot { it.id == presetId })
         }
@@ -1622,7 +1679,16 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
                 undoLabel = "撤销",
                 onUndo = {
                     persist {
-                        val restored = persistence.update { s -> s.copy(mixPresets = listOf(target) + s.mixPresets) }
+                        val restored = persistence.update { s ->
+                            val activeSourceIds = s.webDavSources.mapTo(hashSetOf()) { it.id }
+                            val validRemote = capturedRemote.filterValues {
+                                it.webDavSourceId == null || it.webDavSourceId in activeSourceIds
+                            }
+                            s.copy(
+                                mixPresets = if (s.mixPresets.any { it.id == target.id }) s.mixPresets else listOf(target) + s.mixPresets,
+                                remoteMedia = s.remoteMedia + validRemote
+                            )
+                        }
                         _uiState.update { it.copy(mixPresets = restored.mixPresets) }
                     }
                 }
@@ -1667,11 +1733,20 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
         if (previous.minAudioDurationSec != persisted.settings.minAudioDurationSec) rescanLibrary()
     }
 
-    private suspend fun saveFromForm(action: suspend () -> Unit): String? = try {
-        action()
-        null
-    } catch (_: java.io.IOException) {
-        "无法保存更改，请检查设备存储后重试"
+    // Run form commits inside viewModelScope so dialog dismissal or Activity recreation cannot
+    // cancel the post-write UI state publication after disk persistence already succeeded.
+    private suspend fun saveFromForm(action: suspend () -> Unit): String? {
+        val deferred = kotlinx.coroutines.CompletableDeferred<String?>()
+        viewModelScope.launch {
+            val result = try {
+                action()
+                null
+            } catch (_: java.io.IOException) {
+                "无法保存更改，请检查设备存储后重试"
+            }
+            deferred.complete(result)
+        }
+        return deferred.await()
     }
 
     private fun persist(action: suspend () -> Unit) {

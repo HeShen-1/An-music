@@ -419,7 +419,12 @@ class MainActivity : FragmentActivity() {
     }
 
     private fun enterVideoPipMode() {
-        if (viewModel.uiState.value.isAppLocked || viewModel.getVideoExoPlayer() == null) return
+        val state = viewModel.uiState.value
+        if (state.isAppLocked || viewModel.getVideoExoPlayer() == null) return
+        if (viewModel.lockStatus.value.configured && state.settings.relockTimeoutSec == 0) {
+            viewModel.reportPipBlockedByImmediateLock()
+            return
+        }
         val size = viewModel.getVideoExoPlayer()?.videoSize
         val aspect = if (size != null && size.width > 0 && size.height > 0) {
             size.width.toDouble() * size.pixelWidthHeightRatio / size.height

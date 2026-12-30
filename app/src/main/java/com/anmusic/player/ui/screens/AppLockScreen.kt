@@ -158,6 +158,8 @@ fun AppLockScreen(
     var busy by remember { mutableStateOf(false) }
     var resultUntil by remember { mutableStateOf(0L) }
     val cooldown = remainingLockSeconds(maxOf(status.lockedUntilMs, resultUntil))
+    val inAuthorizedReset = token != null && (stage == LockStage.NEW_PIN || stage == LockStage.CONFIRM_NEW_PIN)
+    val effectiveCooldown = if (inAuthorizedReset) 0L else cooldown
     val idle = !busy && !systemAuthPending && !status.unavailable
 
     LaunchedEffect(canUseSystemAuth) {
@@ -217,7 +219,7 @@ fun AppLockScreen(
     }
 
     fun submit(invalid: String, action: suspend () -> AuthResult) {
-        if (!idle || cooldown > 0) return
+        if (!idle || effectiveCooldown > 0) return
         busy = true
         error = null
         scope.launch {
@@ -226,7 +228,7 @@ fun AppLockScreen(
     }
 
     fun enterDigit(digit: String) {
-        if (!idle || cooldown > 0) return
+        if (!idle || effectiveCooldown > 0) return
         error = null
         val pin = enteredPin + digit
         if (pin.length < 4) {
@@ -281,7 +283,7 @@ fun AppLockScreen(
             AuthFeedback("应用锁暂时无法读取。请重新打开应用后重试。", false, 0)
             return@Column
         }
-        AuthFeedback(error, busy || systemAuthPending, cooldown)
+        AuthFeedback(error, busy || systemAuthPending, effectiveCooldown)
         when (stage) {
             LockStage.SETUP_RECOVERY -> {
                 Text("密保问题用于验证身份和重置密码。")
@@ -327,7 +329,7 @@ fun AppLockScreen(
                             .border(BorderStroke(1.dp, colors.accent), CircleShape))
                     }
                 }
-                val keyEnabled = idle && cooldown == 0L
+                val keyEnabled = idle && effectiveCooldown == 0L
                 for (row in listOf("123", "456", "789")) {
                     Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
                         row.forEach { digit -> KeypadButton(digit.toString(), keyEnabled) { enterDigit(digit.toString()) } }

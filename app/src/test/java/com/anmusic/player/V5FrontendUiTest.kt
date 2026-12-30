@@ -14,7 +14,10 @@ import com.anmusic.player.ui.components.isRateLimitErrorMessage
 import com.anmusic.player.ui.components.planOverlayBatch
 import com.anmusic.player.ui.screens.LanPairFormState
 import com.anmusic.player.ui.screens.LanScanState
+import com.anmusic.player.ui.screens.WebDavFormDraft
 import com.anmusic.player.ui.screens.lanEndpointChange
+import com.anmusic.player.ui.screens.lanEndpointConflict
+import com.anmusic.player.ui.screens.onWebDavBaseUrlChanged
 import com.anmusic.player.ui.screens.buildTrackRoleBadges
 import com.anmusic.player.ui.screens.findMatchingLanSource
 import com.anmusic.player.ui.screens.formatExcludedFolderLabel
@@ -33,6 +36,7 @@ import java.net.URLDecoder
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -166,6 +170,9 @@ class V5FrontendUiTest {
         assertNull(findMatchingLanSource(differentPcOnOldIp, sources))
         assertNull(lanEndpointChange(savedPcA, differentPcOnOldIp))
         assertFalse(isLanSourceOnline(savedPcA, listOf(differentPcOnOldIp)))
+        assertEquals(differentPcOnOldIp, lanEndpointConflict(savedPcA, listOf(differentPcOnOldIp)))
+        assertNull(lanEndpointConflict(savedPcA, listOf(sameAddress, differentPcOnOldIp)))
+        assertNull(lanEndpointConflict(legacySavedPc, listOf(differentPcOnOldIp)))
 
         val blocked = savedPcA.copy(endpointSuperseded = true)
         val anonymous = sameAddress.copy(deviceId = null)
@@ -202,7 +209,14 @@ class V5FrontendUiTest {
 
         val parsed = onLanPairingCodeChanged(LanPairFormState(), codeWithId, ::testV5LanParser)
         assertEquals(deviceIdA, parsed.deviceId)
+        assertEquals("", parsed.pairingCode) // Plaintext link with key must be cleared immediately
+        assertEquals("", parsed.parsedFromCode?.key)
         assertTrue(parsed.canSubmit)
+
+        // Malformed pairing code containing key= must also scrub raw text
+        val badWithKey = onLanPairingCodeChanged(LanPairFormState(), "bad://x?key=secretZ", ::testV5LanParser)
+        assertEquals("", badWithKey.pairingCode)
+        assertNotNull(badWithKey.parseError)
 
         val renamed = parsed.copy(pcName = "My Studio PC")
         val submission = resolveLanPairSubmission(renamed, ::testV5LanParser).getOrThrow()
@@ -226,6 +240,27 @@ class V5FrontendUiTest {
         // Invalid or blank code clears derived deviceId
         assertNull(onLanPairingCodeChanged(parsed, "invalid:// bad", ::testV5LanParser).deviceId)
         assertNull(onLanPairingCodeChanged(parsed, "", ::testV5LanParser).deviceId)
+    }
+
+    @Test
+    fun webDavBaseUrlOriginChangeClearsPasswordAndInsecureHttpOptIn() {
+        val draftA = WebDavFormDraft(
+            baseUrl = "http://server-a.local:8080/dav",
+            username = "alice",
+            password = "secretA",
+            allowInsecureHttp = true,
+            boundOrigin = "http://server-a.local:8080"
+        )
+        // Same origin, different path keeps password and opt-in
+        val sameOrigin = onWebDavBaseUrlChanged(draftA, "http://server-a.local:8080/music")
+        assertEquals("secretA", sameOrigin.password)
+        assertTrue(sameOrigin.allowInsecureHttp)
+
+        // Different server origin clears password and resets allowInsecureHttp
+        val otherOrigin = onWebDavBaseUrlChanged(draftA, "http://server-b.local:8080/dav")
+        assertEquals("", otherOrigin.password)
+        assertFalse(otherOrigin.allowInsecureHttp)
+        assertEquals("http://server-b.local:8080", otherOrigin.boundOrigin)
     }
 
     @Test

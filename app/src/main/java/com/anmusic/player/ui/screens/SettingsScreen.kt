@@ -242,9 +242,16 @@ fun SettingsScreen(
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Text("伪装标题：${settings.privacyMaskTitle}", style = MaterialTheme.typography.bodySmall, color = colors.textSecondary)
+                        Text(
+                            text = "伪装标题：${settings.privacyMaskTitle}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.textSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
                         MinimalActionChip(
                             label = "修改标题",
                             compact = true,
@@ -371,7 +378,7 @@ fun SettingsScreen(
                     modifier = Modifier.semantics { heading() }
                 )
                 Text(
-                    text = "App 内多轨与视频永不互相打断；来电或断开耳机/蓝牙时始终自动暂停。",
+                    text = "App 内多轨与视频永不互相打断；来电时始终自动暂停，断开耳机/蓝牙行为遵循上方「外放防误播保护」设置。",
                     style = MaterialTheme.typography.bodySmall,
                     color = colors.textSecondary
                 )
@@ -754,6 +761,7 @@ fun SettingsScreen(
         var error by remember { mutableStateOf<String?>(null) }
         val idle = !busy && !systemAuthPending
         val cooldown = remainingLockSeconds(maxOf(lockStatus.lockedUntilMs, resultUntil))
+        val effectiveCooldown = if (!useQuestion && token != null) 0L else cooldown
 
         fun wipe() {
             oldPin = ""
@@ -818,11 +826,11 @@ fun SettingsScreen(
                                 "确认新密码", enabled = idle, numeric = true)
                         }
                     }
-                    AuthFeedback(error, busy || systemAuthPending, cooldown)
+                    AuthFeedback(error, busy || systemAuthPending, effectiveCooldown)
                 }
             },
             confirmButton = {
-                TextButton(enabled = idle && cooldown == 0L, onClick = submit@{
+                TextButton(enabled = idle && effectiveCooldown == 0L, onClick = submit@{
                     if (useQuestion && answer.isBlank()) {
                         error = "请输入密保答案"
                         return@submit

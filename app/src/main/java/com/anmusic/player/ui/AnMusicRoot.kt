@@ -99,7 +99,11 @@ fun AnMusicRoot(
     val lockStatus by viewModel.lockStatus.collectAsStateWithLifecycle()
     val systemAuth by viewModel.systemAuth.collectAsStateWithLifecycle()
     val authOutcome by viewModel.systemAuthOutcome.collectAsStateWithLifecycle()
-    var videoTouchLocked by remember(appState.destination, appState.isAppLocked, appState.isInPictureInPicture) {
+    var videoTouchLocked by androidx.compose.runtime.saveable.rememberSaveable(
+        appState.destination,
+        appState.isAppLocked,
+        appState.isInPictureInPicture
+    ) {
         mutableStateOf(false)
     }
     val snackbarHostState = remember { SnackbarHostState() }
@@ -394,7 +398,8 @@ fun AnMusicRoot(
                     onConnectLanPc = viewModel::connectLanPc,
                     onMigrateLanPcEndpoint = viewModel::migrateLanPcEndpoint,
                     onUpdateWebDavPassword = viewModel::updateWebDavPassword,
-                    onLoadRemoteImage = viewModel::loadRemoteImage
+                    onLoadRemoteImage = viewModel::loadRemoteImage,
+                    remoteImageErrorHint = viewModel::remoteImageErrorHint
                 )
 
                 !pip && appState.destination == MainDestination.MIXER -> MixerScreen(

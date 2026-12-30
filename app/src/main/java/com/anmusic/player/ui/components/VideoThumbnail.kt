@@ -91,48 +91,56 @@ private object VideoThumbnailLoader {
     private val inFlightLock = Any()
     private val inFlight = HashMap<String, InFlightThumbnail>()
 
-    fun getCached(uri: String): Bitmap? = cache.get(uri)?.takeUnless { it.isRecycled }
+    fun cacheKey(uri: String, dateModifiedSec: Long = 0L, sizeBytes: Long = 0L): String =
+        if (dateModifiedSec == 0L && sizeBytes == 0L) uri else "$uri|$dateModifiedSec|$sizeBytes"
 
-    suspend fun load(context: Context, uriString: String): Bitmap? {
-        getCached(uriString)?.let { return it }
+    fun getCached(uri: String, dateModifiedSec: Long = 0L, sizeBytes: Long = 0L): Bitmap? =
+        cache.get(cacheKey(uri, dateModifiedSec, sizeBytes))?.takeUnless { it.isRecycled }
+
+    suspend fun load(
+        context: Context,
+        uriString: String,
+        dateModifiedSec: Long = 0L,
+        sizeBytes: Long = 0L
+    ): Bitmap? {
+        val key = cacheKey(uriString, dateModifiedSec, sizeBytes)
+        cache.get(key)?.takeUnless { it.isRecycled }?.let { return it }
         val appContext = context.applicationContext
-        val entry = acquireInFlight(appContext, uriString)
+        val entry = acquireInFlight(appContext, key, uriString)
         return try {
             entry.deferred.await()
         } finally {
-            releaseInFlight(uriString, entry)
+            releaseInFlight(key, entry)
         }
     }
 
-    private fun acquireInFlight(appContext: Context, uriString: String): InFlightThumbnail =
+    private fun acquireInFlight(appContext: Context, key: String, uriString: String): InFlightThumbnail =
         synchronized(inFlightLock) {
-            val existing = inFlight[uriString]
+            val existing = inFlight[key]
             if (existing != null && existing.deferred.isActive) {
                 existing.waiters++
                 return existing
             }
             val created = InFlightThumbnail(
                 deferred = loaderScope.async {
-                    decodeSemaphore.withPermit {
-                        decodeBitmap(appContext, uriString)
-                    }
+                    decodeBitmap(appContext, key, uriString)
                 },
                 waiters = 1
             )
-            inFlight[uriString] = created
+            inFlight[key] = created
             created.deferred.invokeOnCompletion {
                 synchronized(inFlightLock) {
-                    if (inFlight[uriString] === created) inFlight.remove(uriString)
+                    if (inFlight[key] === created) inFlight.remove(key)
                 }
             }
             created
         }
 
-    private fun releaseInFlight(uriString: String, entry: InFlightThumbnail) {
+    private fun releaseInFlight(key: String, entry: InFlightThumbnail) {
         val shouldCancel = synchronized(inFlightLock) {
             entry.waiters--
             if (entry.waiters <= 0) {
-                if (inFlight[uriString] === entry) inFlight.remove(uriString)
+                if (inFlight[key] === entry) inFlight.remove(key)
                 true
             } else {
                 false
@@ -141,25 +149,27 @@ private object VideoThumbnailLoader {
         if (shouldCancel) entry.deferred.cancel()
     }
 
-    private suspend fun decodeBitmap(appContext: Context, uriString: String): Bitmap? {
+    private suspend fun decodeBitmap(appContext: Context, key: String, uriString: String): Bitmap? {
         currentCoroutineContext().ensureActive()
-        getCached(uriString)?.let { return it }
+        cache.get(key)?.takeUnless { it.isRecycled }?.let { return it }
         val parsedUri = runCatching { Uri.parse(uriString) }.getOrNull() ?: return null
 
         val primary = loadViaContentResolver(appContext, parsedUri)
         if (primary.status == ThumbnailDecodeStatus.SUCCESS && primary.bitmap != null) {
-            return finalizeAndCache(uriString, primary.bitmap)
+            return finalizeAndCache(key, primary.bitmap)
         }
         if (!shouldFallbackToRetriever(primary.status)) {
             return null
         }
 
         currentCoroutineContext().ensureActive()
-        val fallback = loadViaMediaMetadataRetriever(appContext, parsedUri) ?: return null
-        return finalizeAndCache(uriString, fallback)
+        val fallback = decodeSemaphore.withPermit {
+            loadViaMediaMetadataRetriever(appContext, parsedUri)
+        } ?: return null
+        return finalizeAndCache(key, fallback)
     }
 
-    private suspend fun finalizeAndCache(uriString: String, raw: Bitmap): Bitmap? {
+    private suspend fun finalizeAndCache(key: String, raw: Bitmap): Bitmap? {
         val scaled = downscaleIfNeeded(raw) ?: return null
         try {
             currentCoroutineContext().ensureActive()
@@ -167,7 +177,7 @@ private object VideoThumbnailLoader {
             if (!scaled.isRecycled) scaled.recycle()
             throw ce
         }
-        cache.put(uriString, scaled)
+        cache.put(key, scaled)
         return scaled
     }
 
@@ -194,21 +204,25 @@ private object VideoThumbnailLoader {
         return suspendCancellableCoroutine { cont ->
             val signal = CancellationSignal()
             cont.invokeOnCancellation { signal.cancel() }
+            // Hold the semaphore permit on the actual worker coroutine until loadThumbnail returns,
+            // so rapid scroll cancellation never allows concurrency to exceed 3.
             loaderScope.launch(Dispatchers.IO) {
                 val outcome = try {
-                    if (signal.isCanceled) {
-                        PrimaryDecodeOutcome(ThumbnailDecodeStatus.CANCELLED)
-                    } else {
-                        val bmp = context.contentResolver.loadThumbnail(
-                            uri,
-                            Size(THUMB_TARGET_SIZE_PX, THUMB_TARGET_SIZE_PX),
-                            signal
-                        )
+                    decodeSemaphore.withPermit {
                         if (signal.isCanceled) {
-                            if (!bmp.isRecycled) bmp.recycle()
                             PrimaryDecodeOutcome(ThumbnailDecodeStatus.CANCELLED)
                         } else {
-                            PrimaryDecodeOutcome(ThumbnailDecodeStatus.SUCCESS, bmp)
+                            val bmp = context.contentResolver.loadThumbnail(
+                                uri,
+                                Size(THUMB_TARGET_SIZE_PX, THUMB_TARGET_SIZE_PX),
+                                signal
+                            )
+                            if (signal.isCanceled) {
+                                if (!bmp.isRecycled) bmp.recycle()
+                                PrimaryDecodeOutcome(ThumbnailDecodeStatus.CANCELLED)
+                            } else {
+                                PrimaryDecodeOutcome(ThumbnailDecodeStatus.SUCCESS, bmp)
+                            }
                         }
                     }
                 } catch (_: OperationCanceledException) {
@@ -271,14 +285,18 @@ private object VideoThumbnailLoader {
 fun VideoThumbnail(
     uri: String,
     contentDescription: String?,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    dateModifiedSec: Long = 0L,
+    sizeBytes: Long = 0L
 ) {
     val context = LocalContext.current
-    var bitmap by remember(uri) { mutableStateOf(VideoThumbnailLoader.getCached(uri)) }
+    var bitmap by remember(uri, dateModifiedSec, sizeBytes) {
+        mutableStateOf(VideoThumbnailLoader.getCached(uri, dateModifiedSec, sizeBytes))
+    }
 
-    LaunchedEffect(uri) {
+    LaunchedEffect(uri, dateModifiedSec, sizeBytes) {
         if (bitmap == null) {
-            bitmap = VideoThumbnailLoader.load(context, uri)
+            bitmap = VideoThumbnailLoader.load(context, uri, dateModifiedSec, sizeBytes)
         }
     }
 

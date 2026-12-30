@@ -649,6 +649,7 @@ fun VideoScreen(
                 var dragMovement = Offset.Zero
                 var lastPos = downPos
                 var seekTarget: Long? = null
+                var deferredVolumeTarget: Int? = null
 
                 val longPressJob = launch {
                     delay(longPressTimeout)
@@ -689,6 +690,7 @@ fun VideoScreen(
                             change.consume()
                             when (activeGesture) {
                                 CanvasGestureKind.HORIZONTAL_SEEK -> seekTarget?.let(seek)
+                                CanvasGestureKind.VERTICAL_VOLUME -> deferredVolumeTarget?.let(setVolume)
                                 CanvasGestureKind.NONE -> {
                                     if (!multiTouchDetected && totalMovedFromDown <= touchSlop) {
                                         if (isDoubleCandidate) {
@@ -714,6 +716,9 @@ fun VideoScreen(
                                                 flushPendingSingleTap()
                                             }
                                         }
+                                    } else if (isDoubleCandidate) {
+                                        // 2nd press moved past touchSlop on release without becoming a drag -> settle 1st tap.
+                                        flushPendingSingleTap()
                                     }
                                 }
                                 else -> Unit
@@ -773,8 +778,13 @@ fun VideoScreen(
                                 interaction++
                                 val volume = (initial.volumePercent - dragMovement.y / (height * 0.85f) * 200f)
                                     .roundToInt().coerceIn(0, 200)
-                                setVolume(volume)
-                                gestureHudText = "视频音量 ${volumeLabel(volume)}"
+                                if (initial.isMuted) {
+                                    deferredVolumeTarget = volume
+                                    gestureHudText = "视频音量 ${volumeLabel(volume)}（静音）"
+                                } else {
+                                    setVolume(volume)
+                                    gestureHudText = "视频音量 ${volumeLabel(volume)}"
+                                }
                             }
                             else -> Unit
                         }
@@ -837,6 +847,7 @@ fun VideoScreen(
         VideoSurface(
             player = videoPlayer,
             resizeMode = resizeMode,
+            keepScreenOn = videoState.isPlaying || (videoState.playWhenReady && videoState.isBuffering),
             modifier = Modifier.fillMaxSize()
         )
 
@@ -1682,6 +1693,8 @@ private fun LocalVideoGridScreen(
                                 VideoThumbnail(
                                     uri = item.uri,
                                     contentDescription = null,
+                                    dateModifiedSec = item.dateModifiedSec,
+                                    sizeBytes = item.sizeBytes,
                                     modifier = Modifier.fillMaxSize()
                                 )
 
@@ -2018,6 +2031,7 @@ private fun VideoAudioControls(
     onBackgroundAudio: (Boolean) -> Unit
 ) {
     val colors = AnMusicColors.current
+    var volumePreview by remember { mutableStateOf<Int?>(null) }
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         MinimalIconButton(
             icon = if (state.isMuted || state.volumePercent == 0) Icons.AutoMirrored.Rounded.VolumeOff
@@ -2033,10 +2047,13 @@ private fun VideoAudioControls(
             contentDescription = "视频独立音量",
             valueTextDescription = { volumeLabel(it.roundToInt()) },
             unityTickValue = 100f,
+            commitOnRelease = state.isMuted,
+            onPreviewChange = { volumePreview = it?.roundToInt() },
             modifier = Modifier.weight(1f)
         )
         Text(
-            text = if (state.isMuted) "静音" else volumeLabel(state.volumePercent),
+            text = volumePreview?.let { if (state.isMuted) "静音 (${volumeLabel(it)})" else volumeLabel(it) }
+                ?: if (state.isMuted) "静音" else volumeLabel(state.volumePercent),
             style = MaterialTheme.typography.labelMedium,
             color = colors.textPrimary,
             modifier = Modifier.padding(start = 8.dp)
@@ -2180,6 +2197,7 @@ private fun VideoMixerDrawer(
                                 modifier = Modifier.fillMaxWidth(),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
+                                var volumePreview by remember(track.trackId) { mutableStateOf<Int?>(null) }
                                 MinimalIconButton(
                                     icon = if (track.isMuted || track.volumePercent == 0) {
                                         Icons.AutoMirrored.Rounded.VolumeOff
@@ -2200,13 +2218,16 @@ private fun VideoMixerDrawer(
                                     contentDescription = track.media.title + " 音量",
                                     valueTextDescription = { volumeLabel(it.roundToInt()) },
                                     unityTickValue = 100f,
+                                    commitOnRelease = track.isMuted,
+                                    onPreviewChange = { volumePreview = it?.roundToInt() },
                                     activeTrackColor = if (isBoost) colors.boostWarning else colors.accent,
                                     thumbColor = if (isBoost) colors.boostWarning else colors.accent,
                                     modifier = Modifier.weight(1f)
                                 )
                                 Spacer(Modifier.width(6.dp))
                                 Text(
-                                    text = if (track.isMuted) "静音" else volumeLabel(track.volumePercent),
+                                    text = volumePreview?.let { if (track.isMuted) "静音 (${volumeLabel(it)})" else volumeLabel(it) }
+                                        ?: if (track.isMuted) "静音" else volumeLabel(track.volumePercent),
                                     style = MaterialTheme.typography.labelSmall,
                                     color = if (isBoost) colors.boostWarning else colors.textSecondary,
                                     modifier = Modifier.padding(end = 6.dp)
@@ -2225,6 +2246,7 @@ private fun VideoMixerDrawer(
 private fun VideoSurface(
     player: ExoPlayer,
     resizeMode: VideoResizeMode,
+    keepScreenOn: Boolean,
     modifier: Modifier = Modifier
 ) {
     val targetResizeMode = toPlayerResizeMode(resizeMode)
@@ -2233,15 +2255,19 @@ private fun VideoSurface(
         factory = { context ->
             PlayerView(context).apply {
                 useController = false
-                keepScreenOn = true
+                this.keepScreenOn = keepScreenOn
                 this.resizeMode = targetResizeMode
                 setEnableComposeSurfaceSyncWorkaround(true)
             }
         },
-        onRelease = { it.player = null },
+        onRelease = {
+            it.keepScreenOn = false
+            it.player = null
+        },
         update = { view ->
             if (view.player !== player) view.player = player
             if (view.resizeMode != targetResizeMode) view.resizeMode = targetResizeMode
+            if (view.keepScreenOn != keepScreenOn) view.keepScreenOn = keepScreenOn
         }
     )
 }

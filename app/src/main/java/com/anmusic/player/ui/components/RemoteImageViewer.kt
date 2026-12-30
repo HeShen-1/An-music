@@ -264,7 +264,8 @@ fun RemoteImageViewer(
     images: List<WebDavEntry>,
     initialIndex: Int,
     loadImage: suspend (String, String, Int) -> Bitmap?,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    sourceErrorHint: (String) -> String? = { null }
 ) {
     if (images.isEmpty()) {
         LaunchedEffect(Unit) { onDismiss() }
@@ -309,6 +310,7 @@ fun RemoteImageViewer(
                     entry = entry,
                     isCurrentPage = pagerState.currentPage == page,
                     loadImage = loadImage,
+                    sourceErrorHint = sourceErrorHint,
                     onSingleTap = { showOverlay = !showOverlay },
                     onZoomStateChanged = { zoomed ->
                         if (pagerState.currentPage == page) {
@@ -429,16 +431,19 @@ private fun ZoomableRemoteImagePage(
     entry: WebDavEntry,
     isCurrentPage: Boolean,
     loadImage: suspend (String, String, Int) -> Bitmap?,
+    sourceErrorHint: (String) -> String?,
     onSingleTap: () -> Unit,
     onZoomStateChanged: (Boolean) -> Unit,
     onTransformingChanged: (Boolean) -> Unit
 ) {
     val latestLoadImage by rememberUpdatedState(loadImage)
+    val latestErrorHint by rememberUpdatedState(sourceErrorHint)
     val latestSingleTap by rememberUpdatedState(onSingleTap)
     val latestZoomStateChanged by rememberUpdatedState(onZoomStateChanged)
     val latestTransformingChanged by rememberUpdatedState(onTransformingChanged)
 
     var loadAttempt by remember(sourceId, entry.fullUrl) { mutableIntStateOf(0) }
+    var failureHint by remember(sourceId, entry.fullUrl) { mutableStateOf<String?>(null) }
     var loadState by remember(sourceId, entry.fullUrl) {
         mutableStateOf<RemoteImageLoadState>(RemoteImageLoadState.Loading)
     }
@@ -461,6 +466,7 @@ private fun ZoomableRemoteImagePage(
 
     LaunchedEffect(sourceId, entry.fullUrl, loadAttempt) {
         loadState = RemoteImageLoadState.Loading
+        failureHint = null
         val decoded = try {
             latestLoadImage(sourceId, entry.fullUrl, REMOTE_IMAGE_FULL_MAX_DIM_PX)
         } catch (e: CancellationException) {
@@ -471,6 +477,7 @@ private fun ZoomableRemoteImagePage(
         loadState = if (decoded != null && !decoded.isRecycled) {
             RemoteImageLoadState.Ready(decoded)
         } else {
+            failureHint = latestErrorHint(sourceId)
             RemoteImageLoadState.Failed
         }
     }
@@ -642,7 +649,7 @@ private fun ZoomableRemoteImagePage(
                     )
                     Spacer(modifier = Modifier.height(10.dp))
                     Text(
-                        text = "无法加载图片",
+                        text = failureHint ?: "无法加载图片",
                         style = MaterialTheme.typography.bodyMedium,
                         color = Color.White.copy(alpha = 0.85f)
                     )

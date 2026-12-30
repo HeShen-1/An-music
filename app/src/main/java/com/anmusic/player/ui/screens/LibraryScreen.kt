@@ -233,6 +233,11 @@ internal fun lanEndpointChange(source: WebDavSource, peer: LanDiscoveredPeer): L
     return LanEndpointChange(source, peer)
 }
 
+internal fun lanEndpointConflict(
+    source: WebDavSource,
+    discoveredPeers: List<LanDiscoveredPeer>
+): LanDiscoveredPeer? = LanPairing.findConflictingPeer(source, discoveredPeers)
+
 internal fun isLanSourceOnline(
     source: WebDavSource,
     discoveredPeers: List<LanDiscoveredPeer>
@@ -365,9 +370,10 @@ internal fun onLanPairingCodeChanged(
     }
     return parser(raw).fold(
         onSuccess = { parsed ->
+            // Clear the plaintext pairing link immediately so the access key is only held in the masked field.
             state.copy(
-                pairingCode = raw,
-                parsedFromCode = parsed,
+                pairingCode = "",
+                parsedFromCode = parsed.copy(key = ""),
                 parseError = null,
                 address = parsed.baseUrl,
                 pcName = parsed.name,
@@ -380,9 +386,10 @@ internal fun onLanPairingCodeChanged(
         },
         onFailure = { ex ->
             val msg = ex.message?.takeIf { it.isNotBlank() } ?: "配对码格式无效，请检查后重试"
+            val scrubbed = if (raw.contains("key=", ignoreCase = true)) "" else raw
             if (state.derivedFromCode) {
                 state.copy(
-                    pairingCode = raw,
+                    pairingCode = scrubbed,
                     parsedFromCode = null,
                     parseError = msg,
                     address = "",
@@ -395,7 +402,7 @@ internal fun onLanPairingCodeChanged(
                 )
             } else {
                 state.copy(
-                    pairingCode = raw,
+                    pairingCode = scrubbed,
                     parsedFromCode = null,
                     parseError = msg,
                     submitError = null
@@ -547,6 +554,7 @@ fun LibraryScreen(
     onConnectLanPc: suspend (String, String, String, String, String?, String?) -> String?,
     onUpdateWebDavPassword: suspend (String, String) -> String?,
     onLoadRemoteImage: suspend (String, String, Int) -> Bitmap?,
+    remoteImageErrorHint: (String) -> String? = { null },
     modifier: Modifier = Modifier
 ) {
     val colors = AnMusicColors.current
@@ -554,7 +562,7 @@ fun LibraryScreen(
     var audioQuickFilter by rememberSaveable { mutableStateOf(AudioQuickFilter.ALL) }
     var remoteContentFilter by rememberSaveable { mutableStateOf(RemoteContentFilter.ALL) }
     var remoteImageGridMode by rememberSaveable { mutableStateOf(true) }
-    var showCreatePlaylistDialog by rememberSaveable { mutableStateOf(false) }
+    var showCreatePlaylistDialog by remember { mutableStateOf(false) }
     var showStatsDialog by rememberSaveable { mutableStateOf(false) }
     var showWebDavEditor by remember { mutableStateOf(false) }
     var webDavToEdit by remember { mutableStateOf<WebDavSource?>(null) }
@@ -726,6 +734,9 @@ fun LibraryScreen(
             }
         }
     }
+    val visibleWebDavMedia = remember(webDavMedia, remoteContentFilter) {
+        if (remoteContentFilter == RemoteContentFilter.IMAGES) emptyList() else webDavMedia
+    }
     val currentVisibleItems = when (appState.libraryTab) {
         LibraryTab.ALL -> localItems
         LibraryTab.AUDIO -> localAudio
@@ -733,7 +744,7 @@ fun LibraryScreen(
         LibraryTab.CATEGORIES -> if (selectedCategory != null) categoryItems else emptyList()
         LibraryTab.FOLDERS -> if (selectedFolder != null) labeledFolderItems else emptyList()
         LibraryTab.PLAYLISTS -> if (selectedPlaylist != null) playlistItems else emptyList()
-        LibraryTab.WEBDAV -> if (appState.activeWebDavSourceId != null) webDavMedia else emptyList()
+        LibraryTab.WEBDAV -> if (appState.activeWebDavSourceId != null) visibleWebDavMedia else emptyList()
     }
     val selectedItems = remember(currentVisibleItems, selectedUris) {
         if (selectedUris.isEmpty()) emptyList()
@@ -761,7 +772,8 @@ fun LibraryScreen(
         selectedFolderPaths = selectedFolderPaths + path
     }
     val recommendationEnabled = appState.libraryTab != LibraryTab.WEBDAV ||
-        (!appState.isWebDavLoading && appState.webDavError == null && appState.activeWebDavSourceId != null)
+        (!appState.isWebDavLoading && appState.webDavError == null && appState.activeWebDavSourceId != null &&
+            remoteContentFilter != RemoteContentFilter.IMAGES)
     fun recommend() {
         val (pool, label) = when (appState.libraryTab) {
             LibraryTab.VIDEO -> localVideo to "视频"
@@ -769,7 +781,7 @@ fun LibraryScreen(
             LibraryTab.CATEGORIES -> if (selectedCategory != null) categoryItems to selectedCategory.title else localItems to "自动分类"
             LibraryTab.FOLDERS -> if (selectedFolder != null) labeledFolderItems to selectedFolder.name else localItems to "全部本地媒体"
             LibraryTab.PLAYLISTS -> if (selectedPlaylist != null) playlistItems to "歌单：${selectedPlaylist.name}" else localItems to "全部本地媒体"
-            LibraryTab.WEBDAV -> webDavMedia to "当前远程目录"
+            LibraryTab.WEBDAV -> visibleWebDavMedia to "当前远程目录"
             LibraryTab.ALL -> localItems to "全部本地媒体"
         }
         if (recommendationEnabled) onTriggerRecommendation(pool, label, appState.libraryTab !in listOf(LibraryTab.VIDEO, LibraryTab.AUDIO))
@@ -782,7 +794,16 @@ fun LibraryScreen(
     ) {
         if (folderSelectionMode) {
             val allFoldersSelected = appState.folders.isNotEmpty() && selectedFolders.size == appState.folders.size
-            val totalFolderFiles = remember(selectedFolders) { selectedFolders.sumOf { it.itemCount } }
+            val totalFolderFiles = remember(selectedFolders, appState.folderMembers) {
+                val distinctUris = linkedSetOf<String>()
+                var fallbackCount = 0
+                for (folder in selectedFolders) {
+                    val members = appState.folderMembers[folder.path]
+                    if (members != null) distinctUris.addAll(members)
+                    else fallbackCount += folder.itemCount
+                }
+                distinctUris.size + fallbackCount
+            }
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1619,6 +1640,7 @@ fun LibraryScreen(
                         onUpdateKey = { updateKeySource = activeSource },
                         onEditSource = { webDavToEdit = activeSource; showWebDavEditor = true },
                         onLoadRemoteImage = onLoadRemoteImage,
+                        remoteImageErrorHint = remoteImageErrorHint,
                         onMediaClick = { item -> if (selectionMode) toggleSelectUri(item.uri) else onMediaClick(item, webDavMedia) },
                         onMediaLongClick = { item -> if (selectionMode) toggleSelectUri(item.uri) else startMultiSelect(item.uri) },
                         onPlayAsAudioPrimary = { item -> onPlayAsAudioPrimary(item, webDavMedia) },
@@ -2317,6 +2339,34 @@ fun LibraryScreen(
     }
 }
 
+internal data class WebDavFormDraft(
+    val baseUrl: String,
+    val username: String,
+    val password: String,
+    val allowInsecureHttp: Boolean,
+    val boundOrigin: String?
+)
+
+internal fun normalizeWebDavOrigin(rawUrl: String): String? =
+    runCatching {
+        val uri = java.net.URI(rawUrl.trim())
+        val scheme = uri.scheme?.lowercase(Locale.ROOT)?.takeIf { it == "http" || it == "https" } ?: return null
+        val host = uri.host?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() } ?: return null
+        val port = if (uri.port != -1) uri.port else if (scheme == "https") 443 else 80
+        "$scheme://$host:$port"
+    }.getOrNull()
+
+internal fun onWebDavBaseUrlChanged(draft: WebDavFormDraft, newUrl: String): WebDavFormDraft {
+    val nextOrigin = normalizeWebDavOrigin(newUrl)
+    val originChanged = nextOrigin != null && draft.boundOrigin != null && nextOrigin != draft.boundOrigin
+    return draft.copy(
+        baseUrl = newUrl,
+        password = if (originChanged) "" else draft.password,
+        allowInsecureHttp = if (originChanged) false else draft.allowInsecureHttp,
+        boundOrigin = nextOrigin ?: draft.boundOrigin
+    )
+}
+
 @Composable
 private fun WebDavSourceDialog(
     original: WebDavSource?,
@@ -2333,6 +2383,7 @@ private fun WebDavSourceDialog(
     var password by remember { mutableStateOf("") }
     var rootPath by remember { mutableStateOf(original?.rootPath ?: "/") }
     var allowInsecure by remember { mutableStateOf(original?.allowInsecureHttp == true) }
+    var boundOrigin by remember { mutableStateOf(original?.baseUrl?.let(::normalizeWebDavOrigin)) }
     var missingPassword by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var addressError by remember { mutableStateOf<String?>(null) }
@@ -2365,6 +2416,7 @@ private fun WebDavSourceDialog(
 
     fun submit(save: Boolean) {
         val draft = validate() ?: return
+        boundOrigin = normalizeWebDavOrigin(draft.baseUrl) ?: boundOrigin
         busy = true
         scope.launch {
             try {
@@ -2383,18 +2435,42 @@ private fun WebDavSourceDialog(
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(name, { name = it }, label = { Text("名称") }, singleLine = true, enabled = !busy, modifier = Modifier.fillMaxWidth())
-                OutlinedTextField(baseUrl, { baseUrl = it; addressError = null }, label = { Text("WebDAV 地址") },
+                OutlinedTextField(baseUrl, { newUrl ->
+                    val next = onWebDavBaseUrlChanged(
+                        WebDavFormDraft(baseUrl, username, password, allowInsecure, boundOrigin),
+                        newUrl
+                    )
+                    baseUrl = next.baseUrl
+                    password = next.password
+                    allowInsecure = next.allowInsecureHttp
+                    boundOrigin = next.boundOrigin
+                    addressError = null
+                    message = null
+                }, label = { Text("WebDAV 地址") },
                     isError = addressError != null, supportingText = addressError?.let { error -> { Text(error) } },
                     singleLine = true, enabled = !busy, modifier = Modifier.fillMaxWidth())
                 if (usesHttp) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Checkbox(allowInsecure, { allowInsecure = it; addressError = null }, enabled = !busy)
+                        Checkbox(allowInsecure, {
+                            allowInsecure = it
+                            if (it) boundOrigin = normalizeWebDavOrigin(baseUrl) ?: boundOrigin
+                            addressError = null
+                        }, enabled = !busy)
                         Text("允许此服务器使用 HTTP")
                     }
                     Text("HTTP 会以明文传输账号、密码和文件。仅在信任的局域网启用。")
                 }
-                OutlinedTextField(username, { username = it }, label = { Text("账号（可选）") }, singleLine = true, enabled = !busy, modifier = Modifier.fillMaxWidth())
-                SecureInput(password, { password = it; message = null }, when {
+                OutlinedTextField(username, { newUser ->
+                    if (newUser.trim() != username.trim() && username.isNotBlank() && password.isNotEmpty()) {
+                        password = ""
+                    }
+                    username = newUser
+                }, label = { Text("账号（可选）") }, singleLine = true, enabled = !busy, modifier = Modifier.fillMaxWidth())
+                SecureInput(password, {
+                    password = it
+                    if (it.isNotEmpty() && boundOrigin == null) boundOrigin = normalizeWebDavOrigin(baseUrl)
+                    message = null
+                }, when {
                     missingPassword -> "重新输入密码"
                     original?.credentialRef != null -> "密码（留空保留）"
                     else -> "密码（可选）"
@@ -2566,10 +2642,13 @@ private fun RemoteSourceListContent(
             items(partitionedSources.lanPcs, key = { "lan_saved:${it.id}" }) { src ->
                 val isOnline = showDiscoverySection && isLanSourceOnline(src, discoveredPeers)
                 val change = if (isOnline) discoveredPeers.firstNotNullOfOrNull { lanEndpointChange(src, it) } else null
+                val conflict = if (change == null) lanEndpointConflict(src, discoveredPeers) else null
+                val endpointConflict = change == null && (src.endpointSuperseded || conflict != null)
                 SavedLanPcRow(
                     source = src,
                     isOnline = isOnline,
                     addressChanged = change != null,
+                    endpointConflict = endpointConflict,
                     onOpen = { if (change != null) pendingChange = change else onOpenSource(src.id) },
                     onUpdateKey = { onUpdateKey(src) },
                     onEdit = { onEditSource(src) },
@@ -2845,6 +2924,7 @@ private fun RemoteDirectoryBrowserContent(
     onUpdateKey: () -> Unit,
     onEditSource: () -> Unit,
     onLoadRemoteImage: suspend (String, String, Int) -> Bitmap?,
+    remoteImageErrorHint: (String) -> String? = { null },
     onMediaClick: (LocalMediaItem) -> Unit,
     onMediaLongClick: (LocalMediaItem) -> Unit,
     onPlayAsAudioPrimary: (LocalMediaItem) -> Unit,
@@ -3202,6 +3282,7 @@ private fun RemoteDirectoryBrowserContent(
             images = webDavImages,
             initialIndex = viewingImageIndex.coerceIn(0, webDavImages.lastIndex),
             loadImage = onLoadRemoteImage,
+            sourceErrorHint = remoteImageErrorHint,
             onDismiss = { onSetViewingImageIndex(null) }
         )
     }
@@ -3249,6 +3330,7 @@ private fun SavedLanPcRow(
     source: WebDavSource,
     isOnline: Boolean,
     addressChanged: Boolean,
+    endpointConflict: Boolean,
     onOpen: () -> Unit,
     onUpdateKey: () -> Unit,
     onEdit: () -> Unit,
@@ -3308,7 +3390,7 @@ private fun SavedLanPcRow(
                     )
                 }
             }
-            if (source.endpointSuperseded && !addressChanged) {
+            if (endpointConflict) {
                 Text(
                     text = "旧地址已被其他设备占用 · 请扫描更新地址",
                     style = MaterialTheme.typography.labelSmall,
@@ -3615,7 +3697,11 @@ private fun LanPairDialog(
                     label = { Text("配对码（粘贴自动填充）") },
                     placeholder = { Text("anmusic-lan://192.168.1.10:9836?...") },
                     isError = form.parseError != null,
-                    supportingText = form.parseError?.let { msg -> { Text(msg) } },
+                    supportingText = when {
+                        form.parseError != null -> ({ Text(form.parseError!!) })
+                        form.derivedFromCode && form.pairingCode.isEmpty() -> ({ Text("已自动填充，配对码原文已清除以防密钥泄露") })
+                        else -> null
+                    },
                     singleLine = true,
                     enabled = !busy,
                     modifier = Modifier.fillMaxWidth()
