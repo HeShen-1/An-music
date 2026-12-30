@@ -25,7 +25,7 @@ class PlaybackBackendTest {
         val headphones = AudioDeviceInfo.TYPE_WIRED_HEADPHONES
         assertEquals(OutputRoute.PRIVATE_HEADSET,AudioOutputGuard.classify(listOf(headphones)))
         assertEquals(OutputRoute.SPEAKER,AudioOutputGuard.classify(listOf(headphones,AudioDeviceInfo.TYPE_BLE_SPEAKER)))
-        assertEquals(OutputRoute.PRIVATE_HEADSET,AudioOutputGuard.classify(listOf(AudioDeviceInfo.TYPE_BLUETOOTH_A2DP)))
+        assertEquals(OutputRoute.AMBIGUOUS_EXTERNAL,AudioOutputGuard.classify(listOf(AudioDeviceInfo.TYPE_BLUETOOTH_A2DP)))
         val request = SpeakerRequest(42,setOf("overlay"))
         for (route in listOf(OutputRoute.SPEAKER,OutputRoute.AMBIGUOUS_EXTERNAL)) {
             assertEquals(PlaybackGate.BlockedHeadphonesOnly,AudioOutputGuard.gate(route,SpeakerGuardMode.HEADPHONES_ONLY,request,true))

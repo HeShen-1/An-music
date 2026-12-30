@@ -199,10 +199,45 @@ internal fun libraryPlaybackOf(mixer: MixerUiState): LibraryPlayback {
     )
 }
 
+internal fun AppUiState.withDiscoveredLanPeers(peers: List<LanDiscoveredPeer>) = copy(discoveredLanPeers = peers)
+
 internal fun List<WebDavSource>.matchingLanSource(existingId: String?, deviceId: String?, baseUrl: String): WebDavSource? {
     if (existingId != null) return find { it.id == existingId }
     if (!deviceId.isNullOrBlank()) find { it.isLanPc && it.deviceId == deviceId }?.let { return it }
-    return find { it.isLanPc && it.baseUrl.trimEnd('/').equals(baseUrl, ignoreCase = true) }
+    return find {
+        it.isLanPc && (deviceId.isNullOrBlank() || it.deviceId.isNullOrBlank() || it.deviceId == deviceId) &&
+            it.baseUrl.trimEnd('/').equals(baseUrl.trimEnd('/'), ignoreCase = true)
+    }
+}
+
+private fun connectionError(message: String?): String =
+    message?.takeIf { it.contains("HTTP 401") || it.contains("HTTP 429") ||
+        it == "电脑设备标识无效" || it == "电脑设备标识不匹配，请重新确认地址" }
+        ?: "无法连接，请检查服务器地址、网络和共享目录"
+
+internal suspend fun StateFlow<AppUiState>.testAndSave(
+    source: WebDavSource,
+    old: WebDavSource?,
+    openRoot: Boolean,
+    save: suspend (WebDavSource, WebDavSource?, Boolean) -> String?
+): String? {
+    try {
+        WebDavClient.validateSource(source)
+    } catch (_: IllegalArgumentException) {
+        return "服务器地址或共享目录无效"
+    }
+    val result = WebDavClient.listDirectory(source, source.rootPath)
+    result.errorMessage?.let { return connectionError(it) }
+    if (source.deviceId != null && result.deviceId != null && source.deviceId != result.deviceId) {
+        return "电脑设备标识不匹配，请重新确认地址"
+    }
+    val id = source.deviceId ?: result.deviceId
+    val existing = if (openRoot && source.isLanPc && old == null) {
+        // Resolve the identity after probing, including manual connections with no advertised ID.
+        value.webDavSources.matchingLanSource(null, id, source.baseUrl)
+    } else old
+    val bound = source.copy(id = existing?.id ?: source.id, deviceId = id ?: existing?.deviceId)
+    return save(bound, existing, openRoot)
 }
 
 internal class PlaybackNavigation(private val state: MutableStateFlow<AppUiState>) {
@@ -227,7 +262,6 @@ internal class PlaybackNavigation(private val state: MutableStateFlow<AppUiState
     }
 
     fun setDestination(dest: MainDestination) {
-        if (dest != MainDestination.VIDEO) videoReturnOrigin = null
         state.update { it.copy(destination = dest) }
     }
 
@@ -242,9 +276,13 @@ internal class PlaybackNavigation(private val state: MutableStateFlow<AppUiState
         }
     }
 
+    fun clearVideoOrigin() {
+        videoReturnOrigin = null
+    }
+
     fun closeVideoAndReturn(close: () -> Unit, navigate: (WebDavSource, List<String>) -> Unit) {
         val origin = videoReturnOrigin
-        videoReturnOrigin = null
+        clearVideoOrigin()
         close()
         if (origin == null) return
         if (origin.destination != MainDestination.LIBRARY) return setDestination(origin.destination)
@@ -291,23 +329,23 @@ internal fun MixerUiState.addOverlayBatch(
     val slots = MixerMath.remainingOverlaySlots(overlayTracks.size)
     if (slots == 0) return PlaybackGate.OverlayLimitReached.failureMessage()
     var added = 0
-    val muted = mutableSetOf<String>()
+    var autoMuted = false
     for (item in items.take(slots)) {
         val gate = add(item)
         if (!gate.isAllowed) {
             present(gate)
             break
         }
-        if (gate is PlaybackGate.AllowedAutoMuted) muted.addAll(gate.trackIds)
+        if (gate is PlaybackGate.AllowedAutoMuted && gate.trackIds.isNotEmpty()) autoMuted = true
         added++
     }
-    if (muted.isNotEmpty()) present(PlaybackGate.AllowedAutoMuted(muted))
-    return when {
+    val summary = when {
         added == slots && items.size > slots ->
             "已加入 $added 条叠音（最多同时支持 ${MixerMath.MAX_OVERLAY_TRACKS} 条叠音，其余已跳过）"
         added > 0 -> "已叠加 $added 条音轨"
-        else -> null
+        else -> return null
     }
+    return if (autoMuted) "$summary，外放已自动静音，前往混音台可开声" else summary
 }
 
 internal fun AppUiState.folderItems(paths: List<String>): List<LocalMediaItem> {
@@ -355,29 +393,7 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
         LanDiscoveryManager(app, viewModelScope).also { manager ->
             viewModelScope.launch {
                 manager.peers.collect { peers ->
-                    _uiState.update { it.copy(discoveredLanPeers = peers) }
-                    val before = _uiState.value.webDavSources
-                    if (peers.none { peer -> peer.deviceId != null && before.any {
-                            it.isLanPc && it.deviceId == peer.deviceId && it.baseUrl != peer.baseUrl
-                        } }) return@collect
-                    val saved = try {
-                        persistence.updateLanAddresses(peers)
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (_: Exception) {
-                        emitFeedback("无法更新电脑地址，请稍后刷新")
-                        return@collect
-                    }
-                    val moved = saved.webDavSources.filter { source ->
-                        before.any { it.id == source.id && it.baseUrl != source.baseUrl }
-                    }
-                    if (moved.isNotEmpty()) {
-                        publishPersisted(saved)
-                        moved.forEach { remoteImageLoader.evictSource(it.id) }
-                        if (moved.any { it.id == _uiState.value.activeWebDavSourceId }) {
-                            navigateWebDavAncestor(_uiState.value.webDavPathStack.lastIndex)
-                        }
-                    }
+                    _uiState.update { it.withDiscoveredLanPeers(peers) }
                 }
             }
             viewModelScope.launch {
@@ -1127,27 +1143,20 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
         if (discoveryRequested && backgroundedAtElapsedMs == null) discovery.value.refresh()
     }
 
-    private fun connectionError(message: String?): String =
-        message?.takeIf { it.contains("HTTP 401") || it.contains("HTTP 429") }
-            ?: "无法连接，请检查服务器地址、网络和共享目录"
-
-    private suspend fun testAndSave(source: WebDavSource, old: WebDavSource?, openRoot: Boolean): String? {
-        try {
-            WebDavClient.validateSource(source)
-        } catch (_: IllegalArgumentException) {
-            return "服务器地址或共享目录无效"
+    suspend fun migrateLanPcEndpoint(original: WebDavSource, peer: LanDiscoveredPeer): String? {
+        val saved = try {
+            persistence.migrateLanPcEndpoint(original, peer)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: java.io.IOException) {
+            return connectionError(e.message)
+        } catch (_: Exception) {
+            return "无法更新电脑地址，请检查已保存的电脑、密钥和共享目录"
         }
-        val result = WebDavClient.listDirectory(source, source.rootPath)
-        result.errorMessage?.let { return connectionError(it) }
-        if (source.deviceId != null && result.deviceId != null && source.deviceId != result.deviceId) {
-            return "电脑设备标识不匹配，请重新确认地址"
-        }
-        val id = source.deviceId ?: result.deviceId
-        val existing = if (openRoot && source.isLanPc && old == null) {
-            _uiState.value.webDavSources.matchingLanSource(null, id, source.baseUrl)
-        } else old
-        val bound = source.copy(id = existing?.id ?: source.id, deviceId = id ?: existing?.deviceId)
-        return saveWebDavSource(bound, existing, openRoot)
+        remoteImageLoader.evictSource(original.id)
+        publishPersisted(saved)
+        openWebDavSource(original.id)
+        return null
     }
 
     suspend fun connectLanPc(
@@ -1171,13 +1180,13 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
             allowInsecureHttp = true, isLanPc = true,
             deviceId = LanPairing.deviceId(deviceId) ?: address.deviceId
         )
-        return testAndSave(source, old, openRoot = true)
+        return uiState.testAndSave(source, old, openRoot = true, save = ::saveWebDavSource)
     }
 
     suspend fun updateWebDavPassword(sourceId: String, newPassword: String): String? {
         val old = _uiState.value.webDavSources.find { it.id == sourceId } ?: return "服务器已删除"
         if (newPassword.isBlank()) return "请输入新的密钥或密码"
-        return testAndSave(old.copy(password = newPassword), old, openRoot = false)
+        return uiState.testAndSave(old.copy(password = newPassword), old, openRoot = false, save = ::saveWebDavSource)
     }
 
     suspend fun loadRemoteImage(sourceId: String, fullUrl: String, maxDimensionPx: Int): Bitmap? =
@@ -1331,10 +1340,13 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
     }
     fun reportPipFailure() = emitFeedback("无法进入画中画，请检查系统的画中画权限。")
     fun reportSafPickerFailure() = emitFeedback("设备上没有可用的文件夹选择器")
-    fun closeVideo() = engine.closeVideo()
+    fun closeVideo() {
+        navigation.clearVideoOrigin()
+        engine.closeVideo()
+    }
 
     fun closeVideoAndReturn() {
-        navigation.closeVideoAndReturn(::closeVideo, ::navigateWebDav)
+        navigation.closeVideoAndReturn(engine::closeVideo, ::navigateWebDav)
     }
 
     fun openVideo(item: LocalMediaItem, contextQueue: List<LocalMediaItem> = listOf(item)) {

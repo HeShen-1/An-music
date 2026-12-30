@@ -278,23 +278,30 @@ class AppPersistenceRepository(private val storageDir: File, privateDir: File = 
 
     suspend fun update(transform: (PersistedState) -> PersistedState): PersistedState = mutate(false, transform = transform)
 
-    /** Only a discovery event may move an existing credential to another address. */
-    internal suspend fun updateLanAddresses(peers: List<LanDiscoveredPeer>): PersistedState {
-        val addresses = peers.filter { it.deviceId != null && LanPairing.deviceId(it.deviceId) == it.deviceId &&
-            LanPairing.parse(it.baseUrl).getOrNull()?.baseUrl == it.baseUrl
-        }.groupBy { it.deviceId }.mapValues { (_, matches) -> matches.map { it.baseUrl }.distinct().singleOrNull() }
-        return mutate(playbackOnly = false, discovered = addresses) { state ->
-            state.copy(webDavSources = state.webDavSources.map { source ->
-                val url = addresses[source.deviceId]
-                if (source.isLanPc && source.allowInsecureHttp && source.baseUrl.startsWith("http://") &&
-                    url != null && url != source.baseUrl) source.copy(baseUrl = url) else source
-            })
+    /** Called only for the exact source and peer shown in the confirmation dialog. */
+    internal suspend fun migrateLanPcEndpoint(original: WebDavSource, peer: LanDiscoveredPeer): PersistedState {
+        require(original.isLanPc && original.allowInsecureHttp && original.baseUrl.startsWith("http://"))
+        val expectedId = requireNotNull(LanPairing.deviceId(original.deviceId))
+        require(expectedId.equals(peer.deviceId, ignoreCase = true))
+        require(LanPairing.parse(peer.baseUrl).getOrNull()?.baseUrl == peer.baseUrl)
+        val moved = original.copy(baseUrl = peer.baseUrl, rootPath = LanPairing.checkedRoot(peer.rootPath))
+        WebDavClient.validateSource(moved)
+        check(original in awaitLoaded().webDavSources)
+        val access = withContext(Dispatchers.IO) { sourceForAccess(moved) }
+        val result = WebDavClient.listDirectory(access, moved.rootPath)
+        result.errorMessage?.let { throw java.io.IOException(it) }
+        if (result.deviceId != null && result.deviceId != expectedId) {
+            throw java.io.IOException("电脑设备标识不匹配，请重新确认地址")
+        }
+        return mutate(playbackOnly = false, verifiedMove = moved) { state ->
+            check(original in state.webDavSources)
+            state.copy(webDavSources = state.webDavSources.map { if (it == original) moved else it })
         }
     }
 
     private suspend fun mutate(
         playbackOnly: Boolean,
-        discovered: Map<String?, String?> = emptyMap(),
+        verifiedMove: WebDavSource? = null,
         transform: (PersistedState) -> PersistedState
     ): PersistedState =
         withContext(writer) {
@@ -319,11 +326,10 @@ class AppPersistenceRepository(private val storageDir: File, privateDir: File = 
                             if (source in previous.webDavSources) source else {
                                 WebDavClient.validateSource(source)
                                 if (source.password.isEmpty() && source.credentialRef != null) {
-                                    require(previous.webDavSources.any { old ->
-                                        val moved = old.isLanPc && old.deviceId != null && discovered[old.deviceId] == source.baseUrl &&
-                                            old.copy(baseUrl = source.baseUrl) == source
-                                        moved || (old.id == source.id && old.baseUrl == source.baseUrl &&
-                                            old.rootPath == source.rootPath && old.username == source.username && old.credentialRef == source.credentialRef)
+                                    require(source == verifiedMove || previous.webDavSources.any { old ->
+                                        old.id == source.id && old.baseUrl == source.baseUrl &&
+                                            old.rootPath == source.rootPath && old.username == source.username &&
+                                            old.credentialRef == source.credentialRef
                                     })
                                 }
                                 secureSource(source).also { secured -> if (source.password.isNotEmpty()) createdRefs.add(requireNotNull(secured.credentialRef)) }

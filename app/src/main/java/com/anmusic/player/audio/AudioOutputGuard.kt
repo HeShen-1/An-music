@@ -24,10 +24,12 @@ sealed interface PlaybackGate {
 }
 
 object AudioOutputGuard {
-    @Suppress("UNUSED_PARAMETER") // Keep the old caller signature. A2DP does not require a call profile.
     fun classify(types: List<Int>, allOutputTypes: List<Int> = emptyList()): OutputRoute {
         if (types.any { it == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER || it == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER_SAFE ||
                 it == AudioDeviceInfo.TYPE_BLE_SPEAKER }) return OutputRoute.SPEAKER
+        // A2DP alone can be a Bluetooth speaker.
+        if (AudioDeviceInfo.TYPE_BLUETOOTH_A2DP in types && AudioDeviceInfo.TYPE_BLUETOOTH_SCO !in allOutputTypes)
+            return OutputRoute.AMBIGUOUS_EXTERNAL
         if (types.isNotEmpty() && types.all { it in privateTypes }) return OutputRoute.PRIVATE_HEADSET
         return OutputRoute.AMBIGUOUS_EXTERNAL
     }
@@ -46,7 +48,7 @@ object AudioOutputGuard {
     }
 
     internal fun legacyRoute(renderingTypes: List<Int>, outputs: List<Int>, remote: () -> Boolean): OutputRoute =
-        if (renderingTypes.isEmpty()) classifyIdleOutputs(outputs, remote()) else classify(renderingTypes)
+        if (renderingTypes.isEmpty()) classifyIdleOutputs(outputs, remote()) else classify(renderingTypes, outputs)
 
     internal fun selection(context: Context, renderingTypes: List<Int> = emptyList()): RouteSelection {
         val am = context.getSystemService(AudioManager::class.java)

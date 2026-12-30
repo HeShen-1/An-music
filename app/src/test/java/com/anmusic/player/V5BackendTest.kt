@@ -45,12 +45,21 @@ class V5BackendTest {
         assertEquals(PlaybackGuardState.Change.PAUSE, observe(null, speaker))
     }
 
-    @Test fun a2dpOnlyPassesHeadphoneGateButEachSpeakerOverlayStartsMuted() {
+    @Test fun a2dpRequiresScoForPrivatePlaybackAndEachSpeakerOverlayStartsMuted() {
         val a2dp = AudioDeviceInfo.TYPE_BLUETOOTH_A2DP
         val request = SpeakerRequest(1, setOf("one"))
         val route = AudioOutputGuard.classify(listOf(a2dp))
-        assertEquals(OutputRoute.PRIVATE_HEADSET, route)
-        assertEquals(PlaybackGate.Allowed, AudioOutputGuard.gate(route, SpeakerGuardMode.HEADPHONES_ONLY, request))
+        assertEquals(OutputRoute.AMBIGUOUS_EXTERNAL, route)
+        assertEquals(PlaybackGate.BlockedHeadphonesOnly, AudioOutputGuard.gate(route, SpeakerGuardMode.HEADPHONES_ONLY, request))
+        assertEquals(PlaybackGate.AllowedAutoMuted(request.trackIds), AudioOutputGuard.gate(route, SpeakerGuardMode.AUTO_MUTE, request))
+        val outputs = listOf(a2dp, AudioDeviceInfo.TYPE_BLUETOOTH_SCO)
+        assertEquals(OutputRoute.PRIVATE_HEADSET, AudioOutputGuard.classify(listOf(a2dp), outputs))
+        val legacy = PlaybackGuardState()
+        for (report in listOf(null, a2dp, null)) {
+            val selected = AudioOutputGuard.legacyRoute(listOfNotNull(report), outputs) { false }
+            assertEquals(OutputRoute.PRIVATE_HEADSET, selected)
+            assertEquals(PlaybackGuardState.Change.NONE, legacy.observe(selected, SpeakerGuardMode.AUTO_MUTE, request.trackIds))
+        }
         for (speaker in listOf(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, AudioDeviceInfo.TYPE_BUILTIN_SPEAKER_SAFE,
             AudioDeviceInfo.TYPE_BLE_SPEAKER)) {
             val guard = PlaybackGuardState()
@@ -158,6 +167,8 @@ class V5BackendTest {
         assertEquals(origin, ui.value)
         navigation.openingVideo()
         navigation.setDestination(MainDestination.VIDEO)
+        navigation.setDestination(MainDestination.MIXER)
+        navigation.setDestination(MainDestination.VIDEO)
         var closed = false
         navigation.closeVideoAndReturn({ closed = true }) { _, _ -> fail("Unnecessary fetch") }
         assertTrue(closed)
@@ -183,7 +194,7 @@ class V5BackendTest {
         assertNull(ui.value.activeWebDavSourceId)
     }
 
-    @Test fun videoReturnRestoresLocalSelectionAndNeverRevivesOriginAfterManualNavigation() {
+    @Test fun videoOriginSurvivesMixerAndClearsOnCloseOrOpeningFromVideoGrid() {
         val ui = MutableStateFlow(AppUiState())
         val navigation = PlaybackNavigation(ui)
         fun open() {
@@ -209,6 +220,10 @@ class V5BackendTest {
         open()
         navigation.setDestination(MainDestination.MIXER)
         navigation.setDestination(MainDestination.VIDEO)
+        close()
+        assertEquals(MainDestination.LIBRARY, ui.value.destination)
+        open()
+        navigation.clearVideoOrigin()
         close()
         assertEquals(MainDestination.VIDEO, ui.value.destination)
     }
@@ -255,34 +270,102 @@ class V5BackendTest {
         assertNull(LanPairing.parse("pc.local").getOrThrow().deviceId)
     }
 
-    @Test fun lanMoveKeepsEncryptedCredentialAndDoesNotPermitGenericCredentialRebinding() = runBlocking {
+    @Test fun discoveryOnlyOffersCandidatesAndConfirmedMoveKeepsEncryptedCredential() = runBlocking {
         val dir = temp.newFolder()
         val key = KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
         val store = EncryptedCredentialStore(temp.newFolder()) { key }
         val repo = AppPersistenceRepository(dir, credentials = store)
         val second = pc.copy(id = "second", baseUrl = "http://192.168.1.9:9000", deviceId = "other")
         val sources = repo.update {
-            it.copy(webDavSources = listOf(pc.copy(password = "test-key", deviceId = "my-id"), second))
+            it.copy(webDavSources = listOf(pc.copy(password = "test-key", deviceId = "desktop-1"), second))
         }.webDavSources
         val first = sources.first()
-        val peer = LanDiscoveredPeer("New name", "192.168.1.10", 9844, deviceId = "my-id")
-        assertEquals(second, sources.matchingLanSource(second.id, peer.deviceId, pc.baseUrl))
-        assertEquals(first, sources.matchingLanSource(null, peer.deviceId, second.baseUrl))
-        assertEquals(second, sources.matchingLanSource(null, null, second.baseUrl))
-        assertNull(sources.matchingLanSource(null, null, peer.baseUrl))
-        assertTrue(runCatching {
-            repo.update { it.copy(webDavSources = listOf(first.copy(baseUrl = peer.baseUrl))) }
-        }.isFailure)
-        assertEquals(sources, repo.updateLanAddresses(listOf(peer.copy(deviceId = null))).webDavSources)
-        assertEquals(sources, repo.updateLanAddresses(listOf(peer, peer.copy(port = 8000))).webDavSources)
-        val updated = repo.updateLanAddresses(listOf(peer)).webDavSources
-        assertEquals(listOf(first.copy(baseUrl = peer.baseUrl), second), updated)
-        val reopened = AppPersistenceRepository(dir, credentials = store)
-        assertEquals(updated, reopened.load().webDavSources)
-        assertNotNull(first.credentialRef)
-        assertEquals(first.credentialRef, updated.first().credentialRef)
-        assertEquals("test-key", reopened.sourceForAccess(updated.first()).password)
-        assertFalse(File(dir, "anmusic_state_v1.json").readText().contains("test-key"))
+        val requests = mutableListOf<Pair<String, String?>>()
+        serve({ ex ->
+            requests.add(ex.requestURI.path to ex.requestHeaders.getFirst("Authorization"))
+            directory(ex)
+        }) { target ->
+            val peer = LanDiscoveredPeer("New name", "127.0.0.1", java.net.URI(target.baseUrl).port,
+                rootPath = "/shared", deviceId = "desktop-1")
+            assertEquals(second, sources.matchingLanSource(second.id, peer.deviceId, pc.baseUrl))
+            assertEquals(first, sources.matchingLanSource(null, peer.deviceId, second.baseUrl))
+            assertEquals(second, sources.matchingLanSource(null, null, second.baseUrl))
+            assertNull(sources.matchingLanSource(null, null, peer.baseUrl))
+            val ui = AppUiState(webDavSources = sources).withDiscoveredLanPeers(listOf(peer))
+            assertEquals(listOf(peer), ui.discoveredLanPeers)
+            assertEquals(sources, ui.webDavSources)
+            assertTrue(runCatching {
+                repo.update { it.copy(webDavSources = listOf(first.copy(baseUrl = peer.baseUrl))) }
+            }.isFailure)
+            assertTrue(runCatching { repo.migrateLanPcEndpoint(first, peer.copy(deviceId = "other")) }.isFailure)
+            assertEquals(sources, repo.load().webDavSources)
+            assertTrue(requests.isEmpty())
+
+            val updated = repo.migrateLanPcEndpoint(first, peer).webDavSources
+            assertEquals(listOf("/shared/" to WebDavClient.basicAuthHeader("anmusic", "test-key")), requests)
+            assertEquals(listOf(first.copy(baseUrl = peer.baseUrl, rootPath = peer.rootPath), second), updated)
+            val reopened = AppPersistenceRepository(dir, credentials = store)
+            assertEquals(updated, reopened.load().webDavSources)
+            assertNotNull(first.credentialRef)
+            assertEquals(first.credentialRef, updated.first().credentialRef)
+            assertEquals("test-key", reopened.sourceForAccess(updated.first()).password)
+            assertFalse(File(dir, "anmusic_state_v1.json").readText().contains("test-key"))
+        }
+    }
+
+    @Test fun failedMigrationRejectsWrongOrMalformedIdsAndHttpFailuresWithoutSaving() = runBlocking {
+        val dir = temp.newFolder()
+        val repo = AppPersistenceRepository(dir)
+        val original = pc.copy(deviceId = "desktop-1")
+        repo.update { it.copy(webDavSources = listOf(original)) }
+        serve({ ex ->
+            when (ex.requestURI.path) {
+                "/wrong/" -> directory(ex, "desktop-2")
+                "/invalid/" -> directory(ex, "invalid/id")
+                "/legacy/" -> directory(ex, null)
+                else -> ex.sendResponseHeaders(401, -1)
+            }
+        }) { target ->
+            val peer = LanDiscoveredPeer("PC", "127.0.0.1", java.net.URI(target.baseUrl).port, deviceId = original.deviceId)
+            for (path in listOf("/wrong", "/invalid", "/denied")) {
+                val failure = runCatching { repo.migrateLanPcEndpoint(original, peer.copy(rootPath = path)) }.exceptionOrNull()
+                assertTrue(failure is IOException)
+                assertTrue(failure!!.message!!.contains(if (path == "/denied") "401" else "设备标识"))
+                assertEquals(original, repo.load().webDavSources.single())
+                assertEquals(original, AppPersistenceRepository(dir).load().webDavSources.single())
+            }
+            val legacy = repo.migrateLanPcEndpoint(original, peer.copy(rootPath = "/legacy"))
+            assertEquals(original.copy(baseUrl = peer.baseUrl, rootPath = "/legacy"), legacy.webDavSources.single())
+        }
+    }
+
+    @Test fun reusedIpWithAnotherAdvertisedOrProbedIdCreatesSeparateSavedPcs() = runBlocking {
+        serve(::directory) { target ->
+            for (incomingId in listOf("desktop-1", null)) {
+                val key = KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
+                val store = EncryptedCredentialStore(temp.newFolder()) { key }
+                val repo = AppPersistenceRepository(temp.newFolder(), credentials = store)
+                val original = repo.update {
+                    it.copy(webDavSources = listOf(target.copy(deviceId = "original", password = "first")))
+                }.webDavSources.single()
+                val ui = MutableStateFlow(AppUiState(webDavSources = listOf(original)))
+                val incoming = target.copy(id = java.util.UUID.randomUUID().toString(), deviceId = incomingId, password = "second")
+                val error = ui.testAndSave(incoming, null, openRoot = true) { bound, existing, _ ->
+                    assertNull(existing)
+                    assertEquals(incoming.id, bound.id)
+                    repo.update { it.copy(webDavSources = it.webDavSources + bound) }
+                    null
+                }
+                assertNull(error)
+                val saved = repo.load().webDavSources
+                assertEquals(2, saved.size)
+                assertEquals(original, saved.first())
+                assertEquals("desktop-1", saved.last().deviceId)
+                assertEquals(target.baseUrl, saved.last().baseUrl)
+                assertNotEquals(original.credentialRef, saved.last().credentialRef)
+                assertEquals(listOf("first", "second"), saved.map { repo.sourceForAccess(it).password })
+            }
+        }
     }
 
     private suspend fun serve(handler: (HttpExchange) -> Unit, test: suspend (WebDavSource) -> Unit) {
@@ -296,13 +379,13 @@ class V5BackendTest {
         }
     }
 
-    private fun directory(ex: HttpExchange) {
+    private fun directory(ex: HttpExchange, deviceId: String? = "desktop-1") {
         val rows = (0..9).joinToString("") {
             """<response><href>$it.mp3</href><propstat><prop><getcontenttype>audio/mpeg</getcontenttype></prop>
                 <status>HTTP/1.1 200 OK</status></propstat></response>"""
         }
         val xml = """<multistatus xmlns="DAV:">$rows</multistatus>""".toByteArray()
-        ex.responseHeaders.add("X-AnMusic-Device-Id", "desktop-1")
+        if (deviceId != null) ex.responseHeaders.add("X-AnMusic-Device-Id", deviceId)
         ex.sendResponseHeaders(207, xml.size.toLong())
         ex.responseBody.write(xml)
     }

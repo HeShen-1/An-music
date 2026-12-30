@@ -18,13 +18,13 @@ class V3PlaybackTest {
     private val video = VideoPlayback()
     private val videos = listOf("a", "b", "c").map { LocalMediaItem(it, it, it, kind = MediaKind.VIDEO) }
 
-    @Test fun a2dpWithoutScoIsPrivateButNeverOverridesAnActiveSpeakerOrUnknownOutput() {
+    @Test fun a2dpNeedsScoAndNeverOverridesAnActiveSpeakerOrUnknownOutput() {
         val a2dp = AudioDeviceInfo.TYPE_BLUETOOTH_A2DP
         val sco = AudioDeviceInfo.TYPE_BLUETOOTH_SCO
         val outputs = listOf(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, a2dp, sco)
         assertEquals(headset, AudioOutputGuard.classify(listOf(a2dp), outputs))
         assertEquals(headset, AudioOutputGuard.classify(listOf(a2dp, AudioDeviceInfo.TYPE_USB_HEADSET), outputs))
-        assertEquals(headset, AudioOutputGuard.classify(listOf(a2dp), outputs - sco))
+        assertEquals(OutputRoute.AMBIGUOUS_EXTERNAL, AudioOutputGuard.classify(listOf(a2dp), outputs - sco))
         assertEquals(OutputRoute.AMBIGUOUS_EXTERNAL, AudioOutputGuard.classify(listOf(a2dp, AudioDeviceInfo.TYPE_HDMI), outputs))
         assertEquals(speaker, AudioOutputGuard.classify(listOf(a2dp, AudioDeviceInfo.TYPE_BUILTIN_SPEAKER), outputs))
         assertEquals(OutputRoute.AMBIGUOUS_EXTERNAL, AudioOutputGuard.classify(emptyList(), outputs))
@@ -39,7 +39,7 @@ class V3PlaybackTest {
         }
         assertEquals(speaker, AudioOutputGuard.classifyIdleOutputs(builtIns, false))
         assertEquals(headset, AudioOutputGuard.classifyIdleOutputs(bluetooth + AudioDeviceInfo.TYPE_BLUETOOTH_SCO, false))
-        assertEquals(headset, AudioOutputGuard.classifyIdleOutputs(bluetooth, false))
+        assertEquals(OutputRoute.AMBIGUOUS_EXTERNAL, AudioOutputGuard.classifyIdleOutputs(bluetooth, false))
         assertEquals(OutputRoute.AMBIGUOUS_EXTERNAL,
             AudioOutputGuard.classifyIdleOutputs(builtIns + AudioDeviceInfo.TYPE_WIRED_HEADSET, true))
         assertEquals(speaker, AudioOutputGuard.classifyIdleOutputs(builtIns + AudioDeviceInfo.TYPE_BLE_SPEAKER, false))

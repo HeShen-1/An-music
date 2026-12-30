@@ -143,8 +143,9 @@ class V3LibraryTest {
             PlaybackGate.AllowedAutoMuted(setOf(it.uri))
         }, { gates.add(it) })
         assertEquals(movies.take(2), added)
-        assertEquals(PlaybackGate.AllowedAutoMuted(setOf("video0", "video1")), gates.single())
-        assertTrue(message!!.contains("2 条") && message.contains("8 条") && message.contains("跳过"))
+        assertTrue(gates.isEmpty())
+        assertTrue(message!!.contains("外放已自动静音"))
+        assertTrue(message.contains("2 条") && message.contains("8 条") && message.contains("跳过"))
         assertEquals(500, queue.size)
     }
 
