@@ -163,7 +163,7 @@ class FrontendV4RemoteUiTest {
     }
 
     @Test
-    fun isAuthErrorMessageDistinguishes401AndMissingCredentialFrom429AndNetworkErrors() {
+    fun isAuthErrorMessageDistinguishes401And429AndMissingCredentialFromNetworkErrors() {
         // 401 and credential errors -> true
         assertTrue(isAuthErrorMessage("WebDAV HTTP 401"))
         assertTrue(isAuthErrorMessage("HTTP 401 Unauthorized"))
@@ -174,10 +174,10 @@ class FrontendV4RemoteUiTest {
         assertTrue(isAuthErrorMessage("无法读取已保存的凭据"))
         assertTrue(isAuthErrorMessage("认证失败"))
 
-        // 429 rate-limit lockout -> false
-        assertFalse(isAuthErrorMessage("WebDAV HTTP 429"))
-        assertFalse(isAuthErrorMessage("429 Too Many Requests"))
-        assertFalse(isAuthErrorMessage("尝试过于频繁，已暂时锁定 30 秒"))
+        // 429 rate-limit lockout -> true (v5 exposes inline key update so users aren't stranded)
+        assertTrue(isAuthErrorMessage("WebDAV HTTP 429"))
+        assertTrue(isAuthErrorMessage("429 Too Many Requests"))
+        assertTrue(isAuthErrorMessage("尝试过于频繁，已暂时锁定 30 秒"))
 
         // Network & other HTTP errors -> false
         assertFalse(isAuthErrorMessage("目录连接失败"))

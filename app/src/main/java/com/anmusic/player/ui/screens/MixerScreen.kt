@@ -48,6 +48,7 @@ import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.MaterialTheme
@@ -68,6 +69,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -270,6 +272,7 @@ fun MixerScreen(
                 onAction = onGoToLibrary
             )
         } else {
+            val roleBadges = remember(tracks) { buildTrackRoleBadges(tracks) }
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
@@ -281,6 +284,7 @@ fun MixerScreen(
                     val bmCount = (bookmarksByUri[canonical] ?: bookmarksByUri[track.media.uri]).orEmpty().size
                     TrackMixerCard(
                         track = track,
+                        roleBadge = roleBadges[track.trackId],
                         dimmed = dimmed,
                         bookmarkCount = bmCount,
                         onPrevious = if (track.isPrimary) onPrimaryPrevious else null,
@@ -671,6 +675,7 @@ fun MixerScreen(
 @Composable
 private fun TrackMixerCard(
     track: TrackState,
+    roleBadge: String?,
     dimmed: Boolean,
     bookmarkCount: Int,
     onPrevious: (() -> Unit)?,
@@ -700,11 +705,25 @@ private fun TrackMixerCard(
             .border(BorderStroke(1.dp, colors.divider), cardShape)
             .padding(start = 16.dp, end = 8.dp, top = 12.dp, bottom = 8.dp)
     ) {
-        // Row 1: Title + Role + Bookmarks/A-B + Queue + Remove
+        // Row 1: Role Badge + Title + Bookmarks/A-B + Queue + Remove
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically
         ) {
+            if (!roleBadge.isNullOrBlank()) {
+                Text(
+                    text = roleBadge,
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (track.isPrimary) colors.onAccent else colors.textPrimary,
+                    maxLines = 1,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(if (track.isPrimary) colors.accent else colors.accentSubtle)
+                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+            }
             Text(
                 text = track.media.title,
                 style = MaterialTheme.typography.titleMedium,
@@ -734,6 +753,51 @@ private fun TrackMixerCard(
                     iconSize = 19.dp,
                     onClick = onRemove
                 )
+            }
+        }
+
+        if (track.isAutoMutedByGuard) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(end = 8.dp, top = 4.dp)
+                    .heightIn(min = 48.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable(
+                        role = Role.Button,
+                        onClickLabel = "解除外放自动静音并开声",
+                        onClick = onToggleMute
+                    )
+                    .semantics {
+                        contentDescription = "${track.media.title} 外放已自动静音，点此开声"
+                        liveRegion = LiveRegionMode.Polite
+                    },
+                contentAlignment = Alignment.CenterStart
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(colors.accent)
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.VolumeOff,
+                        contentDescription = null,
+                        tint = colors.onAccent,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        text = "外放已自动静音 · 点此开声",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = colors.onAccent,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
             }
         }
 
@@ -890,6 +954,31 @@ private fun TrackMixerCard(
     }
 }
 
+
+internal fun buildTrackRoleBadges(tracks: List<TrackState>): Map<String, String> {
+    val uriCounts = tracks.groupingBy { it.media.uri }.eachCount()
+    val uriSeen = mutableMapOf<String, Int>()
+    var overlayIndex = 0
+    return buildMap {
+        tracks.forEach { track ->
+            val base = if (track.isPrimary) {
+                "主轨"
+            } else {
+                overlayIndex++
+                "叠音 $overlayIndex"
+            }
+            val totalForUri = uriCounts[track.media.uri] ?: 1
+            val label = if (totalForUri > 1) {
+                val copyNum = (uriSeen[track.media.uri] ?: 0) + 1
+                uriSeen[track.media.uri] = copyNum
+                "$base · #$copyNum"
+            } else {
+                base
+            }
+            put(track.trackId, label)
+        }
+    }
+}
 
 internal fun parseSleepMinutes(text: String): Int? =
     text.takeIf { input -> input.isNotEmpty() && input.all { it in '0'..'9' } }

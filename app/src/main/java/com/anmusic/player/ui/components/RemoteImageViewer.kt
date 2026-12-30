@@ -156,29 +156,22 @@ fun nextDoubleTapScale(
 }
 
 /**
- * Returns true when a remote directory error indicates an authentication/key failure (e.g. HTTP 401)
- * or missing stored credentials that can be resolved by updating the access key or password.
- * Rate-limit lockouts (HTTP 429) and transient network errors return false.
+ * Returns true when a remote directory error indicates an authentication/key failure (HTTP 401),
+ * rate-limit lockout (HTTP 429), key-related error, or missing stored credentials so users can
+ * immediately update the access key or password inline without being stranded.
+ * Transient network errors and unrelated HTTP errors (e.g. 404, 500) return false.
  */
 fun isAuthErrorMessage(errorMessage: String?): Boolean {
     if (errorMessage.isNullOrBlank()) return false
     val normalized = errorMessage.lowercase(Locale.ROOT)
-    val has401 = AUTH_CODE_401_REGEX.containsMatchIn(normalized)
-    if (!has401 && (
-            RATE_LIMIT_429_REGEX.containsMatchIn(normalized) ||
-                normalized.contains("too many requests") ||
-                normalized.contains("锁定") ||
-                normalized.contains("频繁")
-            )
-    ) {
-        return false
-    }
-    return has401 ||
+    return AUTH_CODE_401_REGEX.containsMatchIn(normalized) ||
+        RATE_LIMIT_429_REGEX.containsMatchIn(normalized) ||
         normalized.contains("unauthorized") ||
+        normalized.contains("too many requests") ||
         normalized.contains("未授权") ||
-        normalized.contains("密钥错误") ||
-        normalized.contains("密钥无效") ||
-        normalized.contains("密钥已失效") ||
+        normalized.contains("密钥") ||
+        normalized.contains("锁定") ||
+        normalized.contains("频繁") ||
         normalized.contains("密码错误") ||
         normalized.contains("请重新输入 webdav 密码") ||
         normalized.contains("请重新输入密码") ||

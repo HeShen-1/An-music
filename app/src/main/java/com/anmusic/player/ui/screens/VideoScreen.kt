@@ -232,6 +232,24 @@ internal fun classifyDragGesture(
 internal fun isCanvasOverlayToggleKey(key: Key): Boolean =
     key == Key.Enter || key == Key.NumPadEnter || key == Key.DirectionCenter || key == Key.Spacebar
 
+/**
+ * Normalizes a raw `Settings.System.SCREEN_BRIGHTNESS` reading against the device's configured
+ * maximum brightness (`config_screenBrightnessSettingMaximum`, e.g. 255, 2047, 4095, or 10000).
+ * Always returns a bounded value in `0.05f..1f`. Falls back to `0.5f` when the device reports a
+ * raw brightness above 255 without a valid high-range maximum so brightness gestures never stall.
+ */
+internal fun normalizeSystemBrightness(raw: Int, configuredMax: Int): Float {
+    if (raw <= 0) return 0.05f
+    val knownMax = configuredMax.takeIf { it > 0 }
+    if (knownMax == null) {
+        return if (raw > 255) 0.5f else (raw.toFloat() / 255f).coerceIn(0.05f, 1f)
+    }
+    if (knownMax <= 255 && raw > 255) {
+        return 0.5f
+    }
+    return (raw.toFloat() / knownMax.toFloat()).coerceIn(0.05f, 1f)
+}
+
 enum class VideoOrientationFilter(val label: String) {
     ALL("全部"),
     PORTRAIT("竖屏"),
@@ -380,7 +398,20 @@ fun VideoScreen(
     val overlayFocusRequester = remember { FocusRequester() }
     var hadControlsVisible by remember(uri) { mutableStateOf(false) }
     val systemBrightness = remember(context, uri) {
-        runCatching { Settings.System.getInt(context.contentResolver, Settings.System.SCREEN_BRIGHTNESS) / 255f }.getOrNull()
+        runCatching {
+            val raw = Settings.System.getInt(context.contentResolver, Settings.System.SCREEN_BRIGHTNESS)
+            val maxResId = context.resources.getIdentifier(
+                "config_screenBrightnessSettingMaximum",
+                "integer",
+                "android"
+            )
+            val configuredMax = if (maxResId != 0) {
+                runCatching { context.resources.getInteger(maxResId) }.getOrDefault(0)
+            } else {
+                0
+            }
+            normalizeSystemBrightness(raw, configuredMax)
+        }.getOrNull()
     }
 
     fun setBrightness(override: Float?) {
@@ -502,15 +533,11 @@ fun VideoScreen(
         if (isInPip) {
             Box(Modifier.fillMaxSize().background(Color.Black))
         } else {
-            val existingOverlayUris = remember(mixerState.overlayTracks) {
-                mixerState.overlayTracks.mapTo(hashSetOf()) { it.media.uri }
-            }
             val existingOverlayCount = mixerState.overlayTracks.size
             LocalVideoGridScreen(
                 allMedia = allMedia,
                 playlists = playlists,
                 mediaStats = mediaStats,
-                existingOverlayUris = existingOverlayUris,
                 existingOverlayCount = existingOverlayCount,
                 orientationFilter = gridOrientationFilter,
                 onOrientationFilterChange = { gridOrientationFilter = it },
@@ -592,7 +619,10 @@ fun VideoScreen(
                 val doubleTapTimeout = viewConfiguration.doubleTapTimeoutMillis
                 val initial = latestVideo
                 val windowAtStart = latestWindow
-                val currentBrightness = windowAtStart?.attributes?.screenBrightness?.takeIf { it >= 0f } ?: systemBrightness
+                val currentBrightness = windowAtStart?.attributes?.screenBrightness?.takeIf { it >= 0f }
+                    ?: brightness
+                    ?: systemBrightness
+                    ?: 0.5f
                 val width = size.width.coerceAtLeast(1).toFloat()
                 val height = size.height.coerceAtLeast(1).toFloat()
 
@@ -733,7 +763,7 @@ fun VideoScreen(
                             }
                             CanvasGestureKind.VERTICAL_BRIGHTNESS -> {
                                 interaction++
-                                if (windowAtStart != null && currentBrightness != null) {
+                                if (windowAtStart != null) {
                                     val target = (currentBrightness - dragMovement.y / (height * 0.85f)).coerceIn(0.05f, 1f)
                                     updateBrightness(target)
                                     gestureHudText = "屏幕亮度 ${(target * 100).roundToInt()}%"
@@ -1248,7 +1278,7 @@ fun VideoScreen(
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     VideoAudioControls(videoState, onSetVideoVolume, onToggleVideoMute, onSetVideoBackgroundAudio)
-                    val availableBrightness = brightness ?: systemBrightness
+                    val availableBrightness = brightness ?: systemBrightness ?: if (window != null) 0.5f else null
                     if (availableBrightness != null) {
                         HairlineDivider()
                         Text("屏幕亮度", style = MaterialTheme.typography.bodyMedium, color = colors.textPrimary)
@@ -1289,7 +1319,6 @@ private fun LocalVideoGridScreen(
     allMedia: List<LocalMediaItem>,
     playlists: List<Playlist>,
     mediaStats: Map<String, MediaStat>,
-    existingOverlayUris: Set<String>,
     existingOverlayCount: Int,
     orientationFilter: VideoOrientationFilter,
     onOrientationFilterChange: (VideoOrientationFilter) -> Unit,
@@ -1331,7 +1360,6 @@ private fun LocalVideoGridScreen(
     var showCreatePlaylistDialog by remember { mutableStateOf(false) }
     var pendingNewPlaylistUris by remember { mutableStateOf<List<String>>(emptyList()) }
     var overlayCapacityWarning by remember { mutableStateOf<OverlayCapacityDecision<LocalMediaItem>?>(null) }
-    var overlayAlreadyLoadedNotice by remember { mutableStateOf(false) }
 
     LaunchedEffect(videoFolders, selectedFolderPath) {
         if (selectedFolderPath != null && videoFolders.none { it.first == selectedFolderPath }) {
@@ -1746,13 +1774,11 @@ private fun LocalVideoGridScreen(
             val batchUris = remember(selectedVideos) { selectedVideos.map { it.uri } }
             val slotModifier = if (largeFont) Modifier.widthIn(min = 96.dp) else Modifier.weight(1f)
             fun handleVideoBatchOverlay() {
-                val candidates = selectedVideos.filterNot { it.uri in existingOverlayUris }
-                if (candidates.isEmpty()) {
-                    overlayAlreadyLoadedNotice = true
+                if (selectedVideos.isEmpty()) {
                     selectedUris = emptySet()
                     return
                 }
-                val decision = planOverlayBatch(candidates, existingOverlayCount, MAX_OVERLAY_TRACKS)
+                val decision = planOverlayBatch(selectedVideos, existingOverlayCount, MAX_OVERLAY_TRACKS)
                 if (decision.requiresWarning) {
                     overlayCapacityWarning = decision
                 } else {
@@ -1839,26 +1865,6 @@ private fun LocalVideoGridScreen(
                     TextButton(onClick = { overlayCapacityWarning = null }) {
                         Text("取消", color = colors.textSecondary)
                     }
-                }
-            }
-        )
-    }
-
-    if (overlayAlreadyLoadedNotice) {
-        AlertDialog(
-            onDismissRequest = { overlayAlreadyLoadedNotice = false },
-            containerColor = colors.background,
-            title = { Text("已在混音台中", color = colors.textPrimary) },
-            text = {
-                Text(
-                    text = "所选视频的纯音轨均已加载在当前混音台叠音列表中。",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = colors.textSecondary
-                )
-            },
-            confirmButton = {
-                TextButton(onClick = { overlayAlreadyLoadedNotice = false }) {
-                    Text("知道了", color = colors.textPrimary, fontWeight = FontWeight.SemiBold)
                 }
             }
         )
