@@ -25,7 +25,7 @@ import (
 const defaultPort = 9836
 
 type options struct {
-	dirs                                                     []string
+	dirs, explicitFlags                                      []string
 	name, custom                                             string
 	port                                                     int
 	forcedPort, ephemeral, reset, disableDiscovery, headless bool
@@ -53,17 +53,22 @@ func parseOptions(args []string) (options, error) {
 	if err := flags.Parse(args); err != nil {
 		return opts, err
 	}
-	var explicitKey bool
 	flags.Visit(func(f *flag.Flag) {
-		switch f.Name {
-		case "port":
-			opts.forcedPort = true
-		case "key":
-			explicitKey = true
-		}
+		opts.explicitFlags = append(opts.explicitFlags, f.Name)
 	})
-	if explicitKey && opts.custom == "" {
+	opts.forcedPort = slices.Contains(opts.explicitFlags, "port")
+	if slices.Contains(opts.explicitFlags, "key") && opts.custom == "" {
 		return opts, errors.New("密钥不能为空")
+	}
+	// Go stops parsing at the first positional path. Never hand off that
+	// folder if a later argument looks like a misplaced security option.
+	for _, arg := range flags.Args() {
+		if strings.HasPrefix(arg, "-") {
+			name, _, _ := strings.Cut(strings.TrimLeft(arg, "-"), "=")
+			if flags.Lookup(name) != nil {
+				opts.explicitFlags = append(opts.explicitFlags, name)
+			}
+		}
 	}
 	opts.name = deviceName(opts.name)
 	opts.dirs = append(opts.dirs, flags.Args()...)
@@ -95,20 +100,26 @@ func run(opts options, gui bool) error {
 	if err != nil {
 		return err
 	}
-	filename := filepath.Join(configDir, "AnMusicShare", "config.json")
+	filename, err := filepath.Abs(filepath.Join(configDir, "AnMusicShare", "config.json"))
+	if err != nil {
+		return err
+	}
 	if gui {
-		filename, err = filepath.Abs(filename)
-		if err != nil {
-			return err
-		}
 		runtime.LockOSThread()
 		defer runtime.UnlockOSThread()
-		release, err := acquireGUIInstance(filename, opts.dirs)
-		if err != nil || release == nil {
-			return err
-		}
-		defer release()
 	}
+	release, err := acquireSingleInstance(filename)
+	if errors.Is(err, errInstanceRunning) && gui {
+		if hasSecondaryLaunchConflicts(opts) {
+			return errors.New("已有 AnMusic 共享实例正在后台运行，无法同时使用 --ephemeral / --key / --reset-key / --port / --no-discovery 等参数；请先从系统托盘退出原实例后重试。")
+		}
+		_, class := instanceNames(filename)
+		return forwardLaunch(class, opts.dirs)
+	}
+	if err != nil {
+		return err
+	}
+	defer release()
 	c, err := loadConfig(filename)
 	if err != nil {
 		return fmt.Errorf("读取配置失败 %s: %w", filename, err)

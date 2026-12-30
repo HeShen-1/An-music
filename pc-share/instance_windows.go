@@ -23,25 +23,19 @@ type copyData struct {
 	data  *byte
 }
 
-// Called on the locked UI thread before even opening the config. A nil
-// release function means this launch must exit without starting a server.
-func acquireGUIInstance(filename string, dirs []string) (release func(), err error) {
-	mutex, class := instanceNames(filename)
-	handle, _, err := kernel32.NewProc("CreateMutexW").Call(0, 1, uintptr(unsafe.Pointer(wide(mutex))))
+// Keep the named object alive without taking thread-affine mutex ownership.
+// The CLI goroutine may close its handle on a different OS thread.
+func acquireSingleInstance(filename string) (func(), error) {
+	mutex, _ := instanceNames(filename)
+	handle, _, err := kernel32.NewProc("CreateMutexW").Call(0, 0, uintptr(unsafe.Pointer(wide(mutex))))
 	if handle == 0 {
 		return nil, err
 	}
 	if err == syscall.ERROR_ALREADY_EXISTS {
 		syscall.CloseHandle(syscall.Handle(handle))
-		if err := forwardLaunch(class, dirs); err != nil {
-			showError(err)
-		}
-		return nil, nil
+		return nil, errInstanceRunning
 	}
-	return func() {
-		kernel32.NewProc("ReleaseMutex").Call(handle)
-		syscall.CloseHandle(syscall.Handle(handle))
-	}, nil
+	return func() { syscall.CloseHandle(syscall.Handle(handle)) }, nil
 }
 
 func forwardLaunch(class string, dirs []string) error {
@@ -55,10 +49,7 @@ func forwardLaunch(class string, dirs []string) error {
 			break
 		}
 		if time.Now().After(deadline) {
-			if len(dirs) == 0 {
-				return nil
-			}
-			return errors.New("共享窗口尚未就绪，请稍后重试")
+			return errors.New("已有实例正在使用此配置，请检查命令行实例或等待共享窗口就绪后重试")
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
