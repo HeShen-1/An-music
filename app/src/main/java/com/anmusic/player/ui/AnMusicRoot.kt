@@ -36,6 +36,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.platform.LocalAccessibilityManager
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -68,10 +69,25 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.yield
 
-internal const val UNDO_SNACKBAR_TIMEOUT_MS = 6_000L
+internal const val SHORT_SNACKBAR_TIMEOUT_MS = 1_500L
+internal const val UNDO_SNACKBAR_TIMEOUT_MS = 3_000L
 
 internal fun snackbarDurationFor(event: UserFeedbackEvent): SnackbarDuration =
     if (event.undoLabel != null) SnackbarDuration.Long else SnackbarDuration.Short
+
+internal fun snackbarTimeoutMs(
+    event: UserFeedbackEvent,
+    calculateRecommendedTimeout: (
+        originalTimeoutMillis: Long,
+        containsIcons: Boolean,
+        containsText: Boolean,
+        containsControls: Boolean
+    ) -> Long = { ms, _, _, _ -> ms }
+): Long {
+    val base = if (event.undoLabel != null) UNDO_SNACKBAR_TIMEOUT_MS else SHORT_SNACKBAR_TIMEOUT_MS
+    val hasAction = event.undoLabel != null
+    return calculateRecommendedTimeout(base, hasAction, true, hasAction)
+}
 
 internal fun shouldPreemptFeedback(
     current: UserFeedbackEvent,
@@ -148,6 +164,7 @@ fun AnMusicRoot(
     }
 
     val windowFocused = LocalWindowInfo.current.isWindowFocused
+    val accessibilityManager = LocalAccessibilityManager.current
     val canShowFeedback = windowFocused && !pip && appState.activeRecommendation == null
     if (canShowFeedback) {
         LaunchedEffect(viewModel, lifecycle, snackbarHostState) {
@@ -173,13 +190,17 @@ fun AnMusicRoot(
                                     yield()
                                 }
                             }
-                            val timeoutJob = if (event.undoLabel != null) {
-                                launch {
-                                    delay(UNDO_SNACKBAR_TIMEOUT_MS)
-                                    snackbarHostState.currentSnackbarData?.dismiss()
-                                }
-                            } else {
-                                null
+                            val timeoutMs = snackbarTimeoutMs(event) { ms, icons, text, controls ->
+                                accessibilityManager?.calculateRecommendedTimeoutMillis(
+                                    originalTimeoutMillis = ms,
+                                    containsIcons = icons,
+                                    containsText = text,
+                                    containsControls = controls
+                                ) ?: ms
+                            }
+                            val timeoutJob = launch {
+                                delay(timeoutMs)
+                                snackbarHostState.currentSnackbarData?.dismiss()
                             }
                             try {
                                 snackbarHostState.showSnackbar(
@@ -190,7 +211,7 @@ fun AnMusicRoot(
                                 )
                             } finally {
                                 preemptJob.cancel()
-                                timeoutJob?.cancel()
+                                timeoutJob.cancel()
                             }
                         }
                         completed = true

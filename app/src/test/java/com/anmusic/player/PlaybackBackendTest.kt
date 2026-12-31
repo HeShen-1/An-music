@@ -292,4 +292,13 @@ class PlaybackBackendTest {
         )
         assertTrue(guard.isAutoMuted("A"))
     }
+
+    @Test fun primaryTrackUndoOnlyRestoresWhenEmptyAndGenerationMatches() {
+        assertTrue(canRestorePrimaryTrack(hasPrimary = false, mementoGeneration = 5L, currentGeneration = 5L))
+        assertTrue(canRestorePrimaryTrack(hasPrimary = false, mementoGeneration = null, currentGeneration = 5L))
+        // Replacing primary track (hasPrimary = true) or advancing generation (new play / preset / release) invalidates undo.
+        assertFalse(canRestorePrimaryTrack(hasPrimary = true, mementoGeneration = 5L, currentGeneration = 5L))
+        assertFalse(canRestorePrimaryTrack(hasPrimary = false, mementoGeneration = 5L, currentGeneration = 6L))
+        assertFalse(canRestorePrimaryTrack(hasPrimary = true, mementoGeneration = 5L, currentGeneration = 6L))
+    }
 }

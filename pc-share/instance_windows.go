@@ -26,8 +26,8 @@ type copyData struct {
 	data  *byte
 }
 
-// Lock a stable sidecar file with zero sharing so processes across different
-// Windows sessions and path aliases sharing the same config are mutually exclusive.
+// Lock a stable sidecar file with zero sharing across sessions AND hold the legacy
+// named mutex so old and new pc-share.exe builds remain mutually exclusive.
 func acquireSingleInstance(filename string) (func(), error) {
 	if err := os.MkdirAll(filepath.Dir(filename), 0700); err != nil {
 		return nil, err
@@ -51,7 +51,21 @@ func acquireSingleInstance(filename string) (func(), error) {
 		}
 		return nil, err
 	}
-	return func() { syscall.CloseHandle(handle) }, nil
+	mutexName, _ := instanceNames(filename)
+	mutexHandle, _, mutexErr := kernel32.NewProc("CreateMutexW").Call(0, 0, uintptr(unsafe.Pointer(wide(mutexName))))
+	if mutexHandle == 0 {
+		syscall.CloseHandle(handle)
+		return nil, mutexErr
+	}
+	if mutexErr == syscall.ERROR_ALREADY_EXISTS {
+		syscall.CloseHandle(syscall.Handle(mutexHandle))
+		syscall.CloseHandle(handle)
+		return nil, errInstanceRunning
+	}
+	return func() {
+		syscall.CloseHandle(syscall.Handle(mutexHandle))
+		syscall.CloseHandle(handle)
+	}, nil
 }
 
 func forwardLaunch(class string, dirs []string) error {

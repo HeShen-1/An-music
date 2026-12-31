@@ -206,4 +206,38 @@ class WebDavTransportTest {
             http.stop(0)
         }
     }
+
+    @Test fun parsesPrefixedPcShareXmlAcrossNestedFoldersAndIgnoresUnnamespacedPropstatChildren() {
+        val src = WebDavSource("pc-1", "PC", "http://192.168.1.9:9836", "anmusic", "secret", "/", allowInsecureHttp = true, isLanPc = true)
+        val rootUrl = "http://192.168.1.9:9836/".toHttpUrl()
+        val prefixedXml = """<?xml version="1.0" encoding="UTF-8"?>
+            <D:multistatus xmlns:D="DAV:">
+              <D:response><D:href>/</D:href><D:propstat><D:prop><D:displayname>/</D:displayname><D:getcontentlength>0</D:getcontentlength><D:getcontenttype>httpd/unix-directory</D:getcontenttype><D:resourcetype><D:collection></D:collection></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+              <D:response><D:href>/%E9%9F%B3%E4%B9%90/</D:href><D:propstat><D:prop><D:displayname>音乐</D:displayname><D:getcontentlength>0</D:getcontentlength><D:getcontenttype>httpd/unix-directory</D:getcontenttype><D:resourcetype><D:collection></D:collection></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+            </D:multistatus>"""
+        val rootEntries = WebDavClient.parse(src, rootUrl, prefixedXml.byteInputStream())
+        assertEquals(1, rootEntries.size)
+        assertTrue(rootEntries.single().isDirectory)
+        assertEquals("音乐", rootEntries.single().name)
+        assertEquals("/%E9%9F%B3%E4%B9%90", rootEntries.single().path)
+
+        val folderUrl = DavTransport.collection(src.baseUrl, rootEntries.single().path)
+        val childXml = """<?xml version="1.0" encoding="UTF-8"?>
+            <D:multistatus xmlns:D="DAV:">
+              <D:response><D:href>/%E9%9F%B3%E4%B9%90/</D:href><D:propstat><D:prop><D:displayname>音乐</D:displayname><D:getcontentlength>0</D:getcontentlength><D:getcontenttype>httpd/unix-directory</D:getcontenttype><D:resourcetype><D:collection></D:collection></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+              <D:response><D:href>/%E9%9F%B3%E4%B9%90/%E5%AD%90%E7%9B%AE%E5%BD%95/</D:href><D:propstat><D:prop><D:displayname>子目录</D:displayname><D:getcontentlength>0</D:getcontentlength><D:getcontenttype>httpd/unix-directory</D:getcontenttype><D:resourcetype><D:collection></D:collection></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+              <D:response><D:href>/%E9%9F%B3%E4%B9%90/%E6%AD%8C%E6%9B%B2.mp3</D:href><D:propstat><D:prop><D:displayname>歌曲.mp3</D:displayname><D:getcontentlength>1024</D:getcontentlength><D:getcontenttype>audio/mpeg</D:getcontenttype><D:resourcetype></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status><status>HTTP/1.1 404 Not Found</status></D:propstat></D:response>
+            </D:multistatus>"""
+        val childEntries = WebDavClient.parse(src, folderUrl, childXml.byteInputStream())
+        assertEquals(2, childEntries.size)
+        assertTrue(childEntries[0].isDirectory)
+        assertEquals("子目录", childEntries[0].name)
+        assertEquals("/%E9%9F%B3%E4%B9%90/%E5%AD%90%E7%9B%AE%E5%BD%95", childEntries[0].path)
+        assertFalse(childEntries[1].isDirectory)
+        assertEquals("歌曲.mp3", childEntries[1].name)
+        val media = requireNotNull(childEntries[1].mediaItem)
+        val (resolvedSrc, resolvedUrl) = DavTransport.resolveMedia(media.uri, listOf(src))
+        assertEquals(src, resolvedSrc)
+        assertEquals("/%E9%9F%B3%E4%B9%90/%E6%AD%8C%E6%9B%B2.mp3", resolvedUrl.encodedPath)
+    }
 }

@@ -41,7 +41,9 @@ object WebDavClient {
             call.enqueue(object : Callback {
                 override fun onFailure(call: Call, e: IOException) {
                     val message = e.message?.takeIf {
-                        it == "电脑设备标识无效" || it == "电脑设备标识不匹配，请重新确认地址" || it == LanPairing.SUPERSEDED_MESSAGE
+                        it == "电脑设备标识无效" || it == "电脑设备标识不匹配，请重新确认地址" ||
+                            it == LanPairing.SUPERSEDED_MESSAGE || it == DavTransport.LEGACY_PC_SHARE_MESSAGE ||
+                            it.contains("HTTP 429")
                     } ?: "目录连接失败"
                     cont.resume(ListResult(emptyList(), message))
                 }

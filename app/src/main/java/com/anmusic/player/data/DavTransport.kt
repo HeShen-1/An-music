@@ -10,6 +10,48 @@ import java.io.IOException
 import java.util.concurrent.TimeUnit
 
 internal object DavTransport {
+    internal const val LEGACY_PC_SHARE_MESSAGE = "电脑端 anmusic-share 版本过旧，请更新到最新版后重试"
+    private const val RATE_LIMITED_MESSAGE = "尝试次数过多，请稍后重试 (HTTP 429)"
+    private val probeClient = OkHttpClient.Builder()
+        .followRedirects(false).followSslRedirects(false)
+        .retryOnConnectionFailure(false)
+        .connectTimeout(10, TimeUnit.SECONDS).readTimeout(10, TimeUnit.SECONDS)
+        .build()
+
+    internal fun checkPreAuthOptionsProbe(probeResponse: okhttp3.Response, expectedId: String) {
+        val ids = probeResponse.headers("X-AnMusic-Device-Id")
+        if (ids.size > 1) throw IOException("电脑设备标识无效")
+        val raw = ids.singleOrNull()
+        val actualId = LanPairing.deviceId(raw)
+        if (raw != null && actualId == null) throw IOException("电脑设备标识无效")
+        if (actualId != null) {
+            if (!actualId.equals(expectedId, ignoreCase = true)) {
+                throw IOException("电脑设备标识不匹配，请重新确认地址")
+            }
+            return
+        }
+        if (probeResponse.code == 429) {
+            throw IOException(RATE_LIMITED_MESSAGE)
+        }
+        val legacyAnMusicRealm = probeResponse.code == 401 &&
+            probeResponse.headers("WWW-Authenticate").any {
+                it.trim().equals("""Basic realm="AnMusicShare"""", ignoreCase = true)
+            }
+        if (legacyAnMusicRealm) {
+            throw IOException(LEGACY_PC_SHARE_MESSAGE)
+        }
+        throw IOException("电脑设备标识不匹配，请重新确认地址")
+    }
+
+    internal fun verifyLanPreAuthDeviceId(baseUrl: String, expectedDeviceId: String) {
+        val expected = LanPairing.deviceId(expectedDeviceId) ?: throw IOException("电脑设备标识无效")
+        val url = collection(baseUrl, "/")
+        val probe = Request.Builder().url(url).method("OPTIONS", null).build()
+        probeClient.newCall(probe).execute().use { resp ->
+            checkPreAuthOptionsProbe(resp, expected)
+        }
+    }
+
     internal val client = OkHttpClient.Builder()
         .followRedirects(false).followSslRedirects(false)
         .retryOnConnectionFailure(false)
@@ -25,14 +67,7 @@ internal object DavTransport {
                         .method("OPTIONS", null)
                         .build()
                     chain.proceed(probe).use { probeResponse ->
-                        val ids = probeResponse.headers("X-AnMusic-Device-Id")
-                        if (ids.size > 1) throw IOException("电脑设备标识无效")
-                        val raw = ids.singleOrNull()
-                        val actualId = LanPairing.deviceId(raw)
-                        if (raw != null && actualId == null) throw IOException("电脑设备标识无效")
-                        if (actualId == null || !actualId.equals(expectedId, ignoreCase = true)) {
-                            throw IOException("电脑设备标识不匹配，请重新确认地址")
-                        }
+                        checkPreAuthOptionsProbe(probeResponse, expectedId)
                     }
                 }
             }

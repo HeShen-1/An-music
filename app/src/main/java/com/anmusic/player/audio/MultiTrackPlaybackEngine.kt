@@ -99,7 +99,11 @@ class MultiTrackPlaybackEngine(
         val wasPlaying: Boolean,
         val label: String,
         val abLoop: AbLoopRange?,
-        val inPauseSnapshot: Boolean
+        val inPauseSnapshot: Boolean,
+        val isPrimary: Boolean = false,
+        val primaryGeneration: Long? = null,
+        val wasSoloPaused: Boolean = false,
+        val releasedSoloPausedIds: Set<String> = emptySet()
     )
 
     data class PresetRestoreResult(
@@ -149,6 +153,7 @@ class MultiTrackPlaybackEngine(
     }
 
     private var primaryChannel: TrackChannel? = null
+    private var primaryTrackGeneration = 0L
     private val overlayChannels = mutableListOf<TrackChannel>()
     private var videoChannel: TrackChannel? = null
     private var overlayCounter = 0
@@ -331,6 +336,7 @@ class MultiTrackPlaybackEngine(
         autoPlay: Boolean = true
     ): PlaybackGate {
         ensureEngineActive()
+        primaryTrackGeneration++
         val resumePos = explicitStartPositionMs ?: persistence.playbackBookmark(media.uri)
         val normalizedQueue = queue.ifEmpty { listOf(media) }
         val safeIndex = startIndex.coerceIn(0, normalizedQueue.lastIndex)
@@ -483,15 +489,22 @@ class MultiTrackPlaybackEngine(
         return OverlayStart(id, outcome)
     }
 
-    fun removeOverlayTrack(trackId: String): RemovedOverlayMemento? {
-        val idx = overlayChannels.indexOfFirst { it.trackId == trackId }
-        if (idx < 0) return null
-        val inSnapshot = trackId in globalPauseSnapshot.orEmpty()
+    fun removeAudioTrack(trackId: String): RemovedOverlayMemento? {
+        val isPrimary = primaryChannel?.trackId == trackId
+        val channel = if (isPrimary) {
+            primaryChannel?.also { primaryChannel = null }
+        } else {
+            val idx = overlayChannels.indexOfFirst { it.trackId == trackId }
+            if (idx < 0) null else overlayChannels.removeAt(idx)
+        } ?: return null
+
+        val inSnapshot = trackId in globalPauseSnapshot.orEmpty() || trackId in pendingResumeSnapshot.orEmpty()
+        val wasSoloPaused = trackId in soloPausedIds
+        val removedPrimaryGeneration = if (isPrimary) ++primaryTrackGeneration else null
         globalPauseSnapshot = globalPauseSnapshot?.minus(trackId)
         pendingResumeSnapshot = pendingResumeSnapshot?.minus(trackId)
         soloPausedIds.remove(trackId)
         lastActiveTickByTrack.remove(trackId)
-        val channel = overlayChannels.removeAt(idx)
         guard.forget(trackId)
         awaitingService.remove(trackId)
         val wasPlaying = channel.wantsPlayback() || trackId in waiting
@@ -502,7 +515,7 @@ class MultiTrackPlaybackEngine(
         channel.release()
 
         val remainingAudio = audioChannels()
-        if (snap.isSolo && remainingAudio.none { it.isSolo } && soloPausedIds.isNotEmpty()) {
+        val releasedSoloPaused = if (snap.isSolo && remainingAudio.none { it.isSolo } && soloPausedIds.isNotEmpty()) {
             val remainingIds = remainingAudio.map { it.trackId }.toSet()
             val toRestore = soloPausedIds.intersect(remainingIds)
             soloPausedIds.clear()
@@ -511,6 +524,9 @@ class MultiTrackPlaybackEngine(
             } else if (toRestore.isNotEmpty() && globalPauseSnapshot != null) {
                 globalPauseSnapshot = globalPauseSnapshot.orEmpty() + toRestore
             }
+            toRestore
+        } else {
+            emptySet()
         }
         abandonIfIdle()
 
@@ -527,26 +543,82 @@ class MultiTrackPlaybackEngine(
             isMuted = snap.isMuted,
             isSolo = snap.isSolo,
             wasPlaying = wasPlaying,
-            label = snap.label, abLoop = snap.abLoop, inPauseSnapshot = inSnapshot
+            label = snap.label,
+            abLoop = snap.abLoop,
+            inPauseSnapshot = inSnapshot,
+            isPrimary = isPrimary,
+            primaryGeneration = removedPrimaryGeneration,
+            wasSoloPaused = wasSoloPaused,
+            releasedSoloPausedIds = releasedSoloPaused
         )
     }
 
-    fun restoreOverlayTrack(memento: RemovedOverlayMemento): PlaybackGate {
-        val result = addOverlayTrack(
-            media = memento.media,
-            queue = memento.queue,
-            startIndex = memento.queueIndex,
-            volumePercent = memento.volumePercent,
-            speed = memento.speed,
-            loopMode = memento.loopMode,
-            muted = memento.isMuted,
-            solo = memento.isSolo,
-            explicitStartPositionMs = memento.positionMs,
-            autoPlay = false
-        )
-        val id = result.trackId ?: return result.gate
+    fun removeOverlayTrack(trackId: String): RemovedOverlayMemento? = removeAudioTrack(trackId)
+
+    fun restoreAudioTrack(memento: RemovedOverlayMemento): PlaybackGate {
+        val id: String
+        if (memento.isPrimary) {
+            if (!canRestorePrimaryTrack(primaryChannel != null, memento.primaryGeneration, primaryTrackGeneration)) {
+                return PlaybackGate.Allowed
+            }
+            ensureEngineActive()
+            val normalizedQueue = memento.queue.ifEmpty { listOf(memento.media) }
+            val safeIndex = memento.queueIndex.coerceIn(0, normalizedQueue.lastIndex)
+            var restored: TrackChannel? = null
+            try {
+                restored = TrackChannel(
+                    context = context,
+                    dataSourceFactory = dataSourceFactory,
+                    trackId = PRIMARY_TRACK_ID,
+                    isPrimary = true,
+                    label = memento.label.ifBlank { "主播放器" },
+                    audioOnly = true,
+                    initialMedia = normalizedQueue[safeIndex],
+                    initialQueue = normalizedQueue,
+                    initialQueueIndex = safeIndex,
+                    onRouteChanged = ::checkActiveRoute,
+                    onStateChanged = ::publishState,
+                    initialPositionMs = memento.positionMs,
+                    onCompleted = ::clearResumePosition,
+                    resumePosition = persistence::playbackBookmark,
+                    onAutoAdvance = ::guardAutoAdvance
+                )
+                restored.setVolumePercent(memento.volumePercent)
+                restored.setSpeed(memento.speed)
+                restored.setLoopMode(memento.loopMode)
+                restored.setMuted(memento.isMuted)
+                restored.setSolo(memento.isSolo)
+                restored.applyStereoConfig(globalMonoDownmix, globalStereoBalance)
+            } catch (_: Exception) {
+                restored?.release()
+                gateState.value = PlaybackGate.OverlayCreationFailed
+                return PlaybackGate.OverlayCreationFailed
+            }
+            primaryChannel = restored
+            id = PRIMARY_TRACK_ID
+            lastActiveTickByTrack[id] = ++activeTickCounter
+        } else {
+            val result = addOverlayTrack(
+                media = memento.media,
+                queue = memento.queue,
+                startIndex = memento.queueIndex,
+                volumePercent = memento.volumePercent,
+                speed = memento.speed,
+                loopMode = memento.loopMode,
+                muted = memento.isMuted,
+                solo = memento.isSolo,
+                explicitStartPositionMs = memento.positionMs,
+                autoPlay = false
+            )
+            id = result.trackId ?: return result.gate
+        }
         findAudioChannel(id)?.setAbLoop(memento.abLoop)
-        if (memento.inPauseSnapshot) globalPauseSnapshot = globalPauseSnapshot.orEmpty() + id
+        if (memento.inPauseSnapshot && globalPauseSnapshot != null) {
+            globalPauseSnapshot = globalPauseSnapshot.orEmpty() + id
+        }
+        if (memento.wasSoloPaused && audioChannels().any { it.trackId != id && it.isSolo }) {
+            soloPausedIds.add(id)
+        }
         if (memento.isSolo) {
             val otherPlaying = audioChannels()
                 .filter { it.trackId != id && !it.isSolo && (it.wantsPlayback() || it.trackId in waiting) }
@@ -560,13 +632,26 @@ class MultiTrackPlaybackEngine(
                 flushListeningStats()
                 soloPausedIds.addAll(otherPlaying)
             }
+            if (memento.releasedSoloPausedIds.isNotEmpty()) {
+                val survivingNonSolo = audioChannels()
+                    .filter { it.trackId != id && !it.isSolo && it.trackId in memento.releasedSoloPausedIds }
+                    .map { it.trackId }
+                    .toSet()
+                if (survivingNonSolo.isNotEmpty()) {
+                    soloPausedIds.addAll(survivingNonSolo)
+                    globalPauseSnapshot = globalPauseSnapshot?.minus(survivingNonSolo)
+                }
+            }
         }
+        reapplyAllEffectiveGains()
         publishState()
         return if (memento.wasPlaying) {
             if (!memento.isSolo) clearSoloIfNonSoloStarted(setOf(id))
             requestPlayback(setOf(id))
         } else PlaybackGate.Allowed
     }
+
+    fun restoreOverlayTrack(memento: RemovedOverlayMemento): PlaybackGate = restoreAudioTrack(memento)
 
     // ==================== PER-TRACK AUDIO CONTROLS & A-B LOOP ====================
 
@@ -1025,6 +1110,7 @@ class MultiTrackPlaybackEngine(
         globalPauseSnapshot = null
         globalPauseSnapshot = staged.zip(resolved).filter { it.second.first.inPauseSnapshot }.map { it.first.first.trackId }.toSet().takeIf { it.isNotEmpty() }
         primaryChannel = staged.firstOrNull { it.first.isPrimary }?.first
+        primaryTrackGeneration++
         overlayChannels.clear()
         overlayChannels.addAll(staged.map { it.first }.filterNot { it.isPrimary })
         overlayCounter = overlayChannels.size
@@ -1443,6 +1529,7 @@ class MultiTrackPlaybackEngine(
         }
         video = VideoPlayback()
         primaryChannel = null
+        primaryTrackGeneration++
         overlayChannels.clear()
         videoChannel = null
         _uiState.value = MixerUiState()
@@ -1453,6 +1540,12 @@ class MultiTrackPlaybackEngine(
         const val VIDEO_TRACK_ID = "video_track"
     }
 }
+
+internal fun canRestorePrimaryTrack(
+    hasPrimary: Boolean,
+    mementoGeneration: Long?,
+    currentGeneration: Long
+): Boolean = !hasPrimary && (mementoGeneration == null || mementoGeneration == currentGeneration)
 
 internal data class CapturedMixPreset(val preset: MixPreset, val remoteMedia: Map<String, LocalMediaItem>)
 

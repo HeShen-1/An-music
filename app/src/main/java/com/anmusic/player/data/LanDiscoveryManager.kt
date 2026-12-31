@@ -50,11 +50,7 @@ internal class LanDiscoveryManager(private val context: Context, private val sco
                 fun update(id: String, peer: LanDiscoveredPeer?) {
                     if (!isActive) return
                     if (peer == null) {
-                        results.remove(id)?.let { removed ->
-                            if (results.values.none { it.addressKey == removed.addressKey }) {
-                                results.remove("udp:${removed.addressKey}")
-                            }
-                        }
+                        removeDiscoveredPeer(results, id)
                     } else {
                         results[id] = peer
                     }
@@ -236,6 +232,15 @@ internal class LanDiscoveryManager(private val context: Context, private val sco
                     // The next deadline is either the retry or the end of this scan.
                 }
             }
+        }
+    }
+}
+
+internal fun removeDiscoveredPeer(results: MutableMap<String, LanDiscoveredPeer>, id: String) {
+    results.remove(id)?.let { removed ->
+        val udpKey = "udp:${removed.addressKey}"
+        if (results.entries.none { (key, value) -> key != udpKey && value.addressKey == removed.addressKey }) {
+            results.remove(udpKey)
         }
     }
 }

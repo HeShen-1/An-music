@@ -22,13 +22,13 @@ const (
 type davResponse struct {
 	XMLName  xml.Name `xml:"D:response"`
 	Href     string   `xml:"D:href"`
-	Name     string   `xml:"D:propstat>prop>displayname"`
-	Length   int64    `xml:"D:propstat>prop>getcontentlength"`
-	Type     string   `xml:"D:propstat>prop>getcontenttype"`
+	Name     string   `xml:"D:propstat>D:prop>D:displayname"`
+	Length   int64    `xml:"D:propstat>D:prop>D:getcontentlength"`
+	Type     string   `xml:"D:propstat>D:prop>D:getcontenttype"`
 	Resource struct {
 		Collection *struct{} `xml:"D:collection,omitempty"`
-	} `xml:"D:propstat>prop>resourcetype"`
-	Status string `xml:"D:propstat>status"`
+	} `xml:"D:propstat>D:prop>D:resourcetype"`
+	Status string `xml:"D:propstat>D:status"`
 }
 
 func response(p string, info os.FileInfo) davResponse {

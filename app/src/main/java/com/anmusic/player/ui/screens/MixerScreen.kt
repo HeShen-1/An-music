@@ -301,7 +301,7 @@ fun MixerScreen(
                         onOpenBookmarks = { bookmarkDialogTrack = track },
                         onClearAbLoop = { onClearTrackAbLoop(track.trackId) },
                         onOpenQueuePicker = { queueDialogTrack = track },
-                        onRemove = if (!track.isPrimary) ({ onRemoveOverlay(track.trackId) }) else null
+                        onRemove = { onRemoveOverlay(track.trackId) }
                     )
                 }
             }

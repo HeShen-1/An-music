@@ -19,6 +19,7 @@ import com.anmusic.player.audio.MultiTrackPlaybackEngine
 import com.anmusic.player.data.AppPersistenceRepository
 import com.anmusic.player.data.AppPersistenceRepository.PersistedState
 import com.anmusic.player.data.AudioPreferenceEngine
+import com.anmusic.player.data.DavTransport
 import com.anmusic.player.data.DirectoryListing
 import com.anmusic.player.data.JavVideoMetadata
 import com.anmusic.player.data.LanDiscoveryManager
@@ -95,6 +96,7 @@ enum class MainDestination(val label: String) {
 data class UserFeedbackEvent(
     val message: String,
     val undoLabel: String? = null,
+    val isPrimaryTrackUndo: Boolean = false,
     val onUndo: (() -> Unit)? = null
 )
 
@@ -248,8 +250,22 @@ internal fun resolveWebDavTestTarget(
 
 private fun connectionError(message: String?): String =
     message?.takeIf { it.contains("HTTP 401") || it.contains("HTTP 429") ||
-        it == LanPairing.SUPERSEDED_MESSAGE || it == "电脑设备标识无效" || it == "电脑设备标识不匹配，请重新确认地址" }
+        it == LanPairing.SUPERSEDED_MESSAGE || it == DavTransport.LEGACY_PC_SHARE_MESSAGE ||
+        it == "电脑设备标识无效" || it == "电脑设备标识不匹配，请重新确认地址" }
         ?: "无法连接，请检查服务器地址、网络和共享目录"
+
+internal fun pruneConflictingPeersForVerifiedSource(
+    peers: List<LanDiscoveredPeer>,
+    verified: WebDavSource
+): List<LanDiscoveredPeer> {
+    if (!verified.isLanPc) return peers
+    val verifiedId = LanPairing.deviceId(verified.deviceId) ?: return peers
+    val verifiedBase = LanPairing.normalizedBaseUrl(verified.baseUrl)
+    return peers.filterNot { peer ->
+        LanPairing.normalizedBaseUrl(peer.baseUrl) == verifiedBase &&
+            LanPairing.deviceId(peer.deviceId)?.let { !it.equals(verifiedId, ignoreCase = true) } == true
+    }
+}
 
 internal suspend fun StateFlow<AppUiState>.testAndSave(
     source: WebDavSource,
@@ -273,10 +289,23 @@ internal suspend fun StateFlow<AppUiState>.testAndSave(
     ) {
         return "电脑设备标识不匹配，请重新确认地址"
     }
+    if (source.isLanPc && source.deviceId == null && result.deviceId != null) {
+        try {
+            withContext(Dispatchers.IO) {
+                DavTransport.verifyLanPreAuthDeviceId(source.baseUrl, result.deviceId)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: java.io.IOException) {
+            return connectionError(e.message)
+        }
+    }
     val id = source.deviceId ?: result.deviceId
     val existing = if (openRoot && source.isLanPc && old == null) {
         // Resolve the identity after probing, including manual connections with no advertised ID.
+        // Never merge an unidentified peer (id == null) into an already deviceId-bound saved PC.
         value.webDavSources.matchingLanSource(null, id, source.baseUrl)
+            ?.takeUnless { id.isNullOrBlank() && !it.deviceId.isNullOrBlank() }
     } else old
     val bound = source.copy(
         id = existing?.id ?: source.id,
@@ -1539,6 +1568,13 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
                 }
             }
             if (old != null && old != source) remoteImageLoader.evictSource(source.id)
+            if (verifiedLanOwner && source.isLanPc && !source.deviceId.isNullOrBlank()) {
+                val pruned = pruneConflictingPeersForVerifiedSource(_uiState.value.discoveredLanPeers, source)
+                if (pruned != _uiState.value.discoveredLanPeers) {
+                    persistence.updateDiscoveredLanPeers(pruned)
+                    _uiState.update { it.withDiscoveredLanPeers(pruned) }
+                }
+            }
             publishPersisted(saved)
             if (openRoot) openWebDavSource(source.id)
             else if (_uiState.value.activeWebDavSourceId == source.id) navigateWebDavAncestor(_uiState.value.webDavPathStack.lastIndex)
@@ -1633,6 +1669,13 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
             return "无法更新电脑地址，请检查已保存的电脑、密钥和共享目录"
         }
         remoteImageLoader.evictSource(original.id)
+        saved.webDavSources.firstOrNull { it.id == original.id }?.let { migrated ->
+            val pruned = pruneConflictingPeersForVerifiedSource(_uiState.value.discoveredLanPeers, migrated)
+            if (pruned != _uiState.value.discoveredLanPeers) {
+                persistence.updateDiscoveredLanPeers(pruned)
+                _uiState.update { it.withDiscoveredLanPeers(pruned) }
+            }
+        }
         publishPersisted(saved)
         openWebDavSource(original.id)
         return null
@@ -1751,6 +1794,7 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun playPrimary(item: LocalMediaItem, contextQueue: List<LocalMediaItem>): PlaybackGate {
+        dismissStalePrimaryTrackUndo()
         val queue = contextQueue.ifEmpty { listOf(item) }
         val start = queue.indexOfFirst { it.uri == item.uri }.coerceAtLeast(0)
         val gate = engine.playPrimary(item, queue, start)
@@ -1807,16 +1851,27 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
     fun jumpToBookmark(trackId: String, positionMs: Long): PlaybackGate =
         presentPlayback(engine.jumpToBookmark(trackId, positionMs))
 
-    fun removeOverlayTrack(trackId: String) {
-        val memento = engine.removeOverlayTrack(trackId) ?: return
+    fun removeAudioTrack(trackId: String) {
+        val memento = engine.removeAudioTrack(trackId) ?: return
         enqueueFeedback(
             UserFeedbackEvent(
                 message = "已移除音轨：${memento.media.title}",
                 undoLabel = "撤销",
-                onUndo = { presentPlayback(engine.restoreOverlayTrack(memento)) }
+                onUndo = { presentPlayback(engine.restoreAudioTrack(memento)) },
+                isPrimaryTrackUndo = memento.isPrimary
             )
         )
     }
+
+    private fun dismissStalePrimaryTrackUndo() {
+        _feedback.update { queue ->
+            if (queue.any(UserFeedbackEvent::isPrimaryTrackUndo)) {
+                queue.filterNot(UserFeedbackEvent::isPrimaryTrackUndo)
+            } else queue
+        }
+    }
+
+    fun removeOverlayTrack(trackId: String) = removeAudioTrack(trackId)
 
     fun toggleVideoPlay() { presentPlayback(engine.toggleVideoPlay()) }
 
@@ -2605,6 +2660,7 @@ class AnMusicViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun restoreMixPreset(preset: MixPreset) {
+        dismissStalePrimaryTrackUndo()
         val state = persistence.load()
         val result = engine.restoreMixPreset(preset, state.mediaLookup(_uiState.value.allMedia))
         presentPlayback(result.gate)

@@ -99,7 +99,17 @@ object PcShareSubtitleClient {
             val raw = ids.singleOrNull()
             val actual = LanPairing.deviceId(raw)
             if (raw != null && actual == null) throw IOException("电脑设备标识无效")
-            if (actual == null || !actual.equals(expected, ignoreCase = true)) {
+            if (actual == null) {
+                val legacyAnMusicRealm = resp.code == 401 &&
+                    resp.headers("WWW-Authenticate").any {
+                        it.trim().equals("""Basic realm="AnMusicShare"""", ignoreCase = true)
+                    }
+                if (legacyAnMusicRealm) {
+                    throw IOException("电脑端 pc-share 版本过旧，请更新到支持字幕服务的版本")
+                }
+                throw IOException("电脑设备标识不匹配，请重新确认地址")
+            }
+            if (!actual.equals(expected, ignoreCase = true)) {
                 throw IOException("电脑设备标识不匹配，请重新确认地址")
             }
         }

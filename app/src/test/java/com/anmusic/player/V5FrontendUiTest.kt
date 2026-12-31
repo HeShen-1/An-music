@@ -7,7 +7,9 @@ import com.anmusic.player.model.LocalMediaItem
 import com.anmusic.player.model.MediaKind
 import com.anmusic.player.model.TrackState
 import com.anmusic.player.model.WebDavSource
+import com.anmusic.player.ui.SHORT_SNACKBAR_TIMEOUT_MS
 import com.anmusic.player.ui.UNDO_SNACKBAR_TIMEOUT_MS
+import com.anmusic.player.ui.snackbarTimeoutMs
 import com.anmusic.player.ui.components.MAX_OVERLAY_TRACKS
 import com.anmusic.player.ui.components.isAuthErrorMessage
 import com.anmusic.player.ui.components.isRateLimitErrorMessage
@@ -456,7 +458,29 @@ class V5FrontendUiTest {
         assertEquals(SnackbarDuration.Short, snackbarDurationFor(normal))
         assertEquals(SnackbarDuration.Long, snackbarDurationFor(undo))
         assertNotEquals(SnackbarDuration.Indefinite, snackbarDurationFor(undo))
+        assertEquals(SHORT_SNACKBAR_TIMEOUT_MS, snackbarTimeoutMs(normal))
+        assertEquals(UNDO_SNACKBAR_TIMEOUT_MS, snackbarTimeoutMs(undo))
+        assertEquals(
+            8_000L,
+            snackbarTimeoutMs(undo) { base, icons, text, controls ->
+                assertEquals(UNDO_SNACKBAR_TIMEOUT_MS, base)
+                assertTrue(icons && text && controls)
+                8_000L
+            }
+        )
+        assertEquals(
+            4_500L,
+            snackbarTimeoutMs(normal) { base, icons, text, controls ->
+                assertEquals(SHORT_SNACKBAR_TIMEOUT_MS, base)
+                assertFalse(icons)
+                assertTrue(text)
+                assertFalse(controls)
+                4_500L
+            }
+        )
+        assertTrue(SHORT_SNACKBAR_TIMEOUT_MS in 1_000L..2_000L)
         assertTrue(UNDO_SNACKBAR_TIMEOUT_MS in 3_000L..10_000L)
+        assertTrue(SHORT_SNACKBAR_TIMEOUT_MS < UNDO_SNACKBAR_TIMEOUT_MS)
 
         // Single event does not preempt itself
         assertFalse(shouldPreemptFeedback(normal, listOf(normal)))

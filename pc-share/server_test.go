@@ -80,14 +80,18 @@ func TestDAV(t *testing.T) {
 	var result struct {
 		XMLName xml.Name `xml:"DAV: multistatus"`
 		Items   []struct {
-			Href     string `xml:"href"`
-			Name     string `xml:"propstat>prop>displayname"`
-			Type     string `xml:"propstat>prop>getcontenttype"`
-			Size     int    `xml:"propstat>prop>getcontentlength"`
-			Resource *struct {
-				Collection *struct{} `xml:"collection"`
-			} `xml:"propstat>prop>resourcetype"`
-			Status string `xml:"propstat>status"`
+			Href     string `xml:"DAV: href"`
+			Propstat struct {
+				Prop struct {
+					Name     string `xml:"DAV: displayname"`
+					Type     string `xml:"DAV: getcontenttype"`
+					Size     int    `xml:"DAV: getcontentlength"`
+					Resource *struct {
+						Collection *struct{} `xml:"DAV: collection"`
+					} `xml:"DAV: resourcetype"`
+				} `xml:"DAV: prop"`
+				Status string `xml:"DAV: status"`
+			} `xml:"DAV: propstat"`
 		} `xml:"DAV: response"`
 	}
 	if err := xml.Unmarshal([]byte(body), &result); err != nil {
@@ -102,7 +106,8 @@ func TestDAV(t *testing.T) {
 	}
 	for _, v := range result.Items {
 		directory := strings.HasSuffix(v.Href, "/")
-		if v.Status != "HTTP/1.1 200 OK" || expected[v.Href] != v.Type || v.Resource == nil || (v.Resource.Collection != nil) != directory || (!directory && v.Size != 10) || (v.Type == "audio/mpeg" && v.Name != name) {
+		p := v.Propstat.Prop
+		if v.Propstat.Status != "HTTP/1.1 200 OK" || expected[v.Href] != p.Type || p.Resource == nil || (p.Resource.Collection != nil) != directory || (!directory && p.Size != 10) || (p.Type == "audio/mpeg" && p.Name != name) {
 			t.Fatal(v, body)
 		}
 		delete(expected, v.Href)

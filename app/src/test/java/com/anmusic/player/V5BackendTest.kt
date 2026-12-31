@@ -942,4 +942,100 @@ class V5BackendTest {
             assertEquals(LanPairing.SUPERSEDED_MESSAGE, conflictErr?.message)
         }
     }
+
+    @Test fun legacyPcShareWithoutPreAuthDeviceIdIsBlockedBeforeSendingCredentials() = runBlocking {
+        // Legacy pc-share (pre-2cd3b01): 401 Basic realm="AnMusicShare" without X-AnMusic-Device-Id on unauth OPTIONS.
+        // Bound LAN PCs must NEVER send Basic credentials (directory, image, or media stream) and must prompt upgrade.
+        val authedCount = AtomicInteger()
+        serve({ ex ->
+            if (ex.requestHeaders.getFirst("Authorization") != null) authedCount.incrementAndGet()
+            if (ex.requestMethod == "OPTIONS") {
+                ex.responseHeaders.add("WWW-Authenticate", """Basic realm="AnMusicShare"""")
+                ex.sendResponseHeaders(401, -1)
+                return@serve
+            }
+            directory(ex, "legacy-pc-1")
+        }) { target ->
+            val bound = target.copy(deviceId = "legacy-pc-1", password = "secret")
+            val listRes = WebDavClient.listDirectory(bound, "/")
+            assertEquals(DavTransport.LEGACY_PC_SHARE_MESSAGE, listRes.errorMessage)
+
+            val loader = RemoteImageLoader(this, { listOf(bound) }, { it })
+            assertNull(loader.load(bound.id, "${bound.baseUrl}/cover.jpg", 128))
+
+            val streamErr = assertThrows(IOException::class.java) {
+                DavMediaStream(DavTransport.mediaUri(bound.id, "/a.mp3"), { listOf(bound) }, { it }).use {
+                    it.open(0, 4)
+                }
+            }
+            assertEquals(DavTransport.LEGACY_PC_SHARE_MESSAGE, streamErr.message)
+            assertEquals(0, authedCount.get())
+
+            // Manual pairing without advertised deviceId learns deviceId on PROPFIND, then fails pre-auth OPTIONS check
+            // before saving so the app never saves a source that immediately fails on reopen.
+            val ui = MutableStateFlow(AppUiState())
+            var savedCalled = false
+            val pairErr = ui.testAndSave(target.copy(deviceId = null, password = "secret"), old = null, openRoot = true) { _, _, _ ->
+                savedCalled = true
+                null
+            }
+            assertEquals(DavTransport.LEGACY_PC_SHARE_MESSAGE, pairErr)
+            assertFalse(savedCalled)
+        }
+
+        // Unrelated HTTP server returning 401 with a different realm must NEVER receive Basic credentials.
+        val otherAuthedCount = AtomicInteger()
+        serve({ ex ->
+            if (ex.requestHeaders.getFirst("Authorization") != null) otherAuthedCount.incrementAndGet()
+            ex.responseHeaders.add("WWW-Authenticate", """Basic realm="OtherServer"""")
+            ex.sendResponseHeaders(401, -1)
+        }) { target ->
+            val result = WebDavClient.listDirectory(target.copy(deviceId = "desktop-1", password = "secret"), "/")
+            assertEquals("电脑设备标识不匹配，请重新确认地址", result.errorMessage)
+            assertEquals(0, otherAuthedCount.get())
+        }
+
+        // HTTP 429 on OPTIONS probe reports rate limiting rather than device-id mismatch.
+        serve({ ex ->
+            ex.responseHeaders.add("Retry-After", "30")
+            ex.sendResponseHeaders(429, -1)
+        }) { target ->
+            val result = WebDavClient.listDirectory(target.copy(deviceId = "desktop-1", password = "secret"), "/")
+            assertTrue(result.errorMessage?.contains("HTTP 429") == true)
+        }
+    }
+
+    @Test fun manualPairWithUnidentifiedServerDoesNotInheritExistingDeviceIdAndVerifiedPairPrunesStalePeer() = runBlocking {
+        // Server returns 207 with NO X-AnMusic-Device-Id at an address already saved with deviceId="previous-pc".
+        serve({ ex -> directory(ex, deviceId = null) }) { target ->
+            val existingBound = target.copy(id = "saved-prev", deviceId = "previous-pc")
+            val ui = MutableStateFlow(AppUiState(webDavSources = listOf(existingBound)))
+            var savedBound: WebDavSource? = null
+            var savedExisting: WebDavSource? = existingBound
+            val err = ui.testAndSave(target.copy(id = "fresh-new", deviceId = null, password = "secret"), old = null, openRoot = true) { bound, existing, _ ->
+                savedBound = bound
+                savedExisting = existing
+                null
+            }
+            assertNull(err)
+            assertNull(savedExisting)
+            assertEquals("fresh-new", savedBound?.id)
+            assertNull(savedBound?.deviceId)
+        }
+
+        // Removing an mDNS entry must also evict the matching stale UDP entry for the same addressKey.
+        val peer = LanDiscoveredPeer("PC", "192.168.1.10", 9836, "/", deviceId = "old-pc")
+        val results = mutableMapOf(
+            "mdns:PC-old" to peer,
+            "udp:${peer.addressKey}" to peer
+        )
+        removeDiscoveredPeer(results, "mdns:PC-old")
+        assertTrue(results.isEmpty())
+
+        // Verified pairing prunes only stale conflicting peers at the same normalized address.
+        val otherHostPeer = LanDiscoveredPeer("Other", "192.168.1.20", 9836, "/", deviceId = "other-pc")
+        val verified = WebDavSource("new", "NewPC", "http://192.168.1.10:9836", "anmusic", "", "/", allowInsecureHttp = true, isLanPc = true, deviceId = "new-pc")
+        val pruned = pruneConflictingPeersForVerifiedSource(listOf(peer, otherHostPeer), verified)
+        assertEquals(listOf(otherHostPeer), pruned)
+    }
 }
